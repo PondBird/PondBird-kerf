@@ -45,6 +45,10 @@ Motors, steppers, servos and fans from the catalogue run in Run mode${sample ? '
 - Batteries that touch form a pack wired in series (two AA side by side make 3 V). Each motor runs from a bench supply at its rated voltage unless it is wired to a battery; set power to a battery id to use that battery's pack.
 - Loads are resisting torques in N·m on a turning body. A DC motor slows and draws more current under load, and stalls when the load is more than it can give; gears multiply torque by the tooth ratio and divide speed by it.
 
+# Mounting components
+To fix a motor, servo, bearing, fan, board or extrusion to a plate, use ${sample ? 'the mount_component step' : 'mount_component'} rather than placing it and cutting holes yourself. Give the plate and the side of it the component goes on; it squares the component on that face, cuts the clearance holes, shaft openings, servo cut-outs and bearing pockets, picks stock screw lengths for the plate thickness and adds the screws, washers, nuts and standoffs. A motor's shaft points through the plate, so mount it on the side away from where the shaft is needed. Mounting on a plate makes it a cut body: refer to it by the plate_id it returns (change_component calls it mounted_on); an older id of the plate still works for further mounts.
+Read its warnings and suggestions. Use ${sample ? 'the change_component step' : 'change_component'} to apply a suggestion by id (a planetary gearbox for a stepper that needs more torque, a shaft coupling, or a gear stage), to change a component's size or options in place (it re-mounts with screws to suit), or to remove a mount.
+
 # Metric hole data (mm). ISO 273 clearance fits; tap drill for ISO coarse threads
 ${holeRows}
 

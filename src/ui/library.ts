@@ -9,7 +9,7 @@ import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
 
 const CATEGORY_ICON: Record<ComponentCategory, keyof typeof ICONS> = {
-  Motors: 'motor', Bearings: 'bearing', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
+  Motors: 'motor', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
 };
 
 /** Options picked earlier in this visit, so reopening the library keeps them. */
@@ -36,7 +36,11 @@ export function openLibrary(app: App) {
   const chips = h('div', { class: 'lib-cats', role: 'group', 'aria-label': 'Category' });
   const list = h('div', { class: 'lib-list', role: 'listbox', 'aria-label': 'Components', tabindex: 0 });
   const detail = h('div', { class: 'lib-detail', 'aria-live': 'polite' });
-  const insertBtn = h('button', { class: 'btn primary', type: 'button', onclick: () => insert() }, svgIcon(ICONS.plus, 16), 'Insert');
+  const insertBtn = h('button', { class: 'btn', type: 'button', onclick: () => insert() }, svgIcon(ICONS.plus, 16), 'Insert');
+  const mountBtn = h('button', {
+    class: 'btn primary', type: 'button', onclick: () => mount(),
+    title: 'Click a face of a plate to put it there. Kerf cuts the holes and adds the screws, washers and nuts.',
+  }, svgIcon(ICONS.screw, 16), 'Mount on a face');
   const picture = h('div', { class: 'lib-preview' }, preview ? preview.canvas : h('span', { class: 'muted small' }, 'No preview in this browser'));
 
   const dlg = h('dialog', {
@@ -48,7 +52,7 @@ export function openLibrary(app: App) {
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: close }, svgIcon(ICONS.close, 16))),
     h('p', { class: 'lib-intro' }, 'Motors, bearings, fasteners and boards at their real sizes, to design mounts and enclosures around. Each one is inserted as a group of ordinary parts you can edit.'),
     h('div', { class: 'lib-filter' }, search, chips),
-    h('div', { class: 'lib-body' }, list, h('div', { class: 'lib-side' }, picture, detail, h('div', { class: 'lib-actions' }, insertBtn))));
+    h('div', { class: 'lib-body' }, list, h('div', { class: 'lib-side' }, picture, detail, h('div', { class: 'lib-actions' }, mountBtn, insertBtn))));
 
   const matches = (c: ComponentDef) => {
     if (category !== 'All' && c.category !== category) return false;
@@ -111,6 +115,10 @@ export function openLibrary(app: App) {
       h('p', { class: 'muted small' }, `Origin: ${c.origin}.`),
     );
     insertBtn.setAttribute('aria-label', `Insert ${c.name}`);
+    const mountable = !!c.mount;
+    mountBtn.hidden = !mountable;
+    mountBtn.setAttribute('aria-label', `Mount ${c.name} on a face`);
+    insertBtn.classList.toggle('primary', !mountable);
     drawPreview();
   }
 
@@ -136,6 +144,12 @@ export function openLibrary(app: App) {
     const opts = options();
     close();
     app.addComponent(current.id, opts);
+  }
+
+  function mount() {
+    const opts = options();
+    close();
+    app.startMount(current.id, opts);
   }
 
   search.addEventListener('input', () => { query = search.value.trim().toLowerCase(); renderList(); });

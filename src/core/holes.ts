@@ -17,6 +17,7 @@ export interface HoleSpec {
 }
 
 export const HOLE_TABLE: HoleSpec[] = [
+  { size: 'M1.6', close: 1.7, normal: 1.8, loose: 2, tap: 1.25, cboreDiameter: 3.5, cboreDepth: 1.9, csinkDiameter: 3.4 },
   { size: 'M2', close: 2.2, normal: 2.4, loose: 2.6, tap: 1.6, cboreDiameter: 4.4, cboreDepth: 2.3, csinkDiameter: 4.4 },
   { size: 'M2.5', close: 2.7, normal: 2.9, loose: 3.1, tap: 2.05, cboreDiameter: 5.5, cboreDepth: 2.8, csinkDiameter: 5.5 },
   { size: 'M3', close: 3.2, normal: 3.4, loose: 3.6, tap: 2.5, cboreDiameter: 6.5, cboreDepth: 3.3, csinkDiameter: 6.72 },

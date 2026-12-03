@@ -23,7 +23,16 @@ function roleOf(app: App, n: DocNode): string | null {
 
 /** The feature tree: top-level bodies with their inputs nested underneath. */
 export function createTree(app: App) {
+  // groups start open, except library components and fasteners, whose insides are rarely edited
   const collapsed = new Set<string>();
+  const expanded = new Set<string>();
+  const foldedAtFirst = (n: DocNode) => !!(n.component || n.hardware);
+  const isOpen = (n: DocNode) => (foldedAtFirst(n) ? expanded.has(n.id) : !collapsed.has(n.id));
+  const setOpen = (n: DocNode, open: boolean) => {
+    if (foldedAtFirst(n)) { if (open) expanded.add(n.id); else expanded.delete(n.id); }
+    else if (open) collapsed.delete(n.id);
+    else collapsed.add(n.id);
+  };
   const list = h('div', { class: 'tree', role: 'tree', 'aria-label': 'Parts' });
   const count = h('span', { class: 'panel-count' });
   const el = h('section', { class: 'panel-section tree-section' },
@@ -35,7 +44,7 @@ export function createTree(app: App) {
     const selected = app.store.selection.includes(n.id);
     const error = app.evalResult?.errors.get(n.id);
     const group = isGroup(n);
-    const open = group && !collapsed.has(n.id);
+    const open = group && isOpen(n);
     const role = roleOf(app, n);
     const item = h('div', {
       class: `tree-row${selected ? ' selected' : ''}${n.visible ? '' : ' hidden-part'}`,
@@ -55,7 +64,7 @@ export function createTree(app: App) {
     group
       ? h('button', {
         class: 'twisty', type: 'button', 'aria-label': open ? 'Collapse' : 'Expand', tabindex: '-1',
-        onclick: (e: MouseEvent) => { e.stopPropagation(); if (open) collapsed.add(n.id); else collapsed.delete(n.id); render(); },
+        onclick: (e: MouseEvent) => { e.stopPropagation(); setOpen(n, !open); render(); },
       }, svgIcon(ICONS.chevron, 14))
       : h('span', { class: 'twisty-space' }),
     h('span', { class: `tree-icon${role === 'cut' ? ' cut' : ''}` }, svgIcon(iconFor(n), 16)),
@@ -108,8 +117,8 @@ export function createTree(app: App) {
     if (e.key === 'ArrowDown') { e.preventDefault(); go(i + 1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); go(i - 1); }
     else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); app.store.select([id]); }
-    else if (e.key === 'ArrowLeft' && rows[i].getAttribute('aria-expanded') === 'true') { collapsed.add(id); render(); }
-    else if (e.key === 'ArrowRight' && rows[i].getAttribute('aria-expanded') === 'false') { collapsed.delete(id); render(); }
+    else if (e.key === 'ArrowLeft' && rows[i].getAttribute('aria-expanded') === 'true') { setOpen(app.store.doc.nodes[id], false); render(); }
+    else if (e.key === 'ArrowRight' && rows[i].getAttribute('aria-expanded') === 'false') { setOpen(app.store.doc.nodes[id], true); render(); }
   });
 
   return { el, render };

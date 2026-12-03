@@ -157,6 +157,29 @@ describe('assistant inside Claude', () => {
     expect(events.rows[4]).toMatch(/^run_mechanism: Ran the design: 1 of 1 motor turning/);
   });
 
+  it('mounts a stepper on a plate and adds a gearbox, following the cut plate', async () => {
+    const { results } = fakeClaude([[
+      { op: 'create_part', shape: 'box', name: 'Base plate', params: { width: 120, depth: 80, height: 3 }, position: [0, 0, 1.5] },
+      { op: 'mount_component', component: 'nema-17', on: '$1', side: '+z', point: [-25, 0, 3] },
+      { op: 'change_component', id: '$2', add: 'gearbox-5.18:1' },
+      { op: 'mount_component', component: 'cooling-fan', options: { size: '40' }, on: '$1', side: '+z', point: [30, 0, 3] },
+    ]]);
+    const { store, events, assistant } = setup();
+    await assistant.send('Mount a stepper and a fan', events, new AbortController().signal);
+    const out = JSON.parse(results[0]);
+    const mount = out.steps[1].result;
+    expect(mount.plate_thickness_mm).toBeCloseTo(3);
+    expect(mount.fasteners).toContainEqual({ kind: 'screw', size: 'M3', length: 8, count: 4 });
+    expect(mount.suggestions.map((s: { id: string }) => s.id)).toContain('gearbox-5.18:1');
+    expect(out.steps[2].done).toMatch(/5\.18:1 gearbox/);
+    expect(out.steps[2].result.fasteners).toContainEqual(expect.objectContaining({ kind: 'screw', size: 'M4' }));
+    // "$1" is now inside the cut plate, and the fan still lands on it
+    const plate = out.steps[2].result.mounted_on; // mounting again with the gearbox cut the plate afresh
+    expect(out.steps[3].result.plate_id).toBe(plate);
+    expect(store.doc.order.filter((id) => store.doc.nodes[id].name === 'Base plate')).toEqual([plate]);
+    expect(events.rows[1]).toMatch(/^mount_component: Mounted NEMA 17 stepper/);
+  });
+
   it('sets up and runs a stress test as one step', async () => {
     const { results } = fakeClaude([[...PLATE, {
       op: 'stress_test', body_id: '$4', fixed_faces: [{ side: '-z' }], loads: [{ side: '+z', force: [0, 0, -300] }], resolution: 'coarse',

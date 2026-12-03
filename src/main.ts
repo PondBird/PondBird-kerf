@@ -189,7 +189,8 @@ async function start() {
         if (app.mode === 'design') app.deleteSelected();
         break;
       case 'Escape':
-        if (app.facePick) app.setFacePick(null);
+        if (app.mounting) app.cancelMount();
+        else if (app.facePick) app.setFacePick(null);
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
         else if (app.viewport.pushPull) app.viewport.setPushPull(false);
         else if (app.viewport.measuring) app.viewport.setMeasuring(false);
@@ -198,6 +199,7 @@ async function start() {
         break;
       case 'g': case 'G':
       case 'r': case 'R': {
+        if (app.mounting) { app.viewport.mountTurn(); break; }
         if (app.mode !== 'design') break;
         const mode = e.key.toLowerCase() === 'g' ? 'translate' : 'rotate';
         const was = app.viewport.pushPull || app.viewport.measuring;
@@ -222,7 +224,8 @@ async function start() {
         openHelp(app);
         break;
       case 'f': case 'F':
-        if (app.store.selection.length) app.viewport.fitSelection(); else app.viewport.fitAll();
+        if (app.mounting) app.viewport.mountFlip();
+        else if (app.store.selection.length) app.viewport.fitSelection(); else app.viewport.fitAll();
         break;
       default:
         return;

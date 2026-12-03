@@ -12,8 +12,8 @@ import { Matrix4, Vector3 } from 'three';
 import type { Doc, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { addPart, combine, composeMatrix, createPattern, decompose, descendants, getNode, worldMatrix } from './doc';
 
-export type ComponentCategory = 'Motors' | 'Bearings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
-export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Bearings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
+export type ComponentCategory = 'Motors' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
+export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Bearings', 'Couplings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
 
 export interface ComponentOption {
   key: string;
@@ -88,6 +88,37 @@ export type Behaviour =
   | (DriverSpec & { axis: { at: Vec3; dir: Vec3 }; terminals: [Vec3, Vec3] })
   | (BatterySpec & { terminals: [Vec3, Vec3] });
 
+/**
+ * How a component fastens to a plate. Everything is in the component's own
+ * frame, and the face it rests on is square to its Z axis.
+ */
+export interface MountSpec {
+  /** Height on Z of the face that rests on the plate (for boards on standoffs, the underside of the board). */
+  face: number;
+  /** Which way the plate lies from that face: +1 along +Z (a motor's shaft goes through it), -1 along -Z. */
+  into: 1 | -1;
+  /** Openings the plate needs for a boss, shaft, air flow or the body itself to pass through. */
+  pass?: Array<{ at: Vec2; d: number } | { at: Vec2; w: number; h: number; r?: number }>;
+  /** A pocket the component sits in, flush with the plate (bearings), with a smaller hole through the rest. */
+  pocket?: { d: number; depth: number; through: number };
+  screws?: {
+    size: string;
+    at: Vec2[];
+    /**
+     * tapped: threads in the component, screwed in from the far side of the plate (depth = thread depth).
+     * through: a plain hole through a flange (depth = flange thickness), with a nut on the far side.
+     * standoff: a board on hex standoffs (depth = standoff height, board = board thickness).
+     */
+    kind: 'tapped' | 'through' | 'standoff';
+    depth: number;
+    board?: number;
+  };
+  /** The output shaft, for couplings and gears: its centre, diameter and where its tip is on Z. */
+  shaft?: { at: Vec2; d: number; tip: number };
+  /** Said after mounting, for parts with no screw holes. */
+  note?: string;
+}
+
 export interface ComponentDef {
   id: string;
   name: string;
@@ -101,6 +132,8 @@ export interface ComponentDef {
   build(doc: Doc, o: Record<string, string>): string;
   /** What it does when the design runs. */
   behaviour?(o: Record<string, string>): Behaviour;
+  /** How it fastens to a plate, for Mount. */
+  mount?(o: Record<string, string>): MountSpec;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,33 +264,104 @@ const NEMA = {
   '23': { side: 56.4, corner: 5, pilot: [38.1, 1.6], shaft: 6.35, flat: 5.8, shaftLength: 20.6, holeSize: 'M5', fit: 'normal' as const, holeDepth: 5, pitch: 47.14, lengths: ['41', '56', '76'], length: '56' },
 };
 
+/**
+ * Planetary gearheads made for each frame size: body diameter, pilot, output
+ * shaft (diameter, across the flat, length), the tapped holes on the output face
+ * (size, depth, pitch circle), length by number of stages, and the rated output
+ * torque by number of stages.
+ */
+const GEARHEADS = {
+  '17': {
+    d: 36, pilot: [22, 2], shaft: 8, flat: 7.5, shaftLength: 20, holeSize: 'M4', holeDepth: 6, pcd: 28,
+    ratios: { '5.18:1': [5.18, 1], '13.73:1': [13.73, 2], '26.85:1': [26.85, 2], '51:1': [51, 3] } as Record<string, [number, number]>,
+    length: [0, 30, 40, 50], rated: [0, 3, 4, 5],
+  },
+  '23': {
+    d: 56, pilot: [40, 2], shaft: 14, flat: 13, shaftLength: 25, holeSize: 'M5', holeDepth: 10, pcd: 50,
+    ratios: { '5:1': [5, 1], '10:1': [10, 1], '20:1': [20, 2], '50:1': [50, 2] } as Record<string, [number, number]>,
+    length: [0, 45, 62], rated: [0, 12, 20],
+  },
+};
+
+/** Gearhead efficiency: about 90 % per stage. */
+const stageEfficiency = (stages: number) => 0.9 ** stages;
+
 function stepper(frame: '17' | '23'): ComponentDef {
   const f = NEMA[frame];
+  const gh = GEARHEADS[frame];
+  const gearOf = (o: Record<string, string>) => {
+    const g = gh.ratios[o.gearbox];
+    return g ? { ratio: g[0], stages: g[1], length: gh.length[g[1]], rated: gh.rated[g[1]] } : null;
+  };
+  const corners = (pitch: number): Vec2[] => {
+    const p = round(pitch / 2);
+    return [[-p, -p], [p, -p], [p, p], [-p, p]];
+  };
+  /** Four holes on a pitch circle, at 45° to the axes. */
+  const onCircle = (pcd: number): Vec2[] => corners(pcd / Math.SQRT2);
   return {
     id: `nema-${frame}`,
     name: `NEMA ${frame} stepper motor`,
     category: 'Motors',
     summary: frame === '17'
-      ? '42.3 mm square, Ø22 mm pilot, Ø5 mm D-shaft 24 mm long, 4 × M3 tapped holes on a 31 mm square. About 280 g with a 40 mm body.'
-      : '56.4 mm square, Ø38.1 mm pilot, Ø6.35 mm shaft 20.6 mm long, 4 × Ø5.5 holes on a 47.14 mm square. About 700 g with a 56 mm body.',
+      ? '42.3 mm square, Ø22 mm pilot, Ø5 mm D-shaft 24 mm long, 4 × M3 tapped holes on a 31 mm square. About 280 g with a 40 mm body. Planetary gearbox options from 5.18:1 to 51:1 (Ø8 mm output shaft).'
+      : '56.4 mm square, Ø38.1 mm pilot, Ø6.35 mm shaft 20.6 mm long, 4 × Ø5.5 holes on a 47.14 mm square. About 700 g with a 56 mm body. Planetary gearbox options from 5:1 to 50:1 (Ø14 mm output shaft).',
     origin: MOTOR_ORIGIN,
-    options: [{ key: 'length', label: 'Body length (mm)', values: f.lengths, default: f.length }],
+    options: [
+      { key: 'length', label: 'Body length (mm)', values: f.lengths, default: f.length },
+      { key: 'gearbox', label: 'Gearbox', values: ['None', ...Object.keys(gh.ratios)], default: 'None' },
+    ],
     build(doc, o) {
       const L = Number(o.length);
-      const bodyPart = part(doc, 'box', { name: 'Body', params: { width: f.side, depth: f.side, height: L, corner_radius: f.corner }, at: [0, 0, -L / 2] });
-      const pilot = cyl(doc, 'Pilot boss', f.pilot[0], 0, f.pilot[1]);
-      const shaft = dShaft(doc, f.shaft, -2, f.shaftLength, f.flat, 15);
-      const name = `NEMA ${frame} stepper, ${L} mm`;
-      const motor = join(doc, 'Motor body', [bodyPart, pilot, shaft]);
-      const p = f.pitch / 2;
-      const holes = faceHoles(doc, f.holeSize, f.fit, f.holeDepth, [[-p, -p], [p, -p], [p, p], [-p, p]], `${f.holeSize} mounting holes`);
-      return finish(doc, cut(doc, motor, [holes], name), name, { material: 'steel_1018', color: '#3b4046' });
+      const g = gearOf(o);
+      const back = g ? g.length : 0;
+      const bodyPart = part(doc, 'box', { name: 'Body', params: { width: f.side, depth: f.side, height: L, corner_radius: f.corner }, at: [0, 0, -back - L / 2] });
+      const pieces = [bodyPart];
+      if (g) {
+        // a square adapter on the motor face, the round gear housing, and the output shaft
+        const adapter = part(doc, 'box', { name: 'Gearbox adapter', params: { width: f.side, depth: f.side, height: 6, corner_radius: f.corner }, at: [0, 0, -back + 3] });
+        pieces.push(adapter, cyl(doc, 'Gear housing', gh.d, -back + 6, back - 6), cyl(doc, 'Output pilot', gh.pilot[0], 0, gh.pilot[1]));
+        pieces.push(dShaft(doc, gh.shaft, -2, gh.shaftLength, gh.flat, gh.shaftLength - 3));
+      } else {
+        pieces.push(cyl(doc, 'Pilot boss', f.pilot[0], 0, f.pilot[1]), dShaft(doc, f.shaft, -2, f.shaftLength, f.flat, 15));
+      }
+      const name = `NEMA ${frame} stepper, ${L} mm${g ? `, ${o.gearbox} gearbox` : ''}`;
+      const motor = join(doc, 'Motor body', pieces);
+      const tools = [g
+        ? faceHoles(doc, gh.holeSize, 'tap', gh.holeDepth, onCircle(gh.pcd), `${gh.holeSize} mounting holes`)
+        : faceHoles(doc, f.holeSize, f.fit, f.holeDepth, corners(f.pitch), `${f.holeSize} mounting holes`)];
+      if (frame === '23' && !g) {
+        // the corners behind the flange are cut away, so screw heads or nuts fit there
+        const reliefs = corners(f.pitch).map(([x, y], i) => cyl(doc, `Corner relief ${i + 1}`, 11, -L - 1, L + 1 - f.holeDepth, x, y));
+        tools.push(combine(doc, 'union', reliefs[0], reliefs.slice(1), 'Corner reliefs'));
+      }
+      return finish(doc, cut(doc, motor, tools, name), name, { material: 'steel_1018', color: '#3b4046' });
     },
     behaviour(o) {
-      const [holdingTorque, amps, ohms] = NEMA_ELECTRICAL[frame][o.length];
+      const [hold, amps, ohms] = NEMA_ELECTRICAL[frame][o.length];
+      const corner = frame === '17' ? 30 : 20;
+      const g = gearOf(o);
+      // a gearhead multiplies the torque (less its losses, up to its rating) and divides the speed
+      const holdingTorque = g ? Number(Math.min(g.rated, hold * g.ratio * stageEfficiency(g.stages)).toFixed(3)) : hold;
       return {
-        kind: 'stepper', volts: frame === '17' ? 12 : 24, holdingTorque, amps, ohms, cornerRpmPerVolt: frame === '17' ? 30 : 20,
-        axis: Z_AXIS, terminals: wires(0, 0, -Number(o.length), 4),
+        kind: 'stepper', volts: frame === '17' ? 12 : 24, holdingTorque, amps, ohms,
+        cornerRpmPerVolt: g ? Number((corner / g.ratio).toFixed(3)) : corner,
+        axis: Z_AXIS, terminals: wires(0, 0, -Number(o.length) - (g?.length ?? 0), 4),
+      };
+    },
+    mount(o) {
+      const g = gearOf(o);
+      if (g) {
+        return {
+          face: 0, into: 1, pass: [{ at: [0, 0], d: gh.pilot[0] + 0.2 }],
+          screws: { size: gh.holeSize, kind: 'tapped', depth: gh.holeDepth, at: onCircle(gh.pcd) },
+          shaft: { at: [0, 0], d: gh.shaft, tip: gh.shaftLength },
+        };
+      }
+      return {
+        face: 0, into: 1, pass: [{ at: [0, 0], d: f.pilot[0] + 0.2 }],
+        screws: { size: f.holeSize, kind: frame === '17' ? 'tapped' : 'through', depth: f.holeDepth, at: corners(f.pitch) },
+        shaft: { at: [0, 0], d: f.shaft, tip: f.shaftLength },
       };
     },
   };
@@ -272,20 +376,30 @@ const BEARINGS: Record<string, [number, number, number]> = {
   '6000': [10, 26, 8], '6001': [12, 28, 8], '6200': [10, 30, 9], '6201': [12, 32, 10], '6202': [15, 35, 11], '6203': [17, 40, 12],
 };
 
-const METRIC = ['M2', 'M2.5', 'M3', 'M4', 'M5', 'M6', 'M8'];
+const METRIC = ['M1.6', 'M2', 'M2.5', 'M3', 'M4', 'M5', 'M6', 'M8'];
+/** Stock lengths of socket head screws, mm. */
+export const SCREW_LENGTHS = [3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 25, 30, 35, 40, 45, 50, 60];
 /** ISO 4762 socket head: head diameter, head height, hex key size. */
-const SHCS: Record<string, [number, number, number]> = {
-  M2: [3.8, 2, 1.5], 'M2.5': [4.5, 2.5, 2], M3: [5.5, 3, 2.5], M4: [7, 4, 3], M5: [8.5, 5, 4], M6: [10, 6, 5], M8: [13, 8, 6],
+export const SHCS: Record<string, [number, number, number]> = {
+  'M1.6': [3, 1.6, 1.5], M2: [3.8, 2, 1.5], 'M2.5': [4.5, 2.5, 2], M3: [5.5, 3, 2.5], M4: [7, 4, 3], M5: [8.5, 5, 4], M6: [10, 6, 5], M8: [13, 8, 6],
 };
 /** ISO 4032 hex nut: across flats, height. */
-const NUTS: Record<string, [number, number]> = {
-  M2: [4, 1.6], 'M2.5': [5, 2], M3: [5.5, 2.4], M4: [7, 3.2], M5: [8, 4.7], M6: [10, 5.2], M8: [13, 6.8],
+export const NUTS: Record<string, [number, number]> = {
+  'M1.6': [3.2, 1.3], M2: [4, 1.6], 'M2.5': [5, 2], M3: [5.5, 2.4], M4: [7, 3.2], M5: [8, 4.7], M6: [10, 5.2], M8: [13, 6.8],
 };
 /** ISO 7089 washer: inside, outside, thickness. */
-const WASHERS: Record<string, [number, number, number]> = {
-  M2: [2.2, 5, 0.3], 'M2.5': [2.7, 6, 0.5], M3: [3.2, 7, 0.5], M4: [4.3, 9, 0.8], M5: [5.3, 10, 1], M6: [6.4, 12, 1.6], M8: [8.4, 16, 1.6],
+export const WASHERS: Record<string, [number, number, number]> = {
+  'M1.6': [1.7, 4, 0.3], M2: [2.2, 5, 0.3], 'M2.5': [2.7, 6, 0.5], M3: [3.2, 7, 0.5], M4: [4.3, 9, 0.8], M5: [5.3, 10, 1], M6: [6.4, 12, 1.6], M8: [8.4, 16, 1.6],
 };
-const nominal = (size: string) => Number(size.slice(1));
+export const nominal = (size: string) => Number(size.slice(1));
+/** Coarse thread pitch, mm. */
+export const PITCH: Record<string, number> = { 'M1.6': 0.35, M2: 0.4, 'M2.5': 0.45, M3: 0.5, M4: 0.7, M5: 0.8, M6: 1, M8: 1.25 };
+/** Hex standoffs: across flats by thread size. */
+const STANDOFF_AF: Record<string, number> = { 'M2.5': 5, M3: 5.5 };
+/** Beam couplings: outside diameter and length, by the larger bore. */
+const couplingSize = (bore: number): [number, number] => (bore <= 4 ? [12, 18] : bore <= 8 ? [19, 25] : bore <= 10 ? [25, 30] : [32, 40]);
+export const COUPLING_BORES = ['2', '3', '3.17', '4', '5', '6', '6.35', '8', '10', '12', '14'];
+export const couplingLength = (b1: number, b2: number) => couplingSize(Math.max(b1, b2))[1];
 
 /** Fan frame size: thickness, hole spacing, screw size. */
 const FANS: Record<string, [number, number, string]> = {
@@ -332,6 +446,10 @@ export const COMPONENTS: ComponentDef[] = [
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 130', can: 20.1, flats: 15.1, length: 25, boss: [6, 1.5], shaft: [2, 8], rearBoss: [6, 1.5] }),
     behaviour: () => ({ kind: 'dc', volts: 3, rpm: 11500, noLoadAmps: 0.15, stallAmps: 1.5, axis: Z_AXIS, terminals: wires(0, 0, -25, 6) }),
+    mount: () => ({
+      face: 0, into: 1, pass: [{ at: [0, 0], d: 6.5 }], shaft: { at: [0, 0], d: 2, tip: 9.5 },
+      note: 'A 130 motor has no screw holes, so Kerf only cut a hole for its bearing boss. Hold the can with a clip, a strap or hot glue.',
+    }),
   },
   {
     id: 'n20-gear-motor',
@@ -350,6 +468,10 @@ export const COMPONENTS: ComponentDef[] = [
         axis: Z_AXIS, terminals: wires(0, 0, -24, 2.5),
       };
     },
+    mount: () => ({
+      face: 0, into: 1, pass: [{ at: [0, 0], d: 4 }], shaft: { at: [0, 0], d: 3, tip: 10 },
+      screws: { size: 'M1.6', kind: 'tapped', depth: 2.5, at: [[-4.5, 0], [4.5, 0]] },
+    }),
     build(doc) {
       const gearbox = block(doc, 'Gearbox', -6, 6, -5, 5, -9, 0);
       const canPart = cyl(doc, 'Round can', 12, -24, 15);
@@ -370,6 +492,10 @@ export const COMPONENTS: ComponentDef[] = [
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 540', can: 35.8, length: 50, boss: [12, 2], shaft: [3.17, 12], rearBoss: [10, 2], holes: { size: 'M3', depth: 4, spacing: 25 } }),
     behaviour: () => ({ kind: 'dc', volts: 7.2, rpm: 21000, noLoadAmps: 1.6, stallAmps: 42, axis: Z_AXIS, terminals: wires(0, 0, -50, 8) }),
+    mount: () => ({
+      face: 0, into: 1, pass: [{ at: [0, 0], d: 12.5 }], shaft: { at: [0, 0], d: 3.17, tip: 14 },
+      screws: { size: 'M3', kind: 'tapped', depth: 4, at: [[-12.5, 0], [12.5, 0]] },
+    }),
   },
   {
     id: 'dc-motor-775',
@@ -379,6 +505,10 @@ export const COMPONENTS: ComponentDef[] = [
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 775', can: 42, length: 66.7, boss: [17.5, 4.5], shaft: [5, 17], rearBoss: [12, 3], holes: { size: 'M4', depth: 6, spacing: 29 } }),
     behaviour: () => ({ kind: 'dc', volts: 12, rpm: 12000, noLoadAmps: 0.8, stallAmps: 40, axis: Z_AXIS, terminals: wires(0, 0, -66.7, 9) }),
+    mount: () => ({
+      face: 0, into: 1, pass: [{ at: [0, 0], d: 18 }], shaft: { at: [0, 0], d: 5, tip: 21.5 },
+      screws: { size: 'M4', kind: 'tapped', depth: 6, at: [[-14.5, 0], [14.5, 0]] },
+    }),
   },
   stepper('17'),
   stepper('23'),
@@ -411,6 +541,11 @@ export const COMPONENTS: ComponentDef[] = [
       kind: 'servo', volts: 4.8, minVolts: 3.5, maxVolts: 6, rpm: 100, stallTorque: 0.176, noLoadAmps: 0.12, stallAmps: 0.65, idleAmps: 0.006,
       axis: { at: [5.5, 0, 0], dir: [0, 0, 1] }, terminals: wires(-11.4, 0, 4, 0, 1.2),
     }),
+    // the usual servo mount: the case drops through a cut-out and the tabs rest on the plate
+    mount: () => ({
+      face: 15.9, into: -1, pass: [{ at: [0, 0], w: 23.4, h: 12.8, r: 0.5 }],
+      screws: { size: 'M2', kind: 'through', depth: 2.5, at: [[-13.9, 0], [13.9, 0]] },
+    }),
   },
   {
     id: 'ball-bearing',
@@ -429,16 +564,21 @@ export const COMPONENTS: ComponentDef[] = [
       });
       return finish(doc, cut(doc, ring, [seal(B / 2, 1), seal(-B / 2, 2)], name), name, { material: 'steel_4140', color: '#b4bcc4' });
     },
+    // pressed into a pocket flush with the plate, with a hole through the rest for the shaft
+    mount(o) {
+      const [d, D, B] = BEARINGS[o.size];
+      return { face: B / 2, into: -1, pocket: { d: D, depth: B, through: round(d + 0.35 * (D - d)) } };
+    },
   },
   {
     id: 'socket-head-screw',
     name: 'Socket head cap screw',
     category: 'Fasteners',
-    summary: 'ISO 4762 screw with a hex socket, M2 to M8. The thread is not modelled.',
+    summary: 'ISO 4762 screw with a hex socket, M1.6 to M8, 3 to 60 mm long. The thread is not modelled.',
     origin: 'centre of the underside of the head, shank along -Z, head toward +Z',
     options: [
       { key: 'size', label: 'Size', values: METRIC, default: 'M3' },
-      { key: 'length', label: 'Length (mm)', values: ['4', '6', '8', '10', '12', '16', '20', '25', '30', '35', '40', '50'], default: '10' },
+      { key: 'length', label: 'Length (mm)', values: SCREW_LENGTHS.map(String), default: '10' },
     ],
     build(doc, o) {
       const [dk, k, s] = SHCS[o.size];
@@ -456,7 +596,7 @@ export const COMPONENTS: ComponentDef[] = [
     id: 'hex-nut',
     name: 'Hex nut',
     category: 'Fasteners',
-    summary: 'ISO 4032 hex nut, M2 to M8, flats parallel to X.',
+    summary: 'ISO 4032 hex nut, M1.6 to M8, flats parallel to X.',
     origin: 'centre, axis along Z',
     options: [{ key: 'size', label: 'Size', values: METRIC, default: 'M3' }],
     build(doc, o) {
@@ -470,13 +610,61 @@ export const COMPONENTS: ComponentDef[] = [
     id: 'washer',
     name: 'Flat washer',
     category: 'Fasteners',
-    summary: 'ISO 7089 plain washer, M2 to M8.',
+    summary: 'ISO 7089 plain washer, M1.6 to M8.',
     origin: 'centre, axis along Z',
     options: [{ key: 'size', label: 'Size', values: METRIC, default: 'M3' }],
     build(doc, o) {
       const [d1, d2, h] = WASHERS[o.size];
       const w = part(doc, 'tube', { name: `${o.size} washer`, params: { outer_diameter: d2, inner_diameter: d1, height: h } });
       return body(doc, `${o.size} washer`, [w], STEEL);
+    },
+  },
+  {
+    id: 'shaft-coupling',
+    name: 'Shaft coupling',
+    category: 'Couplings',
+    summary: 'Aluminium beam coupling that joins two shafts and takes up a little misalignment, for example a Ø5 mm stepper shaft to a Ø8 mm leadscrew. Bores 2 to 14 mm; 12 to 32 mm across. Set screws hold each shaft.',
+    origin: 'centre of the end with the first bore, axis along +Z',
+    options: [
+      { key: 'bore1', label: 'Bore 1 (mm)', values: COUPLING_BORES, default: '5' },
+      { key: 'bore2', label: 'Bore 2 (mm)', values: COUPLING_BORES, default: '8' },
+    ],
+    build(doc, o) {
+      const b1 = Number(o.bore1), b2 = Number(o.bore2);
+      const [D, L] = couplingSize(Math.max(b1, b2));
+      const name = `${o.bore1} × ${o.bore2} mm coupling`;
+      const blank = cyl(doc, 'Coupling blank', D, 0, L);
+      const tools = [
+        cyl(doc, `Bore ${o.bore1} mm`, b1, -1, L / 2 + 1),
+        cyl(doc, `Bore ${o.bore2} mm`, b2, L / 2, L / 2 + 1),
+        // the flexible beams: two narrow grooves around the middle
+        ...[L * 0.4, L * 0.6].map((z, i) => part(doc, 'tube', {
+          name: `Beam groove ${i + 1}`, params: { outer_diameter: D + 2, inner_diameter: Math.max(b1, b2) + 1.5, height: 0.8 }, at: [0, 0, round(z)],
+        })),
+        // a set screw at each end
+        ...[L * 0.15, L * 0.85].map((z, i) => part(doc, 'cylinder', {
+          name: `Set screw hole ${i + 1}`, params: { diameter: D <= 12 ? 2.5 : 3, height: D / 2 + 1 }, at: [round(D / 4 + 0.5), 0, round(z)], rot: [0, 90, 0],
+        })),
+      ];
+      return finish(doc, cut(doc, blank, tools, name), name, { material: 'aluminum_6061', color: '#c9ced3' });
+    },
+  },
+  {
+    id: 'standoff',
+    name: 'Hex standoff',
+    category: 'Fasteners',
+    summary: 'Female-female hex spacer for raising a circuit board off a plate, M2.5 or M3, 5 to 20 mm long.',
+    origin: 'centre, axis along Z',
+    options: [
+      { key: 'size', label: 'Thread', values: ['M2.5', 'M3'], default: 'M3' },
+      { key: 'length', label: 'Length (mm)', values: ['5', '6', '8', '10', '12', '15', '20'], default: '10' },
+    ],
+    build(doc, o) {
+      const L = Number(o.length);
+      const name = `${o.size} × ${L} standoff`;
+      const hex = part(doc, 'extrude', { name: 'Hexagon', params: { points: hexagon(STANDOFF_AF[o.size]), height: L } });
+      const bore = cyl(doc, 'Threaded bore', nominal(o.size) * 0.82, -L, 2 * L);
+      return finish(doc, cut(doc, hex, [bore], name), name, { material: 'brass_c360', color: '#c4a352' });
     },
   },
   {
@@ -491,6 +679,10 @@ export const COMPONENTS: ComponentDef[] = [
       const p = part(doc, 'extrude', { name: 'Profile', params: { points: tSlot2020(), holes: [circle(4.2, 24)], height: L }, at: [0, 0, L / 2] });
       return body(doc, `2020 extrusion, ${L} mm`, [p], { material: 'aluminum_6061', color: '#c3c9cf' });
     },
+    mount: () => ({
+      face: 0, into: -1, screws: { size: 'M5', kind: 'tapped', depth: 15, at: [[0, 0]] },
+      note: 'One screw into the centre bore lets the extrusion turn: add a corner bracket as well.',
+    }),
   },
   {
     id: 'arduino-uno',
@@ -519,6 +711,13 @@ export const COMPONENTS: ComponentDef[] = [
       ];
       return body(doc, 'Arduino Uno', parts, { material: 'pla', color: '#1f7a8c' });
     },
+    mount: () => ({
+      face: 0, into: -1,
+      screws: {
+        size: 'M3', kind: 'standoff', depth: 10, board: 1.6,
+        at: ([[13.97, 2.54], [15.24, 50.8], [66.04, 7.62], [66.04, 35.56]] as Vec2[]).map(([x, y]) => [round(x - 34.3), round(y - 26.65)] as Vec2),
+      },
+    }),
   },
   {
     id: 'raspberry-pi-4',
@@ -548,6 +747,10 @@ export const COMPONENTS: ComponentDef[] = [
       ];
       return body(doc, 'Raspberry Pi 4', parts, { material: 'pla', color: '#2e8b57' });
     },
+    mount: () => ({
+      face: 0, into: -1,
+      screws: { size: 'M2.5', kind: 'standoff', depth: 10, board: 1.4, at: [[-39, -24.5], [19, -24.5], [19, 24.5], [-39, 24.5]] },
+    }),
   },
   {
     id: 'cooling-fan',
@@ -583,6 +786,15 @@ export const COMPONENTS: ComponentDef[] = [
       const S = Number(o.size);
       const [volts, rpm, amps, airflow] = FAN_RATINGS[o.size];
       return { kind: 'fan', volts, rpm, amps, airflow, axis: Z_AXIS, terminals: wires(S * 0.42, -S * 0.42, FANS[o.size][0] / 2, 1.2) };
+    },
+    mount(o) {
+      const S = Number(o.size);
+      const [T, pitch, screw] = FANS[o.size];
+      const p = pitch / 2;
+      return {
+        face: 0, into: -1, pass: [{ at: [0, 0], d: round(S * 0.94) }],
+        screws: { size: screw, kind: 'through', depth: T, at: [[-p, -p], [p, -p], [p, p], [-p, p]] },
+      };
     },
   },
   {

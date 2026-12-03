@@ -7,7 +7,10 @@ import {
 import type { CombineOp, Doc, DriveSetting, PatternSpec, RunSettings, ShapeType, SimResolution, Vec3 } from './core/types';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { findInterference, toBufferGeometry } from './core/analysis';
-import { dropAt, insertComponent } from './core/components';
+import { dropAt, getComponent, insertComponent } from './core/components';
+import {
+  applySuggestion, mountComponent, mountSpecFor, rebuildComponent, unmountComponent, type MountTarget,
+} from './core/mount';
 import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
 import { Viewport } from './viewport/viewport';
 import { createBackend } from '@backend';
@@ -66,6 +69,8 @@ export class App {
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
+  /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
+  mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
   status = '';
   private listeners = new Set<() => void>();
   private saveTimer = 0;
@@ -166,6 +171,7 @@ export class App {
 
   setMode(mode: Mode) {
     if (this.mode === mode) return;
+    this.cancelMount();
     this.mode = mode;
     this.setFacePick(null);
     if (mode === 'simulate') {
@@ -327,6 +333,94 @@ export class App {
     this.store.select([nid]);
     this.viewport.fitAll();
     this.setStatus(`Added ${this.store.doc.nodes[nid].name}. Its parts are listed under it in Parts: select one to change its size.`);
+  }
+
+  // ------------------------------------------------------------------ mount
+
+  /**
+   * Starts placing a component with Mount: it follows the pointer over flat
+   * faces, and a click fastens it there. `existing` re-mounts a component that
+   * is already in the design.
+   */
+  startMount(component: string, options: Record<string, string> = {}, existing: string | null = null) {
+    const def = getComponent(component);
+    const spec = mountSpecFor(component, options);
+    if (!def || !spec) return;
+    if (this.mode !== 'design') this.setMode('design');
+    const engine = new GeometryEngine();
+    let geometry;
+    try {
+      const doc = createDoc();
+      const id = insertComponent(doc, component, options);
+      const solid = engine.worldSolid(doc, id);
+      if (!solid) return;
+      geometry = toBufferGeometry(solid);
+      solid.delete();
+    } finally {
+      engine.dispose();
+    }
+    const doc = this.store.doc;
+    const exclude = existing ? [existing, ...(doc.nodes[existing]?.mount?.hardware ?? [])] : [];
+    this.mounting = { component, options, existing, name: existing ? doc.nodes[existing].name : def.name };
+    this.viewport.setMountPick({ spec, geometry, exclude, onPick: (t) => this.mountAt(t) });
+    this.setStatus(`Click a flat face to mount the ${this.mounting.name} on. R turns it, F puts it on the far side of the plate, Esc stops.`);
+  }
+
+  cancelMount() {
+    if (!this.mounting) return;
+    this.mounting = null;
+    this.viewport.setMountPick(null);
+    this.setStatus('');
+  }
+
+  /** Mounts the component being placed at a face. Stays in placing mode when it cannot go there. */
+  mountAt(target: MountTarget) {
+    const m = this.mounting;
+    if (!m) return;
+    let report: ReturnType<typeof mountComponent> | undefined;
+    const id = this.tryApply(`Mount ${m.name}`, (d) => {
+      const cid = m.existing ?? insertComponent(d, m.component, m.options);
+      report = mountComponent(d, this.engine, cid, target);
+      return cid;
+    });
+    if (!id || !report) return;
+    this.cancelMount();
+    this.store.select([id]);
+    this.setStatus(report.summary);
+    for (const w of report.warnings) toast(w, 'info', 7000);
+  }
+
+  /** Takes a component's mount off: removes its screws and the holes Mount cut. */
+  unmount(id: string) {
+    const n = this.store.doc.nodes[id];
+    if (!n?.mount) return;
+    if (this.tryApply(`Remove mount of ${n.name}`, (d) => { unmountComponent(d, id); return true; })) {
+      this.setStatus(`Removed the screws and holes that held ${n.name}. It stays where it was.`);
+    }
+  }
+
+  /** Changes a component's options (size, gearbox...) where it is. A mounted one is mounted again with screws to suit. */
+  changeComponent(id: string, options: Record<string, string>) {
+    const n = this.store.doc.nodes[id];
+    if (!n?.component) return;
+    let report: ReturnType<typeof rebuildComponent> = null;
+    const ok = this.tryApply(`Change ${n.name}`, (d) => { report = rebuildComponent(d, this.engine, id, options); return true; });
+    if (!ok) return;
+    const r = report as ReturnType<typeof rebuildComponent>;
+    this.setStatus(r ? r.summary : `Changed to ${this.store.doc.nodes[id].name}.`);
+    for (const w of r?.warnings ?? []) toast(w, 'info', 7000);
+  }
+
+  /** Applies a suggested gearbox, coupling or gear stage. */
+  applySuggestion(id: string, suggestion: string) {
+    const n = this.store.doc.nodes[id];
+    if (!n) return;
+    let res: ReturnType<typeof applySuggestion> | undefined;
+    const ok = this.tryApply(`Add to ${n.name}`, (d) => { res = applySuggestion(d, this.engine, id, suggestion); return true; });
+    if (!ok || !res) return;
+    if (res.added.length) this.store.select(res.added);
+    this.setStatus(res.summary);
+    for (const w of res.warnings) toast(w, 'info', 7000);
   }
 
   worldBox(id: string): Box3 | null {

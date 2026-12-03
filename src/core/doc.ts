@@ -530,6 +530,8 @@ export function duplicate(doc: Doc, id: string, offset: Vec3 = [0, 0, 0], name?:
   const nid = cloneSubtree(doc, id, src.parent, new Map());
   const copy = getNode(doc, nid);
   copy.name = uniqueName(doc, name?.trim() || src.name);
+  delete copy.mount; // the copy is not fastened to anything
+
   const w = worldTransform(doc, id);
   const siblings = siblingsOf(doc, src.parent);
   siblings.splice(siblings.indexOf(id) + 1, 0, nid);

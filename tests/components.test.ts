@@ -85,7 +85,7 @@ describe('components', () => {
   it('lists the catalogue for the assistant', () => {
     const text = componentCatalog();
     expect(text).toContain('- nema-17: NEMA 17 stepper motor.');
-    expect(text).toContain('Options: length: 34|40|48|60 (default 40).');
+    expect(text).toContain('Options: length: 34|40|48|60 (default 40); gearbox: None|5.18:1|13.73:1|26.85:1|51:1 (default None).');
     expect(text.length).toBeLessThan(6000);
   });
 });

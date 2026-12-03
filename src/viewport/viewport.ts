@@ -24,6 +24,8 @@ import { colormap, sampleField, type SimResult } from '../sim/run';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
 import type { Mechanism, RunState } from '../core/mechanism';
+import { mountFrame, type MountTarget } from '../core/mount';
+import type { MountSpec } from '../core/components';
 
 export type ViewName = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'right' | 'left';
 export type GizmoMode = 'translate' | 'rotate' | null;
@@ -169,7 +171,13 @@ export class Viewport {
     el.addEventListener('pointerdown', (e) => { this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() }; });
     el.addEventListener('pointerup', (e) => this.onPointerUp(e));
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
-    el.addEventListener('pointerleave', () => this.setHover(null));
+    el.addEventListener('pointerleave', () => {
+      this.setHover(null);
+      if (this.mountPick) {
+        this.mountPick.last = null;
+        this.updateMountGhost();
+      }
+    });
     el.addEventListener('dblclick', () => { if (!this.pushPull) this.fitSelection(); });
     // push/pull listens on the container in the capture phase, so a drag on a face
     // starts before the orbit controls see the pointer
@@ -387,7 +395,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -612,6 +620,11 @@ export class Viewport {
     if (!down || e.button !== 0) return;
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return; // it was a drag
     if ((this.gizmo as any).dragging || (this.gizmo as any).axis) return;
+    if (this.mountPick) {
+      const t = this.mountTargetAt(e);
+      if (t) this.mountPick.onPick(t.target);
+      return;
+    }
     if (this.measuring) return this.onMeasureClick(e);
     if (this.facePick) {
       const face = this.faceUnder(e);
@@ -635,6 +648,11 @@ export class Viewport {
     this.lastMove = now;
     if (this.facePick) {
       this.showHoverFace(this.faceUnder(e));
+      return;
+    }
+    if (this.mountPick) {
+      this.mountPick.last = { offsetX: e.offsetX, offsetY: e.offsetY };
+      this.updateMountGhost();
       return;
     }
     if (this.pushPull) {
@@ -865,6 +883,147 @@ export class Viewport {
     const label = new CSS2DObject(el);
     label.position.copy(end).addScaledVector(d.normal, tick * 5);
     this.ppGroup.add(line, label);
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- mount placing
+
+  private mountPick: {
+    spec: MountSpec;
+    ghost: Group;
+    spin: number;
+    flip: boolean;
+    exclude: string[];
+    onPick: (t: MountTarget) => void;
+    last: { offsetX: number; offsetY: number } | null;
+    face: { id: string; mesh: Mesh } | null;
+  } | null = null;
+
+  get mounting(): boolean {
+    return !!this.mountPick;
+  }
+
+  /**
+   * Placing mode for Mount: a see-through copy of the component follows the
+   * pointer over flat faces, and a click calls `onPick`. `geometry` is the
+   * component in its own frame. Pass null to stop.
+   */
+  setMountPick(opts: { spec: MountSpec; geometry: BufferGeometry; exclude: string[]; onPick: (t: MountTarget) => void } | null) {
+    const old = this.mountPick;
+    if (old) {
+      old.ghost.removeFromParent();
+      old.ghost.traverse((o) => {
+        if (o instanceof Mesh || o instanceof LineSegments) {
+          o.geometry.dispose();
+          (o.material as Material).dispose();
+        }
+      });
+      this.clearMountFace();
+      this.mountPick = null;
+    }
+    this.renderer.domElement.style.cursor = '';
+    if (opts) {
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+      const mesh = new Mesh(opts.geometry, new MeshStandardMaterial({
+        color: COLORS.dykem, transparent: true, opacity: 0.5, depthWrite: false, roughness: 0.6,
+      }));
+      const edges = new LineSegments(new EdgesGeometry(opts.geometry, 30), new LineBasicMaterial({ color: COLORS.dykem, transparent: true, opacity: 0.9 }));
+      mesh.renderOrder = edges.renderOrder = 4;
+      const ghost = new Group();
+      ghost.add(mesh, edges);
+      ghost.matrixAutoUpdate = false;
+      ghost.visible = false;
+      this.scene.add(ghost);
+      this.mountPick = { ...opts, ghost, spin: 0, flip: false, last: null, face: null };
+      this.renderer.domElement.style.cursor = 'crosshair';
+    }
+    this.attachGizmo();
+    this.invalidate();
+  }
+
+  /** Turns the component a quarter turn about the face's normal while placing. */
+  mountTurn() {
+    if (!this.mountPick) return;
+    this.mountPick.spin = (this.mountPick.spin + 90) % 360;
+    this.updateMountGhost();
+  }
+
+  /** Puts the component on the far side of the plate while placing. */
+  mountFlip() {
+    if (!this.mountPick) return;
+    this.mountPick.flip = !this.mountPick.flip;
+    this.updateMountGhost();
+  }
+
+  private clearMountFace() {
+    const f = this.mountPick?.face;
+    if (!f) return;
+    f.mesh.removeFromParent();
+    f.mesh.geometry.dispose();
+    (f.mesh.material as Material).dispose();
+    this.mountPick!.face = null;
+  }
+
+  /** Where a click would mount the component: the flat face under the pointer, snapped to whole millimetres from its centre. */
+  private mountTargetAt(e: { offsetX: number; offsetY: number }): { target: MountTarget; face: PlanarFace; id: string } | null {
+    const mp = this.mountPick;
+    if (!mp) return null;
+    const hit = this.raycast(e).find((x) => {
+      const id = x.object.userData.id as string | undefined;
+      return id && !mp.exclude.includes(id) && this.bodies.has(id) && !this.bodies.get(id)!.isCutter;
+    });
+    if (!hit?.face) return null;
+    const id = hit.object.userData.id as string;
+    const b = this.bodies.get(id)!;
+    const local = hit.point.clone().applyMatrix4(b.group.matrixWorld.clone().invert());
+    const face = faceAt(this.facesOf(id), local, hit.face.normal);
+    if (!face) return null;
+    const N = face.normal.clone().transformDirection(b.group.matrixWorld).normalize();
+    const c = face.centroid.clone().applyMatrix4(b.group.matrixWorld);
+    const ref = Math.abs(N.x) > 0.9 ? new Vector3(0, 1, 0) : new Vector3(1, 0, 0);
+    const u = ref.addScaledVector(N, -ref.dot(N)).normalize();
+    const v = new Vector3().crossVectors(N, u);
+    const d = hit.point.clone().sub(c);
+    const magnet = Math.max(2, 10 * this.worldPerPixel(c));
+    const snap = (x: number) => (Math.abs(x) < magnet ? 0 : Math.round(x));
+    let p = c.clone().addScaledVector(u, snap(d.dot(u))).addScaledVector(v, snap(d.dot(v)));
+    let n = N;
+    if (mp.flip) {
+      const through = new Raycaster(p.clone().addScaledVector(N, 0.01), N.clone().negate()).intersectObject(b.mesh, false).find((x) => x.distance > 0.06);
+      if (!through) return null;
+      p = p.addScaledVector(N, -(through.distance - 0.01));
+      n = N.clone().negate();
+    }
+    const r = (x: number) => Number(x.toFixed(3));
+    return { target: { body: id, point: [r(p.x), r(p.y), r(p.z)], normal: [r(n.x), r(n.y), r(n.z)], spin: mp.spin }, face, id };
+  }
+
+  private updateMountGhost() {
+    const mp = this.mountPick;
+    if (!mp) return;
+    const t = mp.last ? this.mountTargetAt(mp.last) : null;
+    if (!t) {
+      mp.ghost.visible = false;
+      this.clearMountFace();
+      this.renderer.domElement.style.cursor = mp.last ? 'not-allowed' : 'crosshair';
+      this.invalidate();
+      return;
+    }
+    this.renderer.domElement.style.cursor = 'crosshair';
+    mp.ghost.matrix.copy(mountFrame(mp.spec, t.target.point, t.target.normal, t.target.spin));
+    mp.ghost.matrixWorldNeedsUpdate = true;
+    mp.ghost.visible = true;
+    if (mp.face?.id !== t.id || (mp.face.mesh.userData.face !== t.face)) {
+      this.clearMountFace();
+      const b = this.bodies.get(t.id);
+      if (b) {
+        const mesh = this.faceMesh(t.face, COLORS.dykem, 0.22);
+        mesh.userData.face = t.face;
+        b.group.add(mesh);
+        mp.face = { id: t.id, mesh };
+      }
+    }
     this.invalidate();
   }
 

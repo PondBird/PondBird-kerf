@@ -14,6 +14,9 @@ import { getMaterial } from '../core/materials';
 import { worldMatrix } from '../core/doc';
 import { describeFace, faceBySide, planarFaces, toFaceRef, type Side } from '../sim/faces';
 import { COMPONENTS, getComponent, insertComponent } from '../core/components';
+import {
+  applySuggestion, mountComponent, rebuildComponent, suggestionsFor, unmountComponent, type MountReport, type SuggestionResult,
+} from '../core/mount';
 import { verdict, type SimResult } from '../sim/run';
 import { analyzeMechanism, solveMechanism } from '../core/mechanism';
 
@@ -166,6 +169,22 @@ export const schemas = {
     resolution: z.enum(['coarse', 'medium', 'fine']).describe('Mesh density. medium (default) takes a few seconds; fine is slower and resolves thin walls and small features better').optional(),
   }),
   run_simulation: z.object({}),
+  mount_component: z.object({
+    component: z.enum(COMPONENTS.map((c) => c.id) as [string, ...string[]]).describe('A new component to add and mount. Give this or id.').optional(),
+    options: z.record(z.string(), z.union([z.string(), z.number()])).describe('Options for a new component, as for add_component').optional(),
+    id: z.string().describe('A component already in the design to mount, or to move to another face. Give this or component.').optional(),
+    on: z.string().describe('Top-level body to fasten it to: a plate, panel, bracket or enclosure wall'),
+    side: FaceSel.shape.side.describe('Which face of that body, by the world direction its outward normal points. The component goes on that side, square to the face; a motor\'s shaft points through the plate.'),
+    at: FaceSel.shape.at,
+    point: vec3('Where on that face the component\'s centre goes, world mm (projected onto the face). Omit for the middle of the face.').optional(),
+    spin: num('Turn about the face normal in degrees, usually a multiple of 90. Default 0: the component\'s X axis follows world X (world Y on faces that face ±x).').optional(),
+  }),
+  change_component: z.object({
+    id: z.string().describe('A library component in the design'),
+    options: z.record(z.string(), z.union([z.string(), z.number()])).describe('New option values, e.g. {"gearbox": "13.73:1"} or {"size": "6202"}. A mounted component is mounted again with screws to suit.').optional(),
+    add: z.string().describe('Id of a suggestion to apply (from mount_component\'s or change_component\'s suggestions): a gearbox, a coupling or a gear stage').optional(),
+    remove_mount: z.boolean().describe('Take the mount off: delete its screws, washers and nuts and the holes it cut. The component stays where it is.').optional(),
+  }),
   run_mechanism: z.object({
     drives: z.array(z.object({
       id: z.string().describe('Body id of a motor, stepper, servo or fan from the component catalogue'),
@@ -201,6 +220,8 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
+  mount_component: 'Fastens a library component (motor, servo, bearing, fan, board, extrusion) to a flat face of a plate the way it would really be fixed: places it square on the face, measures the plate thickness, cuts the clearance holes, openings, cut-outs and bearing pockets into the plate, picks stock screw lengths for the plate and the thread depth (counterboring when the plate is too thick), and adds the screws, washers, nuts and standoffs as bodies. Returns the plate\'s id afterwards (a plain plate becomes a cut body with a new id), the fasteners, what was cut, warnings (holes off the edge, a plate thinner than a bearing) and suggestions that fit it (gearboxes, couplings, gear stages) to apply with change_component. Prefer this to placing a component and cutting holes by hand.',
+  change_component: 'Changes a library component where it is: new options (size, length, gearbox), applying a suggestion by id (a gearbox, a shaft coupling, or a gear stage with pinion, gear and axle), or removing its mount. Keeps its id, so Run settings still apply. Returns what changed and fresh suggestions.',
   run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
 };
 
@@ -553,6 +574,81 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         };
         const running = report.motors.filter((x) => x.status === 'running' || x.status === 'servo').length;
         return ok(m.drivers.length ? `Ran the design: ${running} of ${m.drivers.length} motor${m.drivers.length > 1 ? 's' : ''} turning` : 'Nothing in the design can run', report);
+      }
+
+      case 'mount_component': {
+        if (!input.component === !input.id) throw new Error('Give either component (a new one from the catalogue) or id (one already in the design).');
+        const doc = store.doc;
+        // A plate that an earlier mount cut is now inside the cut body: mount on that body instead.
+        let on: string = input.on;
+        while (getNode(doc, on).parent) on = getNode(doc, on).parent!;
+        const plate = getNode(doc, on);
+        const solid = engine.localSolid(doc, on);
+        if (!solid) throw new Error(`${plate.name} has no geometry`);
+        const W = worldMatrix(doc, on);
+        const face = describeFace(faceBySide(planarFaces(solid), W, input.side as Side, input.at), W);
+        let point = face.center;
+        if (input.point) {
+          const [px, py, pz] = input.point as Vec3;
+          const [nx, ny, nz] = face.normal;
+          const k = (px - face.center[0]) * nx + (py - face.center[1]) * ny + (pz - face.center[2]) * nz;
+          point = [px - k * nx, py - k * ny, pz - k * nz];
+        }
+        const name = input.id ? getNode(doc, input.id).name : getComponent(input.component)!.name;
+        let report: MountReport | undefined;
+        const id = store.apply(`Mount ${name}`, (d) => {
+          const cid: string = input.id ?? insertComponent(d, input.component, input.options ?? {});
+          report = mountComponent(d, engine, cid, { body: on, point, normal: face.normal, spin: input.spin ?? 0 });
+          return cid;
+        });
+        const rep = report!;
+        return ok(rep.summary, {
+          id,
+          component: describeNode(store.doc, engine, id, true),
+          plate_id: rep.plate,
+          plate_thickness_mm: rep.thickness,
+          fasteners: rep.hardware,
+          cut: rep.holes,
+          ...(rep.warnings.length ? { warnings: rep.warnings } : {}),
+          suggestions: suggestionsFor(store.doc, id).map(({ id: sid, title, detail }) => ({ id: sid, title, detail })),
+        });
+      }
+
+      case 'change_component': {
+        const n = getNode(store.doc, input.id);
+        if (!n.component) throw new Error(`${n.name} is not a library component.`);
+        if (!input.options && !input.add && !input.remove_mount) throw new Error('Give options, add or remove_mount.');
+        const said: string[] = [];
+        const warnings: string[] = [];
+        let added: string[] = [];
+        if (input.remove_mount) {
+          if (!n.mount) throw new Error(`${n.name} is not mounted.`);
+          store.apply(`Remove mount of ${n.name}`, (d) => unmountComponent(d, input.id));
+          said.push(`Removed the mount of ${n.name}.`);
+        }
+        if (input.options) {
+          const opts = Object.fromEntries(Object.entries(input.options as Record<string, unknown>).map(([k, v]) => [k, String(v)]));
+          let report: MountReport | null = null;
+          store.apply(`Change ${n.name}`, (d) => { report = rebuildComponent(d, engine, input.id, opts); });
+          const r2 = report as MountReport | null;
+          said.push(`Changed to ${store.doc.nodes[input.id].name}.`, ...(r2 ? [r2.summary] : []));
+          warnings.push(...(r2?.warnings ?? []));
+        }
+        if (input.add) {
+          let res: SuggestionResult | undefined;
+          store.apply(`Add to ${n.name}`, (d) => { res = applySuggestion(d, engine, input.id, input.add); });
+          said.push(res!.summary);
+          warnings.push(...res!.warnings);
+          added = res!.added;
+        }
+        const now = store.doc.nodes[input.id];
+        return ok(said.join(' '), {
+          id: input.id, name: now.name, options: now.component!.options,
+          ...(now.mount ? { mounted_on: now.mount.plate, fasteners: now.mount.hardware.map((h) => store.doc.nodes[h]?.hardware).filter(Boolean) } : {}),
+          ...(added.length ? { added: added.map((a) => describeNode(store.doc, engine, a, true)) } : {}),
+          ...(warnings.length ? { warnings } : {}),
+          suggestions: suggestionsFor(store.doc, input.id).map(({ id: sid, title, detail }) => ({ id: sid, title, detail })),
+        });
       }
 
       case 'run_simulation': {

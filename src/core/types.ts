@@ -74,6 +74,34 @@ interface NodeBase {
   component?: ComponentTag;
   /** A piece of a component that turns when it runs: a motor shaft, fan blades, a servo output. */
   rotor?: boolean;
+  /** Set on a component fastened to a plate with Mount: what was cut and added, so it can be undone or redone. */
+  mount?: MountRecord;
+  /** Set on screws, washers, nuts and standoffs that Mount added (one body may hold several). */
+  hardware?: HardwareTag;
+}
+
+export interface MountRecord {
+  /** The top-level body that was cut. */
+  plate: string;
+  /** The hole tool inside the plate's cut. */
+  cut: string;
+  /** The screw, washer, nut and standoff bodies added. */
+  hardware: string[];
+  /** True when Mount turned a plain plate into a cut body (so removing the mount can turn it back). */
+  wrapped: boolean;
+  /** Where it was mounted: a point on the plate's face, the face's outward normal, and the turn about it. */
+  point: Vec3;
+  normal: Vec3;
+  spin: number;
+  /** Plate thickness at the component's centre. */
+  thickness: number;
+}
+
+export interface HardwareTag {
+  kind: 'screw' | 'washer' | 'nut' | 'standoff';
+  size: string;
+  length?: number;
+  count: number;
 }
 
 /** Which library component a body is, and where the component's own origin sits in the body. */

@@ -5,6 +5,8 @@ import { MATERIALS, getMaterial } from '../core/materials';
 import { HOLE_SIZES } from '../core/holes';
 import { evalLength, evalNumber, fmt } from '../core/expr';
 import { massProperties } from '../core/analysis';
+import { componentOptions, getComponent } from '../core/components';
+import { describeHardware, suggestionsFor } from '../core/mount';
 import { h } from './dom';
 
 const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
@@ -123,6 +125,54 @@ export function createProperties(app: App) {
     return out;
   }
 
+  /** Options, mounting and suggestions for a library component. */
+  function componentSection(n: DocNode): HTMLElement | null {
+    const doc = app.store.doc;
+    if (n.hardware) {
+      return h('div', { class: 'comp-section' },
+        h('h3', {}, 'Fasteners'),
+        h('p', { class: 'muted small' }, `${describeHardware(n.hardware)}, added by Mount. Deleting a mount's component does not delete these.`));
+    }
+    const tag = n.component;
+    const def = tag && getComponent(tag.id);
+    if (n.parent || !tag || !def) return null;
+    let opts: Record<string, string>;
+    try {
+      opts = componentOptions(def, tag.options);
+    } catch {
+      return null;
+    }
+    const out = h('div', { class: 'comp-section' }, h('h3', {}, def.name));
+    if (def.options?.length) {
+      out.append(h('div', { class: 'grid2' }, def.options.map((o) => selectField(`opt-${o.key}`, o.label, opts[o.key],
+        o.values.map((v) => ({ value: v, label: v })), (v) => app.changeComponent(n.id, { [o.key]: v })))));
+    }
+    const m = n.mount;
+    if (m) {
+      const plate = doc.nodes[m.plate];
+      const parts = m.hardware.map((id) => doc.nodes[id]?.hardware).filter((x) => !!x).map((x) => describeHardware(x!));
+      out.append(h('p', { class: 'small' },
+        `Mounted on ${plate?.name ?? 'a body that has been deleted'} (${fmt(m.thickness, 2)} mm thick)${parts.length ? ` with ${parts.join(', ')}` : ''}.`));
+      out.append(h('div', { class: 'btn-row' },
+        h('button', { class: 'btn', type: 'button', onclick: () => app.startMount(def.id, opts, n.id) }, 'Move to another face'),
+        h('button', { class: 'btn', type: 'button', onclick: () => app.unmount(n.id) }, 'Remove mount')));
+    } else if (def.mount) {
+      out.append(h('div', { class: 'btn-row' },
+        h('button', { class: 'btn', type: 'button', onclick: () => app.startMount(def.id, opts, n.id) }, 'Mount on a face')),
+      h('p', { class: 'muted small' }, 'Click a face of a plate: Kerf cuts the holes and adds the screws, washers and nuts.'));
+    }
+    const ideas = suggestionsFor(doc, n.id);
+    if (ideas.length) {
+      out.append(h('h4', {}, 'Fits this part'), h('ul', { class: 'suggestions' }, ideas.map((s) => h('li', {},
+        h('div', {}, h('strong', {}, s.title), h('span', { class: 'muted small' }, s.detail)),
+        h('button', {
+          class: 'btn small', type: 'button', 'aria-label': `${s.action.kind === 'option' ? 'Use' : 'Add'} ${s.title}`,
+          onclick: () => app.applySuggestion(n.id, s.id),
+        }, s.action.kind === 'option' ? 'Use' : 'Add')))));
+    }
+    return out;
+  }
+
   function info(n: DocNode): HTMLElement | null {
     if (n.parent) return null;
     const solid = app.evalResult?.bodies.get(n.id);
@@ -158,7 +208,8 @@ export function createProperties(app: App) {
       return;
     }
     const n = getNode(doc, sel[0]);
-    title.textContent = n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : 'Pattern';
+    title.textContent = n.component && !n.parent ? 'Component' : n.hardware ? 'Fasteners'
+      : n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : 'Pattern';
     const nameId = `f${++fieldSeq}`;
     const name = h('input', { id: nameId, type: 'text', value: n.name, dataset: { key: 'name' }, autocomplete: 'off' });
     const commitName = () => { if (name.value.trim() && name.value !== n.name) edit(n.id, 'Rename', { name: name.value }); };
@@ -167,7 +218,7 @@ export function createProperties(app: App) {
     body.append(h('div', { class: 'field wide' }, h('label', { for: nameId }, 'Name'), name));
 
     if (n.kind === 'part') body.append(h('div', { class: 'grid2' }, partFields(n)));
-    if (n.kind === 'combine') {
+    if (n.kind === 'combine' && !n.component && !n.hardware) {
       body.append(selectField('op', 'Operation', n.op, [
         { value: 'union', label: 'Join' }, { value: 'subtract', label: 'Cut' }, { value: 'intersect', label: 'Intersect' }],
       (v) => edit(n.id, 'Change operation', { op: v as 'union' })));
@@ -191,6 +242,9 @@ export function createProperties(app: App) {
         body.append(grid);
       }
     }
+
+    const comp = componentSection(n);
+    if (comp) body.append(comp);
 
     const t = worldTransform(doc, n.id);
     body.append(
