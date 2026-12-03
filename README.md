@@ -2,7 +2,13 @@
 
 Parametric 3D design and stress simulation for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
 
-## Run it
+**Use it online:** https://pondbird.github.io/PondBird-kerf/
+
+## Website
+
+The site is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds the app and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
+
+## Run it locally
 
 ```bash
 npm install
