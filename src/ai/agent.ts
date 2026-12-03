@@ -1,8 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { SYSTEM_PROMPT } from './prompt';
-import { executeTool, modelState, toolDefinitions, type ToolContext, type ToolOutcome } from './tools';
+import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
+import { AssistantError, type AgentEvents, type AssistantBackend, type Effort } from './types';
 
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh';
+export { AssistantError, type AgentEvents, type Effort };
 
 export interface AISettings {
   apiKey: string;
@@ -16,23 +17,6 @@ export const MODELS = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', note: 'Fastest, lowest cost' },
 ];
 
-export interface AgentEvents {
-  /** Text the assistant writes to the user. */
-  onText(delta: string): void;
-  /** A short progress note between tool calls. */
-  onProgress(text: string): void;
-  onToolStart(id: string, name: string): void;
-  onToolDone(id: string, name: string, outcome: ToolOutcome): void;
-  /** Called when a new assistant message starts, so the UI can open a new text block. */
-  onStep(): void;
-}
-
-export class AssistantError extends Error {
-  constructor(message: string, readonly kind: 'auth' | 'billing' | 'rate' | 'overloaded' | 'refusal' | 'network' | 'other') {
-    super(message);
-  }
-}
-
 type Msg = Anthropic.Beta.BetaMessageParam;
 
 const MAX_STEPS = 40;
@@ -41,7 +25,7 @@ const MAX_STEPS = 40;
  * Runs the conversation with Claude. The tools act directly on the design in the
  * browser, so the loop runs here rather than on a server.
  */
-export class DesignAssistant {
+export class DesignAssistant implements AssistantBackend {
   messages: Msg[] = [];
   private tools = toolDefinitions();
   private client: Anthropic | null = null;

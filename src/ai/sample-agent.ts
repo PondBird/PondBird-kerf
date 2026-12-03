@@ -1,0 +1,310 @@
+/**
+ * The assistant for the build of Kerf that runs inside Claude. It asks Claude
+ * through the viewer's own Claude account (the artifact `sample` capability), so
+ * there is no API key. Claude gets a few tool rounds per message, so the design
+ * tools are offered as one batch tool, run_steps.
+ */
+import { getSample, type SampleError, type SampleFn, type SampleTool, type Turn } from '../claude';
+import { buildPrompt } from './prompt';
+import { describeDesign, describeNode, executeTool, modelState, type ToolContext, type ToolOutcome } from './tools';
+import { AssistantError, type AgentEvents, type AssistantBackend, type ModelTier } from './types';
+
+/** Step ops that map straight onto a design tool. */
+const DIRECT_OPS = new Set([
+  'create_part', 'update_part', 'combine', 'create_pattern', 'duplicate_part', 'delete_parts', 'ungroup',
+  'select_parts', 'get_properties', 'check_fit',
+]);
+const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
+/** Ops whose result is a new part, so later steps can refer to it as "$N". */
+const MAKES_PART = new Set(['create_part', 'combine', 'create_pattern', 'duplicate_part']);
+
+/** A tool result goes back to Claude as JSON of at most 32 KB. */
+const RESULT_LIMIT = 30_000;
+/** Kept well under the 256 KiB input limit, leaving room for the design summary. */
+const HISTORY_LIMIT = 120_000;
+
+export const TIER_LABEL: Record<ModelTier, string> = { default: 'Balanced', complex: 'Most capable', quick: 'Quick' };
+
+const RULES = buildPrompt('sample');
+
+const FALLBACK_NOTE = `<format>
+This view cannot run your tools while you write. Reply with only one JSON object and no other text:
+{"reply": "what you say to the user", "steps": [ ...the run_steps steps to apply, in order... ]}
+Kerf runs the steps after you reply and shows their results (measurements, stress test numbers) to the user next to your reply, so do not state numbers you have not seen. Use "steps": [] when nothing needs to change.
+</format>`;
+
+/** Every failure the sample capability reports, in words for the viewer. */
+function errorFor(e: SampleError): AssistantError {
+  switch (e.code) {
+    case 'not_granted':
+      return new AssistantError('Kerf is not allowed to use Claude in this view, so the assistant is off. Reload the page to be asked again. Everything else in Kerf still works.', 'unavailable');
+    case 'sampling_disabled':
+      return new AssistantError('Claude is not available to your account here, so the assistant is off. Everything else in Kerf still works.', 'unavailable');
+    case 'not_declared':
+    case 'capability_disabled':
+    case 'capability_removed':
+      return new AssistantError('The assistant is not available in this view. Everything else in Kerf still works.', 'unavailable');
+    case 'rate_limited':
+      return e.reason === 'usage_limit'
+        ? new AssistantError('You have reached your Claude usage limit. The assistant works again when your limit resets.', 'usage')
+        : new AssistantError('Too many requests to Claude right now. Wait a minute, then try again.', 'rate');
+    case 'session_expired':
+      return new AssistantError('Your Claude sign-in has expired. Sign in to Claude again, then send your message again.', 'auth');
+    case 'refused':
+      return new AssistantError('Claude declined this request. Try rephrasing it.', 'refusal');
+    case 'empty_completion':
+      return new AssistantError('Claude did not write a reply. Try asking in a different way.', 'other');
+    case 'prompt_too_large':
+      return new AssistantError('This conversation is now too long for Claude. Start a new conversation with the button at the top of this panel.', 'other');
+    case 'invalid_json':
+      return new AssistantError('Claude\'s reply could not be read. Send your message again.', 'other');
+    case 'invalid_request':
+    case 'transform_error':
+    case 'queue_overflow':
+    case 'tools_unavailable':
+      return new AssistantError('Kerf sent Claude a request it could not use. Start a new conversation and try again.', 'other');
+    default:
+      return new AssistantError('Claude could not finish the reply. Send your message again.', 'network');
+  }
+}
+
+const isSampleError = (e: unknown): e is SampleError =>
+  !!e && typeof e === 'object' && typeof (e as SampleError).code === 'string' && !(e instanceof Error);
+
+function contentText(o: ToolOutcome): string {
+  return typeof o.content === 'string' ? o.content : JSON.stringify(o.content);
+}
+
+function parseData(o: ToolOutcome): unknown {
+  const t = contentText(o);
+  try { return JSON.parse(t); } catch { return t; }
+}
+
+/** Replaces "$N" strings with the id made by step N. */
+function resolveRefs(value: unknown, made: (string | undefined)[], step: number): unknown {
+  if (typeof value === 'string') {
+    const m = value.match(/^\$(\d+)$/);
+    if (!m) return value;
+    const n = Number(m[1]);
+    if (n < 1 || n >= step) throw new Error(`"${value}" must refer to an earlier step of this call (1 to ${step - 1}).`);
+    const id = made[n - 1];
+    if (!id) throw new Error(`"${value}" refers to step ${n}, which did not make a part.`);
+    return id;
+  }
+  if (Array.isArray(value)) return value.map((v) => resolveRefs(v, made, step));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, resolveRefs(v, made, step)]));
+  }
+  return value;
+}
+
+interface StepResult { step: number; op: string; done: string; id?: string; result?: unknown }
+
+/** JSON within the size limit: drops detail from the oldest steps first, keeping ids and summaries. */
+function fitResults(results: StepResult[], extra: Record<string, unknown> = {}): string {
+  let out = JSON.stringify({ steps: results, ...extra });
+  for (let i = 0; out.length > RESULT_LIMIT && i < results.length; i++) {
+    results[i] = { step: results[i].step, op: results[i].op, done: results[i].done, ...(results[i].id ? { id: results[i].id } : {}) };
+    out = JSON.stringify({ steps: results, ...extra });
+  }
+  return out.length > RESULT_LIMIT ? out.slice(0, RESULT_LIMIT) : out;
+}
+
+export class SampleAssistant implements AssistantBackend {
+  private turns: Turn[] = [];
+  private calls = 0;
+  /** Set once this view can never use Claude (declined or switched off), so later sends fail at once. */
+  static blocked: AssistantError | null = null;
+
+  constructor(private ctx: ToolContext, private tier: () => ModelTier) {}
+
+  reset() {
+    this.turns = [];
+  }
+
+  async send(text: string, events: AgentEvents, signal: AbortSignal): Promise<void> {
+    if (SampleAssistant.blocked) throw SampleAssistant.blocked;
+    const sample = await getSample();
+    if (!sample) throw new AssistantError('The assistant works when Kerf is open in Claude and you are signed in. Everything else in Kerf still works here.', 'unavailable');
+    const limits = await sample.limits().catch(() => null);
+    const { store, engine } = this.ctx;
+    const call = ++this.calls;
+    const tier = this.tier();
+    const log: string[] = [];
+    const latest = `${text}\n\n${modelState(store.doc, engine, store.selection)}`;
+    events.onStep();
+
+    store.beginBatch('Assistant changes');
+    try {
+      let reply: string;
+      let applied: ModelTier | undefined;
+      if (limits?.tools) {
+        const result = await sample(this.input(latest), {
+          tools: this.tools(call, events, log, limits.tools.maxCount),
+          modelTier: tier,
+          cache: false,
+          signal,
+          onText: ({ delta }) => events.onText(delta),
+        });
+        reply = result.text;
+        applied = result.modelTierApplied;
+        if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
+      } else {
+        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal);
+      }
+      if (applied && applied !== tier) {
+        events.onProgress(`Answered by the ${TIER_LABEL[applied]} model, because your Claude plan does not include ${TIER_LABEL[tier]} here.`);
+      }
+      // Claude remembers nothing between calls, so the page keeps the conversation,
+      // with a note of the steps that ran.
+      const ran = log.length ? `\n\n[Kerf: steps run during this reply: ${log.join('; ')}]` : '';
+      this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: reply + ran });
+    } catch (e) {
+      if (!isSampleError(e)) throw e;
+      if (e.code === 'cancelled') return;
+      if (e.code === 'refused') events.onRetract?.();
+      const err = errorFor(e);
+      if (err.kind === 'unavailable') SampleAssistant.blocked = err;
+      throw err;
+    } finally {
+      store.endBatch();
+    }
+  }
+
+  /** The instructions, the recent conversation, and the new message with the design summary. */
+  private input(latest: string): Turn[] {
+    const history = [...this.turns];
+    let size = history.reduce((n, t) => n + t.content.length, 0);
+    while (history.length && size > HISTORY_LIMIT) {
+      size -= history.shift()!.content.length + (history[0]?.role === 'assistant' ? history.shift()!.content.length : 0);
+    }
+    while (history[0]?.role === 'assistant') history.shift();
+    return [{ role: 'user', content: RULES }, ...history, { role: 'user', content: latest }];
+  }
+
+  private tools(call: number, events: AgentEvents, log: string[], maxCount: number): SampleTool[] {
+    let batch = 0;
+    const tools: SampleTool[] = [
+      {
+        name: 'run_steps',
+        description: 'Runs design steps in order: create, edit, combine, pattern, copy, delete and select parts, measure, check fit, and run a stress test. Returns what each step did, with part ids and world bounding boxes. The step formats are in the instructions. "$N" in an id field means the id made by step N of this call.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            steps: {
+              type: 'array',
+              description: 'Steps to run in order. Put a whole build in one call.',
+              items: {
+                type: 'object',
+                properties: { op: { type: 'string', enum: ALL_OPS } },
+                required: ['op'],
+              },
+            },
+          },
+          required: ['steps'],
+        },
+        execute: async (input, { signal }) => {
+          const r = await this.runSteps(input.steps, `${call}.${++batch}`, events, log, signal);
+          if (r.error) throw new Error(r.error);
+          return r.json;
+        },
+      },
+      {
+        name: 'get_design',
+        description: 'Returns the full feature tree: every part\'s id, parameters, world position, rotation, material and world bounding box. The summary in the latest message is usually enough.',
+        execute: () => {
+          const id = `${call}.d${++batch}`;
+          events.onToolStart(id, 'get_design');
+          const { store, engine } = this.ctx;
+          let json = JSON.stringify(describeDesign(store.doc, engine));
+          if (json.length > RESULT_LIMIT) {
+            json = JSON.stringify({ note: 'Large design: top-level bodies only.', parts: store.doc.order.map((pid) => describeNode(store.doc, engine, pid, true)) }).slice(0, RESULT_LIMIT);
+          }
+          events.onToolDone(id, 'get_design', { content: '', isError: false, summary: 'Read the design' });
+          return json;
+        },
+      },
+    ];
+    return tools.slice(0, Math.max(1, maxCount));
+  }
+
+  /**
+   * Runs a list of steps. Stops at the first failure: the steps before it stay
+   * applied, and the error says which ids they made.
+   */
+  private async runSteps(raw: unknown, prefix: string, events: AgentEvents, log: string[], signal: AbortSignal): Promise<{ json: string; error?: string }> {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return { json: '', error: 'steps must be a non-empty array of step objects, each with an "op" field.' };
+    }
+    const made: (string | undefined)[] = [];
+    const results: StepResult[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const stepNo = i + 1;
+      const failAt = (message: string) => {
+        const applied = results.length
+          ? ` Steps 1 to ${i} were applied and stay in the design: ${fitResults(results.map((r) => ({ step: r.step, op: r.op, done: r.done, ...(r.id ? { id: r.id } : {}) })))}. Fix step ${stepNo} and send only the steps from ${stepNo} on, using these ids instead of "$N" for the applied steps.`
+          : ' Nothing was changed.';
+        return { json: '', error: `Step ${stepNo} failed: ${message.replace(/\.+$/, '')}.${applied}` };
+      };
+      if (signal.aborted) return failAt('the user pressed Stop');
+      const step = raw[i] as Record<string, unknown> | null;
+      if (!step || typeof step !== 'object' || typeof step.op !== 'string') return failAt('each step must be an object with an "op" field');
+      const { op, ...args } = step as { op: string } & Record<string, unknown>;
+      if (op !== 'stress_test' && !DIRECT_OPS.has(op)) return failAt(`unknown op "${op}". Use one of: ${ALL_OPS.join(', ')}`);
+      let input: Record<string, unknown>;
+      try {
+        input = resolveRefs(args, made, stepNo) as Record<string, unknown>;
+      } catch (e) {
+        return failAt((e as Error).message);
+      }
+      const rowId = `${prefix}.${i}`;
+      events.onToolStart(rowId, op);
+      const outcome = op === 'stress_test'
+        ? await this.stressTest(input, signal)
+        : await executeTool(this.ctx, op, input, signal);
+      events.onToolDone(rowId, op, outcome);
+      log.push(outcome.summary);
+      if (outcome.isError) return failAt(`${op}: ${contentText(outcome)}`);
+      const data = parseData(outcome);
+      const id = MAKES_PART.has(op) && data && typeof data === 'object' ? String((data as { id?: unknown }).id ?? '') || undefined : undefined;
+      made[i] = id;
+      results.push({ step: stepNo, op, done: outcome.summary, ...(id ? { id } : {}), result: data });
+    }
+    return { json: fitResults(results) };
+  }
+
+  /** Sets up and runs a stress test in one step; with no setup given, re-runs the current one. */
+  private async stressTest(input: Record<string, unknown>, signal: AbortSignal): Promise<ToolOutcome> {
+    const hasSetup = input.body_id !== undefined || input.fixed_faces !== undefined || input.loads !== undefined;
+    let setup: unknown;
+    if (hasSetup) {
+      const s = await executeTool(this.ctx, 'setup_simulation', input, signal);
+      if (s.isError) return s;
+      setup = parseData(s);
+    }
+    const run = await executeTool(this.ctx, 'run_simulation', {}, signal);
+    if (run.isError) return run;
+    return { ...run, content: JSON.stringify({ ...(setup ? { setup } : {}), result: parseData(run) }) };
+  }
+
+  /**
+   * For a view that cannot run page tools: Claude replies with JSON holding its
+   * message and the steps, and the steps run afterwards.
+   */
+  private async withoutTools(
+    sample: SampleFn, latest: string, call: number, events: AgentEvents, log: string[], tier: ModelTier, signal: AbortSignal,
+  ): Promise<string> {
+    const answer = await sample.json<{ reply?: unknown; steps?: unknown }>(this.input(`${latest}\n\n${FALLBACK_NOTE}`), {
+      modelTier: tier, cache: false, signal,
+    });
+    const reply = typeof answer?.reply === 'string' && answer.reply.trim() ? answer.reply : 'Done.';
+    events.onText(reply);
+    const steps = Array.isArray(answer?.steps) ? answer.steps : [];
+    if (steps.length) {
+      events.onStep();
+      const r = await this.runSteps(steps, `${call}.j`, events, log, signal);
+      if (r.error) events.onProgress(r.error.replace(/ Steps 1 to .*$/, ' The steps before it were applied.'));
+    }
+    return reply;
+  }
+}

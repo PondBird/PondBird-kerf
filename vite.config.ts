@@ -1,20 +1,36 @@
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 
-// Two pages: the home page at the site root and the app at /app/.
-// Relative paths (base './') let the same build run at any URL, such as a GitHub Pages project site.
-export default defineConfig({
-  base: './',
-  optimizeDeps: { exclude: ['manifold-3d'] },
-  build: {
-    target: 'es2022',
-    chunkSizeWarningLimit: 2500,
-    rolldownOptions: {
-      input: {
-        home: resolve(import.meta.dirname, 'index.html'),
-        app: resolve(import.meta.dirname, 'app/index.html'),
+const here = (p: string) => resolve(import.meta.dirname, p);
+
+// Two builds:
+// - the website (default): the home page at the site root and the app at /app/, with the
+//   assistant on each person's own Anthropic API key.
+// - the Claude artifact (vite build --mode artifact): the app alone at index.html in
+//   dist-artifact/, with the assistant on the viewer's own Claude account.
+// Relative paths (base './') let either build run at any URL.
+export default defineConfig(({ mode }) => {
+  const artifact = mode === 'artifact';
+  return {
+    base: './',
+    // the app page is the root of the artifact build, so it is emitted as index.html
+    root: artifact ? here('app') : here('.'),
+    define: { __ARTIFACT__: JSON.stringify(artifact) },
+    resolve: {
+      alias: { '@backend': here(artifact ? 'src/ai/backend.claude.ts' : 'src/ai/backend.ts') },
+    },
+    optimizeDeps: { exclude: ['manifold-3d'] },
+    build: {
+      target: 'es2022',
+      chunkSizeWarningLimit: 2500,
+      outDir: here(artifact ? 'dist-artifact' : 'dist'),
+      emptyOutDir: true,
+      rolldownOptions: {
+        input: artifact
+          ? { app: here('app/index.html') }
+          : { home: here('index.html'), app: here('app/index.html') },
       },
     },
-  },
-  test: { environment: 'node', include: ['tests/**/*.test.ts'] },
-} as any);
+    test: { environment: 'node', include: ['tests/**/*.test.ts'], root: here('.') },
+  } as any;
+});

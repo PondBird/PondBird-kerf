@@ -38,7 +38,7 @@ export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
         h('h3', {}, 'Start from'),
         card('blank', 'Blank design', 'An empty workspace.', choose(() => app.startDesign(null)), 'blank'),
         TEMPLATES.map((t) => card(t.icon, t.name, t.summary, choose(() => app.startDesign(t.build())))),
-        card('folder', 'Open a file', 'A .kerf design saved from Kerf.', choose(() => app.open()))),
+        card('folder', 'Open a file', 'A design file saved from Kerf.', choose(() => app.open()))),
       h('section', { class: 'start-guide', 'aria-label': 'How Kerf works' },
         h('h3', {}, 'How it works'),
         quickGuide(),

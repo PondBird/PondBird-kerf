@@ -46,7 +46,7 @@ export function openHelp(app: App) {
       h('section', {}, h('h3', {}, 'Getting started'), quickGuide(),
         h('div', { class: 'btn-row' },
           h('button', { class: 'btn small', type: 'button', onclick: () => { dlg.close(); openStart(app); } }, svgIcon(ICONS.template, 15), 'Templates and new design'),
-          h('a', { class: 'btn small', href: '../' }, svgIcon(ICONS.home, 15), 'Kerf home page'))),
+          __ARTIFACT__ ? null : h('a', { class: 'btn small', href: '../' }, svgIcon(ICONS.home, 15), 'Kerf home page'))),
       h('section', {}, h('h3', {}, 'Moving around'), table(MOUSE, 'mouse')),
       h('section', {}, h('h3', {}, 'Keyboard shortcuts'), table(KEYS, 'keys')),
       h('section', {}, h('h3', {}, 'Tips'), h('dl', { class: 'tips' }, TIPS.flatMap(([t, d]) => [h('dt', {}, t), h('dd', {}, d)])))));

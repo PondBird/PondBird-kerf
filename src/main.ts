@@ -13,6 +13,7 @@ import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
 import { openHelp } from './ui/help';
+import { BACKEND } from '@backend';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
@@ -54,11 +55,14 @@ async function start() {
     onclick: () => app.setMode(m),
   }, svgIcon(ICONS[m === 'design' ? 'box' : 'stress'], 16), m === 'design' ? 'Design' : 'Simulate'));
   const assistantToggle = h('button', { class: 'top-btn accent', type: 'button', 'aria-controls': 'assistant' }, svgIcon(ICONS.sparkle, 16), 'Assistant');
-  const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: 'Settings and API key' }, svgIcon(ICONS.settings, 18));
+  const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: BACKEND.settingsTitle }, svgIcon(ICONS.settings, 18));
   const helpBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Help', title: 'Help (?)', onclick: () => openHelp(app) }, svgIcon(ICONS.help, 18));
 
   const topbar = h('header', { class: 'topbar' },
-    h('a', { class: 'brand', href: '../', title: 'Kerf home page' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf'),
+    // inside Claude there is no home page to go back to
+    __ARTIFACT__
+      ? h('span', { class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf')
+      : h('a', { class: 'brand', href: '../', title: 'Kerf home page' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf'),
     h('div', { class: 'doc' }, docName, fileBtn),
     h('div', { class: 'top-history' }, undoBtn, redoBtn),
     h('nav', { class: 'mode-tabs', role: 'tablist', 'aria-label': 'Workspace' }, modeTabs),
@@ -199,8 +203,9 @@ async function start() {
   window.addEventListener('beforeunload', () => app.cancelSim());
   // Links from the home page can name a template: app/?template=shelf-bracket.
   // Otherwise a first visit gets the welcome screen and later visits reopen the autosaved design.
-  const wanted = TEMPLATES.find((t) => t.id === new URLSearchParams(location.search).get('template'));
-  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  // (Inside Claude the page address belongs to the viewer, so it is left alone.)
+  const wanted = __ARTIFACT__ ? undefined : TEMPLATES.find((t) => t.id === new URLSearchParams(location.search).get('template'));
+  if (wanted) history.replaceState(null, '', location.pathname + location.hash);
   if (wanted) {
     storage.set('kerf.seen', '1');
     app.startDesign(wanted.build());

@@ -6,9 +6,11 @@ import {
 } from './core/doc';
 import type { CombineOp, Doc, PatternSpec, ShapeType, SimResolution, Vec3 } from './core/types';
 import { findInterference, toBufferGeometry } from './core/analysis';
-import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, type ExportBody } from './core/export';
+import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
 import { Viewport } from './viewport/viewport';
-import { DesignAssistant } from './ai/agent';
+import { createBackend } from '@backend';
+import type { AssistantBackend } from './ai/types';
+import { saveToViewer } from './claude';
 import { loadSettings, saveSettings, type Settings } from './settings';
 import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
@@ -45,7 +47,7 @@ export class App {
   readonly store: Store;
   readonly engine = new GeometryEngine();
   viewport!: Viewport;
-  readonly assistant: DesignAssistant;
+  readonly assistant: AssistantBackend;
   settings: Settings = loadSettings();
   evalResult: EvalResult | null = null;
   mode: Mode = 'design';
@@ -57,7 +59,7 @@ export class App {
 
   constructor() {
     this.store = new Store(loadAutosave() ?? createDoc());
-    this.assistant = new DesignAssistant(
+    this.assistant = createBackend(
       {
         store: this.store,
         engine: this.engine,
@@ -356,19 +358,31 @@ export class App {
     }
     const doc = this.store.doc;
     const blob = format === 'stl' ? toSTL(doc, bodies) : format === '3mf' ? to3MF(doc, bodies) : format === 'obj' ? toOBJ(doc, bodies) : await toGLB(doc, bodies);
-    download(blob, `${fileBase(doc)}.${format}`);
+    const name = `${fileBase(doc)}.${format}`;
+    if (__ARTIFACT__) {
+      // Inside Claude only some file types may be saved, so the model goes in a zip.
+      const zip = zipStore([{ name, data: new Uint8Array(await blob.arrayBuffer()) }]);
+      if (!(await saveToViewer(`${fileBase(doc)}-${format}.zip`, zip))) return;
+    } else {
+      download(blob, name);
+    }
     toast(`Exported ${bodies.length} bod${bodies.length === 1 ? 'y' : 'ies'} as ${format.toUpperCase()}.`);
   }
 
-  save() {
-    const blob = new Blob([JSON.stringify({ format: 'kerf', version: 1, doc: this.store.doc }, null, 1)], { type: 'application/json' });
-    download(blob, `${fileBase(this.store.doc)}.kerf`);
+  async save() {
+    const json = JSON.stringify({ format: 'kerf', version: 1, doc: this.store.doc }, null, 1);
+    if (__ARTIFACT__) {
+      // .kerf is not among the file types Claude lets a page save; the file is the same JSON.
+      if (await saveToViewer(`${fileBase(this.store.doc)}.kerf.json`, json)) toast('Design saved.');
+      return;
+    }
+    download(new Blob([json], { type: 'application/json' }), `${fileBase(this.store.doc)}.kerf`);
   }
 
   open() {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.kerf,application/json';
+    input.accept = '.kerf,.json,application/json';
     input.onchange = async () => {
       const file = input.files?.[0];
       if (!file) return;

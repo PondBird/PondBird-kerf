@@ -1,10 +1,12 @@
-import type { Effort } from './ai/agent';
+import type { Effort, ModelTier } from './ai/types';
 import { storage } from './storage';
 
 export interface Settings {
   apiKey: string;
   model: string;
   effort: Effort;
+  /** Used when Kerf runs inside Claude, in place of model and effort. */
+  tier: ModelTier;
   snapMove: number;
   snapAngle: number;
 }
@@ -15,6 +17,7 @@ export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
   model: 'claude-opus-5-5',
   effort: 'medium',
+  tier: 'default',
   snapMove: 1,
   snapAngle: 15,
 };

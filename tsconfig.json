@@ -11,7 +11,8 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "resolveJsonModule": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "paths": { "@backend": ["./src/ai/backend.ts"] }
   },
   "include": ["src", "tests"]
 }

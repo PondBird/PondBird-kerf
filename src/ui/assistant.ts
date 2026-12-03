@@ -1,10 +1,9 @@
 import type { App } from '../app';
-import { AssistantError, MODELS } from '../ai/agent';
+import { BACKEND } from '@backend';
+import { AssistantError } from '../ai/types';
 import type { ToolOutcome } from '../ai/tools';
 import { ICONS } from './icons';
 import { h, svgIcon, toast } from './dom';
-import { CONSOLE_BILLING_URL } from '../ai/keycheck';
-import { extLink, keySetup } from './keysetup';
 
 const TOOL_LABEL: Record<string, string> = {
   get_design: 'Reading the design',
@@ -21,6 +20,7 @@ const TOOL_LABEL: Record<string, string> = {
   select_parts: 'Selecting',
   setup_simulation: 'Setting up the stress test',
   run_simulation: 'Running the stress test',
+  stress_test: 'Running the stress test',
 };
 
 const EXAMPLES = [
@@ -92,34 +92,31 @@ export function createAssistant(app: App, openSettings: () => void) {
       modelLabel, newChat),
     log,
     h('div', { class: 'composer' }, input, sendBtn),
-    h('p', { class: 'composer-note' }, 'The assistant edits your design directly. Every reply is one undo step.'));
+    h('p', { class: 'composer-note' }, BACKEND.note));
 
   let running: AbortController | null = null;
 
   function renderModel() {
-    const m = MODELS.find((x) => x.id === app.settings.model);
-    modelLabel.textContent = m ? m.label.replace('Claude ', '') : app.settings.model;
+    modelLabel.textContent = BACKEND.chipLabel(app.settings);
   }
 
-  function keyCard(): HTMLElement {
-    return h('div', { class: 'key-card' },
-      h('h3', {}, 'Set up the assistant'),
-      h('p', {}, 'The assistant is Claude, working directly on your design. It runs on your own Anthropic API key, and setup takes about two minutes.'),
-      keySetup(app, () => {
-        log.replaceChildren();
-        renderEmpty();
-        input.focus();
-      }));
+  function setupCard(): HTMLElement {
+    return BACKEND.setupCard(app, () => {
+      if (running || !log.querySelector('.key-card')) return;
+      log.replaceChildren();
+      renderEmpty();
+      if (BACKEND.ready(app)) input.focus();
+    });
   }
 
   function renderEmpty() {
     if (log.childElementCount) return;
-    if (!app.settings.apiKey) {
-      log.append(keyCard());
+    if (!BACKEND.ready(app)) {
+      log.append(setupCard());
       return;
     }
     log.append(h('div', { class: 'chat-empty' },
-      h('p', {}, 'Ask for a part, a change, or a check. The assistant builds in the viewport, looks at the result, and can run a stress test.'),
+      h('p', {}, BACKEND.intro),
       h('div', { class: 'examples' }, EXAMPLES.map((ex) => h('button', {
         class: 'example', type: 'button', onclick: () => { input.value = ex; autosize(); input.focus(); },
       }, ex)))));
@@ -138,8 +135,8 @@ export function createAssistant(app: App, openSettings: () => void) {
   async function send() {
     const text = input.value.trim();
     if (!text || running) return;
-    if (!app.settings.apiKey) {
-      log.replaceChildren(keyCard());
+    if (!BACKEND.ready(app)) {
+      log.replaceChildren(setupCard());
       return;
     }
     log.querySelector('.chat-empty')?.remove();
@@ -184,6 +181,10 @@ export function createAssistant(app: App, openSettings: () => void) {
           textBuf += d;
           if (!pending) pending = requestAnimationFrame(flushText);
         },
+        onRetract: () => {
+          endText();
+          turn.querySelectorAll('.md').forEach((m) => m.remove());
+        },
         onProgress: (d) => {
           if (!d) {
             noteEl = h('p', { class: 'note' });
@@ -216,9 +217,7 @@ export function createAssistant(app: App, openSettings: () => void) {
       }, running.signal);
     } catch (e) {
       const err = e instanceof AssistantError ? e : new AssistantError(e instanceof Error ? e.message : String(e), 'other');
-      turn.insertBefore(h('div', { class: 'error-note', role: 'alert' }, err.message,
-        err.kind === 'auth' ? h('button', { class: 'btn small', type: 'button', onclick: openSettings }, 'Open settings') : null,
-        err.kind === 'billing' ? extLink(CONSOLE_BILLING_URL, 'Open Billing', 'btn small ext-btn') : null), thinking);
+      turn.insertBefore(h('div', { class: 'error-note', role: 'alert' }, err.message, BACKEND.errorAction(err, openSettings)), thinking);
     } finally {
       if (pending) cancelAnimationFrame(pending);
       flushText();
@@ -272,7 +271,7 @@ export function createAssistant(app: App, openSettings: () => void) {
     focus: () => input.focus(),
     refresh: () => {
       renderModel();
-      if (!running && app.settings.apiKey && log.querySelector('.key-card')) {
+      if (!running && BACKEND.ready(app) && log.querySelector('.key-card')) {
         log.replaceChildren();
         renderEmpty();
       }
