@@ -6,7 +6,7 @@ Parametric 3D design and stress simulation for engineers, in the browser, with a
 
 ## Website
 
-The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket` and `gear-pair`.
+The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket`, `gear-drive` and `gear-pair`.
 
 It is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds both pages and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
 
@@ -35,13 +35,18 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Undo and redo, autosave, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
 - A start screen with templates, a Help panel (press `?`) and step-by-step hints in the status bar.
 
+**Run**
+- Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it.
+- Wire motors to batteries: batteries that touch form a series pack. Speed and current follow from the pack voltage, its internal resistance and the load, using a standard DC motor model; steppers turn at the speed you set until the load is too much, servos turn to an angle or sweep, fans spin up with voltage.
+- Shows speed, torque, current, voltage at the motor and battery life, and flags stalls, gears that nearly mesh, gears that lock each other, and batteries pushed past their rating. Motion is slowed down automatically so you can follow it.
+
 **Simulate**
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
 - Shows a von Mises stress map, the deformed shape, peak stress, maximum displacement and the safety factor against yield.
 - Solved in a Web Worker so the app stays responsive.
 
 **Assistant**
-- Claude works directly on the model through 15 tools: create and edit parts, insert library components, combine, pattern, measure, check fit, look at the model from any view, and set up and run stress tests.
+- Claude works directly on the model through 16 tools: create and edit parts, insert library components, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
@@ -68,20 +73,22 @@ Limits to keep in mind:
 | M | Measure |
 | F | Fit selection (or everything) |
 | Esc | Cancel a push/pull drag, stop push/pull, picking or measuring, clear selection |
+| Space | Pause or play the motion (Run tab) |
 | ? | Help |
 
 ## Project layout
 
 ```
 src/core       document model, geometry kernel wrapper, analysis, export, undo store,
-               push/pull, component library
+               push/pull, component library, mechanism and motor models (Run tab)
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
-src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay
-src/ui         toolbar, parts tree, properties, simulation workflow, assistant, key setup,
+src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,
+               Run mode motion and wires
+src/ui         toolbar, parts tree, properties, simulation workflow, Run panel, assistant, key setup,
                settings, start screen, help
 src/home       home page styles and screenshots
-src/templates.ts  the starter designs (motor mount, shelf bracket, gear pair)
+src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, gear pair)
 tests          geometry, solver and end-to-end simulation tests (npm test)
 ```
 

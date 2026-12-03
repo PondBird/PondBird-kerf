@@ -1,0 +1,850 @@
+/**
+ * Run mode: how the motors, fans and servos in a design move what is attached
+ * to them, and what they draw from their batteries.
+ *
+ * `analyzeMechanism` reads the geometry: which bodies sit on which motor shaft,
+ * which gears mesh, which batteries touch to form a pack. `solveMechanism`
+ * then works out speeds, torques and currents from the run settings (power,
+ * set speeds and angles, loads). The models are the usual first-order ones:
+ * a DC motor is a resistance and a back-EMF, a battery is a voltage behind a
+ * resistance, gears multiply torque and divide speed by their tooth ratio.
+ */
+import { Box3, Vector3 } from 'three';
+import type { Manifold } from 'manifold-3d';
+import type { Doc, DocNode, DriveSetting, RunSettings } from './types';
+import { componentOf, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
+import { descendants, getNode, worldMatrix } from './doc';
+import type { GeometryEngine } from './kernel';
+
+/** Bodies this close count as touching, as a gear bore on a shaft does (mm). */
+export const TOUCH = 0.2;
+/** Batteries this close form one pack, wired in series as in a battery holder (mm). */
+export const PACK_GAP = 1;
+
+export interface Axis {
+  origin: Vector3;
+  /** Unit vector. Positive speeds turn anticlockwise seen from its tip, looking back along it. */
+  dir: Vector3;
+}
+
+export interface Driver {
+  id: string;
+  name: string;
+  spec: DriverSpec;
+  axis: Axis;
+  /** Nested pieces that turn: the shaft, the blades, the servo output. */
+  rotors: string[];
+  /** + and - wire connections. */
+  terminals: [Vector3, Vector3];
+  group: number;
+}
+
+export interface GearInfo {
+  body: string;
+  node: string;
+  name: string;
+  teeth: number;
+  module: number;
+  centre: Vector3;
+  axis: Vector3;
+  thickness: number;
+}
+
+export interface TurningGroup {
+  index: number;
+  axis: Axis;
+  /** Top-level bodies that turn together (motor bodies are not listed: only their rotors turn). */
+  bodies: string[];
+  drivers: string[];
+  gears: GearInfo[];
+  train: number;
+  /** Speed relative to the train's first group. */
+  ratio: number;
+}
+
+export interface GearMesh {
+  a: number;
+  b: number;
+  gearA: GearInfo;
+  gearB: GearInfo;
+  /** Speed of b about its axis per unit speed of a about its axis. */
+  ratio: number;
+}
+
+export interface Train {
+  index: number;
+  groups: number[];
+  drivers: string[];
+  /** Why it cannot turn, when the gears lock up. */
+  jammed?: string;
+}
+
+export interface Battery {
+  id: string;
+  name: string;
+  type: string;
+  spec: BatterySpec;
+  terminals: [Vector3, Vector3];
+  pack: number;
+}
+
+export interface Pack {
+  index: number;
+  /** In series order, from the - end to the + end. */
+  batteries: string[];
+  name: string;
+  volts: number;
+  ohms: number;
+  mah: number;
+  maxAmps: number;
+  plus: Vector3;
+  minus: Vector3;
+}
+
+export interface Mechanism {
+  drivers: Driver[];
+  groups: TurningGroup[];
+  meshes: GearMesh[];
+  trains: Train[];
+  batteries: Battery[];
+  packs: Pack[];
+  /** Things in the geometry that keep parts from working: gears that nearly mesh, and so on. */
+  notes: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Reading the geometry
+// ---------------------------------------------------------------------------
+
+const isCutter = (n: DocNode) => n.kind === 'part' && n.shape === 'hole';
+
+/** Distance from a point to a line. */
+function offAxis(p: Vector3, axis: Axis): number {
+  const v = p.clone().sub(axis.origin);
+  return v.sub(axis.dir.clone().multiplyScalar(v.dot(axis.dir))).length();
+}
+
+const fmtMm = (v: number) => `${Number(v.toFixed(2))} mm`;
+
+/** Gear parts that shape a body (not ones used to cut it), outside any pattern. */
+function gearsIn(doc: Doc, body: string): GearInfo[] {
+  const out: GearInfo[] = [];
+  const walk = (id: string) => {
+    const n = getNode(doc, id);
+    if (n.kind === 'part') {
+      if (n.shape !== 'gear') return;
+      const m = worldMatrix(doc, id);
+      const e = m.elements;
+      out.push({
+        body, node: id, name: n.name,
+        teeth: n.params.teeth ?? 20, module: n.params.module ?? 1, thickness: n.params.thickness ?? 5,
+        centre: new Vector3().setFromMatrixPosition(m),
+        axis: new Vector3(e[8], e[9], e[10]).normalize(),
+      });
+    } else if (n.kind === 'combine') {
+      for (const c of n.op === 'union' ? n.children : n.children.slice(0, 1)) walk(c);
+    }
+  };
+  walk(body);
+  return out;
+}
+
+class Solids {
+  private cache = new Map<string, { solid: Manifold | null; box: Box3 }>();
+  constructor(private doc: Doc, private engine: GeometryEngine) {}
+
+  get(id: string) {
+    let e = this.cache.get(id);
+    if (!e) {
+      const solid = this.engine.worldSolid(this.doc, id);
+      const box = new Box3();
+      if (solid) {
+        const b = solid.boundingBox();
+        box.min.set(b.min[0], b.min[1], b.min[2]);
+        box.max.set(b.max[0], b.max[1], b.max[2]);
+      }
+      e = { solid, box };
+      this.cache.set(id, e);
+    }
+    return e;
+  }
+
+  /** Gap between two solids, or Infinity when it is more than `within`. */
+  static gap(a: { solid: Manifold | null; box: Box3 }, b: { solid: Manifold | null; box: Box3 }, within: number): number {
+    if (!a.solid || !b.solid) return Infinity;
+    if (!a.box.clone().expandByScalar(within).intersectsBox(b.box)) return Infinity;
+    const g = a.solid.minGap(b.solid, within + 0.01);
+    return g <= within ? g : Infinity;
+  }
+
+  dispose() {
+    for (const e of this.cache.values()) e.solid?.delete();
+    this.cache.clear();
+  }
+}
+
+/** The pieces of a component that turn, joined, in world space. Caller deletes. */
+function rotorSolid(doc: Doc, engine: GeometryEngine, rotors: string[]): { solid: Manifold | null; box: Box3 } {
+  let solid: Manifold | null = null;
+  for (const r of rotors) {
+    const s = engine.worldSolid(doc, r);
+    if (!s) continue;
+    if (!solid) solid = s;
+    else {
+      const u: Manifold = solid.add(s);
+      solid.delete();
+      s.delete();
+      solid = u;
+    }
+  }
+  const box = new Box3();
+  if (solid) {
+    const b = solid.boundingBox();
+    box.min.set(b.min[0], b.min[1], b.min[2]);
+    box.max.set(b.max[0], b.max[1], b.max[2]);
+  }
+  return { solid, box };
+}
+
+/** Finds what turns what. Reads geometry, so it is worth caching while the design does not change. */
+export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
+  const notes: string[] = [];
+  const drivers: Driver[] = [];
+  const batteries: Battery[] = [];
+  const candidates: string[] = [];
+
+  for (const id of doc.order) {
+    const n = doc.nodes[id];
+    if (!n || !n.visible || isCutter(n)) continue;
+    const c = componentOf(doc, id);
+    const b = c?.behaviour;
+    if (c && b) {
+      const at = (p: number[]) => new Vector3(p[0], p[1], p[2]).applyMatrix4(c.frame);
+      if (b.kind === 'battery') {
+        batteries.push({ id, name: n.name, type: c.def.id === 'battery' ? (n.component!.options.type ?? '') : c.def.name, spec: b, terminals: [at(b.terminals[0]), at(b.terminals[1])], pack: -1 });
+      } else {
+        const origin = at(b.axis.at);
+        const dir = at([b.axis.at[0] + b.axis.dir[0], b.axis.at[1] + b.axis.dir[1], b.axis.at[2] + b.axis.dir[2]]).sub(origin).normalize();
+        drivers.push({
+          id, name: n.name, spec: b, axis: { origin, dir }, terminals: [at(b.terminals[0]), at(b.terminals[1])],
+          rotors: descendants(doc, id).filter((d) => doc.nodes[d]?.rotor && !doc.nodes[d]?.parent?.startsWith('pat') && !hasRotorAncestor(doc, d, id)),
+          group: -1,
+        });
+      }
+      continue;
+    }
+    candidates.push(id);
+  }
+  // components joined into other bodies cannot move on their own
+  for (const n of Object.values(doc.nodes)) {
+    if (n.component && n.parent && componentOf(doc, n.id)?.behaviour) {
+      let top = n;
+      while (top.parent) top = getNode(doc, top.parent);
+      notes.push(`${n.name} is joined into ${top.name}, so it cannot run. Ungroup ${top.name} to free it.`);
+    }
+  }
+
+  const solids = new Solids(doc, engine);
+  const groups: TurningGroup[] = [];
+  const owner = new Map<string, number>();
+  const rotorSolids: { solid: Manifold | null; box: Box3 }[] = [];
+  try {
+    // 1. each motor's output starts a turning group; bodies touching its shaft join it
+    for (const d of drivers) {
+      const rotor = rotorSolid(doc, engine, d.rotors);
+      rotorSolids.push(rotor);
+      let g = groups.find((x) => x.drivers.some((o) => sameAxis(drivers.find((k) => k.id === o)!.axis, d.axis)) && x.bodies.some((b) => Solids.gap(solids.get(b), rotor, TOUCH) < Infinity));
+      if (!g) {
+        g = { index: groups.length, axis: d.axis, bodies: [], drivers: [], gears: [], train: -1, ratio: 1 };
+        groups.push(g);
+      }
+      g.drivers.push(d.id);
+      d.group = g.index;
+      if (!rotor.solid) continue;
+      for (const id of candidates) {
+        if (Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
+        const had = owner.get(id);
+        if (had === undefined) {
+          owner.set(id, g.index);
+          g.bodies.push(id);
+        } else if (had !== g.index) {
+          notes.push(`${doc.nodes[id].name} touches the shafts of two motors that do not line up, so it stays with the first.`);
+        }
+      }
+    }
+    // 2. bodies centred on a group's axis and touching it turn with it: an axle, a wheel on that axle
+    const grow = (g: TurningGroup) => {
+      for (let changed = true; changed;) {
+        changed = false;
+        for (const id of candidates) {
+          if (owner.has(id)) continue;
+          const s = solids.get(id);
+          if (!s.solid) continue;
+          const centre = s.box.getCenter(new Vector3());
+          const size = s.box.getSize(new Vector3()).length();
+          if (offAxis(centre, g.axis) > Math.max(0.5, 0.02 * size)) continue;
+          if (!g.bodies.some((b) => Solids.gap(solids.get(b), s, TOUCH) < Infinity)) continue;
+          owner.set(id, g.index);
+          g.bodies.push(id);
+          changed = true;
+        }
+      }
+    };
+    groups.forEach(grow);
+    // 3. other gears turn on their own axes, with whatever is centred on them
+    for (const id of candidates) {
+      if (owner.has(id)) continue;
+      const gears = gearsIn(doc, id);
+      if (!gears.length) continue;
+      const g: TurningGroup = {
+        index: groups.length, axis: { origin: gears[0].centre.clone(), dir: gears[0].axis.clone() },
+        bodies: [id], drivers: [], gears: [], train: -1, ratio: 1,
+      };
+      owner.set(id, g.index);
+      groups.push(g);
+      grow(g);
+    }
+  } finally {
+    for (const r of rotorSolids) r.solid?.delete();
+    solids.dispose();
+  }
+
+  // gears of each group that can drive others: parallel to and centred on its axis
+  for (const g of groups) {
+    for (const b of g.bodies) {
+      for (const gear of gearsIn(doc, b)) {
+        if (Math.abs(gear.axis.dot(g.axis.dir)) < 0.999 || offAxis(gear.centre, g.axis) > 0.5) {
+          notes.push(`${gear.name} is not square to the shaft it sits on, so it cannot drive other gears.`);
+          continue;
+        }
+        g.gears.push(gear);
+      }
+    }
+  }
+
+  // 4. meshing gears
+  const meshes: GearMesh[] = [];
+  for (let i = 0; i < groups.length; i++) {
+    for (let j = i + 1; j < groups.length; j++) {
+      for (const ga of groups[i].gears) {
+        for (const gb of groups[j].gears) {
+          const m = meshOf(ga, gb, groups[i].axis.dir, groups[j].axis.dir, notes);
+          if (m !== null) meshes.push({ a: i, b: j, gearA: ga, gearB: gb, ratio: m });
+        }
+      }
+    }
+  }
+
+  // 5. gear trains: groups linked by meshes
+  const trains: Train[] = [];
+  for (const g of groups) {
+    if (g.train >= 0) continue;
+    const t: Train = { index: trains.length, groups: [], drivers: [] };
+    trains.push(t);
+    g.train = t.index;
+    g.ratio = 1;
+    const queue = [g.index];
+    while (queue.length) {
+      const cur = groups[queue.shift()!];
+      t.groups.push(cur.index);
+      for (const m of meshes) {
+        const other = m.a === cur.index ? m.b : m.b === cur.index ? m.a : -1;
+        if (other < 0) continue;
+        const r = m.a === cur.index ? m.ratio : 1 / m.ratio;
+        const want = cur.ratio * r;
+        const o = groups[other];
+        if (o.train < 0) {
+          o.train = t.index;
+          o.ratio = want;
+          queue.push(other);
+        } else if (Math.abs(o.ratio - want) > 1e-6 * Math.max(1, Math.abs(want)) && !t.jammed) {
+          t.jammed = `The gears lock up: ${m.gearA.name} and ${m.gearB.name} close a loop that would make ${doc.nodes[o.bodies[0] ?? '']?.name ?? 'a shaft'} turn at two speeds at once.`;
+        }
+      }
+    }
+    t.drivers = t.groups.flatMap((i) => groups[i].drivers);
+  }
+
+  // 6. battery packs: batteries that touch, in series
+  const packs = packBatteries(doc, engine, batteries);
+  return { drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
+}
+
+function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {
+  let p = doc.nodes[id]?.parent;
+  while (p && p !== top) {
+    if (doc.nodes[p]?.rotor) return true;
+    p = doc.nodes[p]?.parent ?? null;
+  }
+  return false;
+}
+
+function sameAxis(a: Axis, b: Axis): boolean {
+  return Math.abs(a.dir.dot(b.dir)) > 0.999 && offAxis(b.origin, a) < 0.5;
+}
+
+/** Speed ratio if two gears mesh (b per a, about their groups' axes), else null. */
+function meshOf(ga: GearInfo, gb: GearInfo, axisA: Vector3, axisB: Vector3, notes: string[]): number | null {
+  const u = ga.axis;
+  if (Math.abs(u.dot(gb.axis)) < 0.999) return null;
+  const d = gb.centre.clone().sub(ga.centre);
+  const along = d.dot(u);
+  // their faces must overlap along the axis
+  if (Math.abs(along) >= (ga.thickness + gb.thickness) / 2 - 1e-6) return null;
+  const across = d.sub(u.clone().multiplyScalar(along)).length();
+  const tips = (ga.module * (ga.teeth + 2) + gb.module * (gb.teeth + 2)) / 2;
+  if (across >= tips + 0.5) return null; // too far apart to touch
+  const want = (ga.module * ga.teeth + gb.module * gb.teeth) / 2;
+  if (Math.abs(ga.module - gb.module) > 1e-3) {
+    notes.push(`${ga.name} and ${gb.name} touch but cannot mesh: their modules differ (${ga.module} and ${gb.module}). Meshing gears need the same module.`);
+    return null;
+  }
+  const tol = Math.max(0.1, 0.15 * ga.module);
+  if (Math.abs(across - want) > tol) {
+    notes.push(across < want
+      ? `${ga.name} and ${gb.name} are too close: their centres are ${fmtMm(across)} apart and need to be ${fmtMm(want)} for the teeth to mesh. They would jam.`
+      : `${ga.name} and ${gb.name} nearly mesh: their centres are ${fmtMm(across)} apart and need to be ${fmtMm(want)}.`);
+    return null;
+  }
+  // external gears turn opposite ways; convert to each group's own axis direction
+  return -(ga.teeth / gb.teeth) * Math.sign(axisA.dot(u)) * Math.sign(axisB.dot(u));
+}
+
+function packBatteries(doc: Doc, engine: GeometryEngine, batteries: Battery[]): Pack[] {
+  const n = batteries.length;
+  const link: number[][] = batteries.map(() => []);
+  if (n > 1) {
+    const solids = new Solids(doc, engine);
+    try {
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          if (Solids.gap(solids.get(batteries[i].id), solids.get(batteries[j].id), PACK_GAP) < Infinity) {
+            link[i].push(j);
+            link[j].push(i);
+          }
+        }
+      }
+    } finally {
+      solids.dispose();
+    }
+  }
+  const packs: Pack[] = [];
+  for (let i = 0; i < n; i++) {
+    if (batteries[i].pack >= 0) continue;
+    // collect the cluster, then order it as a chain starting from an end
+    const cluster: number[] = [];
+    const stack = [i];
+    batteries[i].pack = packs.length;
+    while (stack.length) {
+      const k = stack.pop()!;
+      cluster.push(k);
+      for (const o of link[k]) if (batteries[o].pack < 0) { batteries[o].pack = packs.length; stack.push(o); }
+    }
+    const start = cluster.find((k) => link[k].length <= 1) ?? cluster[0];
+    const order: number[] = [];
+    const seen = new Set<number>();
+    let cur: number | undefined = start;
+    while (cur !== undefined) {
+      order.push(cur);
+      seen.add(cur);
+      cur = link[cur].find((o) => !seen.has(o));
+      if (cur === undefined) cur = cluster.find((o) => !seen.has(o));
+    }
+    const cells = order.map((k) => batteries[k]);
+    const counts = new Map<string, number>();
+    for (const c of cells) counts.set(c.type, (counts.get(c.type) ?? 0) + 1);
+    const name = [...counts].map(([t, c]) => (c > 1 ? `${c} × ${t}` : t)).join(' + ');
+    packs.push({
+      index: packs.length,
+      batteries: cells.map((c) => c.id),
+      name,
+      volts: cells.reduce((s, c) => s + c.spec.volts, 0),
+      ohms: cells.reduce((s, c) => s + c.spec.ohms, 0),
+      mah: Math.min(...cells.map((c) => c.spec.mah)),
+      maxAmps: Math.min(...cells.map((c) => c.spec.maxAmps)),
+      plus: cells[cells.length - 1].terminals[0].clone(),
+      minus: cells[0].terminals[1].clone(),
+    });
+  }
+  return packs;
+}
+
+// ---------------------------------------------------------------------------
+// Motor models
+// ---------------------------------------------------------------------------
+
+const RPM = 60 / (2 * Math.PI);
+
+/** A DC motor as resistance, back-EMF constant, torque constant and friction, at its output. */
+export interface DcModel {
+  R: number;
+  ke: number;
+  kt: number;
+  /** Friction torque at the output (what the no-load current overcomes). */
+  friction: number;
+}
+
+export function dcModel(s: Pick<DcSpec, 'volts' | 'rpm' | 'noLoadAmps' | 'stallAmps' | 'stallTorque'>): DcModel {
+  const R = s.volts / s.stallAmps;
+  const w0 = s.rpm / RPM;
+  const ke = (s.volts - s.noLoadAmps * R) / w0;
+  const kt = s.stallTorque ? s.stallTorque / (s.stallAmps - s.noLoadAmps) : ke;
+  return { R, ke, kt, friction: kt * s.noLoadAmps };
+}
+
+/** A servo's internal motor, scaled from its 4.8 V figures. */
+function servoModel(s: ServoSpec): DcModel {
+  return dcModel({ volts: s.volts, rpm: s.rpm, noLoadAmps: s.noLoadAmps, stallAmps: s.stallAmps, stallTorque: s.stallTorque });
+}
+
+/** Torque a stepper can give at a speed, on a supply voltage. */
+export function stepperTorque(s: StepperSpec, rpm: number, volts: number): number {
+  if (volts <= 0) return 0;
+  const strength = Math.min(1, volts / (2 * s.amps * s.ohms));
+  if (rpm === 0) return s.holdingTorque * strength;
+  const corner = s.cornerRpmPerVolt * volts;
+  return (0.8 * s.holdingTorque * strength) / Math.sqrt(1 + (rpm / corner) ** 2);
+}
+
+// ---------------------------------------------------------------------------
+// Solving
+// ---------------------------------------------------------------------------
+
+export type DriverStatus = 'running' | 'stalled' | 'off' | 'low-voltage' | 'jammed' | 'servo';
+
+export interface DriverState {
+  id: string;
+  status: DriverStatus;
+  /** Where its power comes from, in words. */
+  source: string;
+  pack: number | null;
+  /** At its terminals. */
+  volts: number;
+  amps: number;
+  /** Output speed, signed about its axis. */
+  rpm: number;
+  /** Torque it delivers now, N·m. */
+  torque: number;
+  /** Most torque it could give at this speed and voltage (stall torque for a DC motor), N·m. */
+  maxTorque: number;
+  /** Fans: air flow, m³/h. */
+  airflow?: number;
+  /** Servos: speed while moving, and current while moving and while holding. */
+  servo?: { rpm: number; moveAmps: number; holdAmps: number; target: number; sweep: boolean; canMove: boolean };
+  message?: string;
+  warning?: string;
+}
+
+export interface GroupState {
+  index: number;
+  /** Signed about the group's axis. For a servo's gears, the speed while it moves. */
+  rpm: number;
+  /** Resisting torque set on its bodies, N·m. */
+  load: number;
+  /** Most load this group could carry before its motors stall, N·m (null when not known). */
+  maxLoad: number | null;
+}
+
+export interface PackState {
+  index: number;
+  volts: number;
+  amps: number;
+  /** Hours until flat at this current (rough). */
+  hours: number | null;
+  warning?: string;
+}
+
+/** How each train moves: a steady speed, or a servo turning toward an angle. */
+export interface TrainMotion {
+  index: number;
+  /** rad/s of the train's first group. */
+  omega: number;
+  servo?: { driver: string; group: number; rate: number; target: number; sweep: boolean };
+}
+
+export interface RunState {
+  drivers: Map<string, DriverState>;
+  groups: GroupState[];
+  packs: PackState[];
+  trains: TrainMotion[];
+}
+
+interface Supply {
+  pack: number | null;
+  volts: number | null;
+  source: string;
+  problem?: string;
+}
+
+function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
+  const p = s.power ?? 'supply';
+  if (p === 'off') return { pack: null, volts: null, source: 'Not connected' };
+  if (p === 'supply') return { pack: null, volts: d.spec.volts, source: `Bench supply, ${d.spec.volts} V` };
+  const b = m.batteries.find((x) => x.id === p);
+  if (!b) return { pack: null, volts: null, source: 'Not connected', problem: 'The battery it was wired to is gone.' };
+  return { pack: b.pack, volts: null, source: m.packs[b.pack].name };
+}
+
+/** Speeds, torques and currents for the run settings. */
+export function solveMechanism(m: Mechanism, settings: RunSettings | undefined): RunState {
+  const drives = settings?.drives ?? {};
+  const loads = settings?.loads ?? {};
+  const supplies = new Map(m.drivers.map((d) => [d.id, supplyOf(m, d, drives[d.id] ?? {})]));
+  const groupLoad = m.groups.map((g) => g.bodies.reduce((s, b) => s + Math.abs(loads[b] ?? 0), 0));
+
+  // pack terminal voltages: each pack's current depends on its voltage and the voltage on the current
+  const packV = m.packs.map((p) => p.volts);
+  const evaluate = () => evaluateAll(m, drives, supplies, groupLoad, packV);
+  if (m.packs.length) {
+    for (let outer = 0; outer < 20; outer++) {
+      let moved = 0;
+      for (const p of m.packs) {
+        const before = packV[p.index];
+        // V + R·I(V) - E rises with V: bisect for the root between 0 and E
+        let lo = 0, hi = p.volts;
+        for (let k = 0; k < 60; k++) {
+          const mid = (lo + hi) / 2;
+          packV[p.index] = mid;
+          const amps = evaluate().packAmps[p.index];
+          if (mid + p.ohms * amps > p.volts) hi = mid; else lo = mid;
+        }
+        packV[p.index] = (lo + hi) / 2;
+        moved = Math.max(moved, Math.abs(packV[p.index] - before));
+      }
+      if (moved < 1e-6) break;
+    }
+  }
+  const r = evaluate();
+  const packs: PackState[] = m.packs.map((p) => {
+    const amps = r.packAmps[p.index];
+    const hours = amps > 1e-6 ? p.mah / 1000 / amps : null;
+    let warning: string | undefined;
+    if (amps > p.maxAmps) {
+      warning = p.maxAmps < 0.01
+        ? `A ${p.name} coin cell only gives a few milliamps; motors need far more. Use AA cells or a bench supply.`
+        : `Draws ${fmtAmps(amps)}, more than ${p.name} can give for long (about ${fmtAmps(p.maxAmps)}). The voltage sags and the cells run down fast. Try 18650 cells or more cells in parallel.`;
+    }
+    return { index: p.index, volts: packV[p.index], amps, hours, warning };
+  });
+  return { drivers: r.drivers, groups: r.groups, packs, trains: r.trains };
+}
+
+export function fmtAmps(a: number): string {
+  return a < 1 ? `${Math.round(a * 1000)} mA` : `${Number(a.toFixed(2))} A`;
+}
+
+/** "1.2 of 3 mN·m": a torque out of a maximum, both in the maximum's unit. */
+export function fmtTorqueOf(t: number, max: number): string {
+  const milli = Math.abs(max) < 0.1;
+  const v = (x: number) => (Math.abs(x) < 1e-9 ? '0' : String(Number((milli ? x * 1000 : x).toPrecision(3))));
+  return `${v(t)} of ${v(max)} ${milli ? 'mN·m' : 'N·m'}`;
+}
+
+export function fmtTorque(t: number): string {
+  const a = Math.abs(t);
+  if (a < 1e-9) return '0 N·m';
+  if (a < 0.1) return `${Number((t * 1000).toPrecision(3))} mN·m`;
+  return `${Number(t.toPrecision(3))} N·m`;
+}
+
+function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplies: Map<string, Supply>, groupLoad: number[], packV: number[]) {
+  const drivers = new Map<string, DriverState>();
+  const groups: GroupState[] = m.groups.map((g) => ({ index: g.index, rpm: 0, load: groupLoad[g.index], maxLoad: null }));
+  const trains: TrainMotion[] = [];
+  const packAmps = m.packs.map(() => 0);
+  const voltsOf = (d: Driver) => {
+    const s = supplies.get(d.id)!;
+    return s.pack !== null ? packV[s.pack] : s.volts;
+  };
+
+  for (const t of m.trains) {
+    const motion: TrainMotion = { index: t.index, omega: 0 };
+    trains.push(motion);
+    if (!t.drivers.length) continue;
+    const ds = t.drivers.map((id) => m.drivers.find((d) => d.id === id)!);
+    const k = (d: Driver) => m.groups[d.group].ratio;
+    // resisting torque from loads, reflected to the train's first group
+    const loadRef = t.groups.reduce((s, g) => s + Math.abs(m.groups[g].ratio) * groupLoad[g], 0);
+    const powered = ds.filter((d) => voltsOf(d) !== null);
+    const controlled = powered.filter((d) => d.spec.kind !== 'dc');
+    const base = (d: Driver, extra: Partial<DriverState>): DriverState => {
+      const sup = supplies.get(d.id)!;
+      return {
+        id: d.id, status: 'off', source: sup.source, pack: sup.pack, volts: voltsOf(d) ?? 0, amps: 0, rpm: 0, torque: 0, maxTorque: 0,
+        message: sup.problem, ...extra,
+      };
+    };
+    // unpowered DC motors in the train still need their friction overcome
+    const idleFriction = ds.filter((d) => d.spec.kind === 'dc' && voltsOf(d) === null)
+      .reduce((s, d) => s + Math.abs(k(d)) * dcModel(d.spec as DcSpec).friction, 0);
+    const fighting = controlled.length > 1 || (controlled.length === 1 && powered.length > 1);
+    const jammed = t.jammed ?? (fighting ? `${powered.map((d) => d.name).join(' and ')} drive the same gears and fight each other. Turn all but one off.` : undefined);
+
+    if (jammed) {
+      for (const d of ds) {
+        const V = voltsOf(d);
+        let amps = 0;
+        if (V !== null) {
+          if (d.spec.kind === 'dc') amps = V / dcModel(d.spec).R;
+          else if (d.spec.kind === 'stepper') amps = Math.min(d.spec.amps, V / (2 * d.spec.ohms)) ** 2 * d.spec.ohms / (0.85 * V);
+          else if (d.spec.kind === 'servo') amps = d.spec.stallAmps * Math.min(1, V / d.spec.volts);
+          else amps = d.spec.amps * (V / d.spec.volts) ** 1.5;
+        }
+        drivers.set(d.id, base(d, { status: V === null ? 'off' : 'jammed', amps, message: V === null ? undefined : jammed }));
+        const sup = supplies.get(d.id)!;
+        if (sup.pack !== null) packAmps[sup.pack] += amps;
+      }
+      continue;
+    }
+
+    if (controlled.length === 1) {
+      const d = controlled[0];
+      const V = voltsOf(d)!;
+      const kd = k(d);
+      const need = (loadRef + idleFriction) / Math.abs(kd); // torque needed at this driver's output
+      const sup = supplies.get(d.id)!;
+      let st: DriverState;
+      if (d.spec.kind === 'stepper') {
+        const set = drives[d.id]?.rpm ?? 60;
+        const avail = stepperTorque(d.spec, Math.abs(set), V);
+        const phase = Math.min(d.spec.amps, V / (2 * d.spec.ohms));
+        const copper = phase * phase * d.spec.ohms;
+        if (V < 2) {
+          st = base(d, { status: 'low-voltage', amps: 0, message: `${fmtV(V)} is too low for a stepper driver. Steppers usually run on 12 to 24 V.` });
+        } else if (need > avail) {
+          st = base(d, {
+            status: 'stalled', amps: copper / (0.85 * V), torque: avail, maxTorque: avail,
+            message: `Skips steps: the load needs ${fmtTorque(need)} but at ${Math.abs(set)} rpm on ${fmtV(V)} it gives ${fmtTorque(avail)}. Slow it down or raise the voltage.`,
+          });
+        } else {
+          const w = set / RPM;
+          motion.omega = w / kd;
+          st = base(d, { status: 'running', rpm: set, torque: need, maxTorque: avail, amps: (copper + need * Math.abs(w)) / (0.85 * V) });
+        }
+      } else if (d.spec.kind === 'fan') {
+        const start = 0.35 * d.spec.volts;
+        if (V < start) {
+          st = base(d, { status: 'low-voltage', amps: 0.05 * d.spec.amps, message: `${fmtV(V)} is too low to start a ${d.spec.volts} V fan (it needs about ${fmtV(start)}).` });
+        } else {
+          const rpm = d.spec.rpm * Math.min(1.3, (V - start) / (d.spec.volts - start));
+          motion.omega = rpm / RPM / kd;
+          st = base(d, {
+            status: 'running', rpm, amps: d.spec.amps * (V / d.spec.volts) ** 1.5, airflow: d.spec.airflow * rpm / d.spec.rpm,
+            torque: (d.spec.amps * V * 0.4) / Math.max(1, rpm / RPM), maxTorque: 0,
+          });
+        }
+        if (V > 1.25 * d.spec.volts) st.warning = `${fmtV(V)} is well above its ${d.spec.volts} V rating. It will run hot and may burn out.`;
+      } else {
+        // servo: turns toward its angle like a DC motor, then holds
+        const s = d.spec as ServoSpec;
+        const mdl = servoModel(s);
+        const set = drives[d.id] ?? {};
+        const target = Math.min(180, Math.max(0, set.angle ?? 90));
+        const stall = mdl.kt * (V / mdl.R) - mdl.friction;
+        const w = Math.max(0, (mdl.kt * V / mdl.R - mdl.friction - need) / (mdl.kt * mdl.ke / mdl.R));
+        const moveAmps = (V - mdl.ke * w) / mdl.R;
+        const holdAmps = s.idleAmps + need / mdl.kt;
+        if (V < s.minVolts) {
+          st = base(d, { status: 'low-voltage', amps: s.idleAmps, message: `${fmtV(V)} is too low: its electronics need at least ${s.minVolts} V.` });
+        } else {
+          const canMove = w > 0.01;
+          motion.servo = { driver: d.id, group: d.group, rate: w, target, sweep: !!set.sweep };
+          st = base(d, {
+            status: 'servo', rpm: w * RPM, torque: need, maxTorque: stall,
+            amps: set.sweep ? moveAmps : Math.min(holdAmps, s.stallAmps), servo: { rpm: w * RPM, moveAmps, holdAmps: Math.min(holdAmps, s.stallAmps), target, sweep: !!set.sweep, canMove },
+            message: canMove ? undefined : `Too weak for the load: it needs ${fmtTorque(need)} and gives at most ${fmtTorque(stall)} on ${fmtV(V)}.`,
+          });
+          if (V > s.maxVolts) st.warning = `${fmtV(V)} is above its ${s.maxVolts} V maximum and can burn out its electronics.`;
+        }
+      }
+      drivers.set(d.id, st);
+      if (sup.pack !== null) packAmps[sup.pack] += st.amps;
+      for (const o of ds) if (!drivers.has(o.id)) drivers.set(o.id, base(o, { rpm: (motion.omega * k(o)) * RPM }));
+      const ref = motion.servo ? motion.servo.rate / kd : motion.omega;
+      for (const g of t.groups) {
+        groups[g].rpm = ref * m.groups[g].ratio * RPM;
+        if (st.maxTorque > 0) groups[g].maxLoad = Math.max(0, (st.maxTorque * Math.abs(kd) - (loadRef - Math.abs(m.groups[g].ratio) * groupLoad[g]) - idleFriction) / Math.abs(m.groups[g].ratio));
+      }
+      continue;
+    }
+
+    // DC motors only: A - B·ω - C·sign(ω) = 0 at the first group
+    let A = 0, B = 0, C = loadRef + idleFriction;
+    const models = new Map<string, DcModel>();
+    for (const d of powered) {
+      const mdl = dcModel(d.spec as DcSpec);
+      models.set(d.id, mdl);
+      const s = drives[d.id]?.reverse ? -1 : 1;
+      const kd = k(d);
+      A += kd * mdl.kt * s * voltsOf(d)! / mdl.R;
+      B += kd * kd * mdl.kt * mdl.ke / mdl.R;
+      C += Math.abs(kd) * mdl.friction;
+    }
+    const stalled = powered.length > 0 && Math.abs(A) <= C;
+    const omega = !powered.length || stalled ? 0 : (A - C * Math.sign(A)) / B;
+    motion.omega = omega;
+    for (const d of ds) {
+      const V = voltsOf(d);
+      const sup = supplies.get(d.id)!;
+      const w = omega * k(d);
+      if (V === null) {
+        drivers.set(d.id, base(d, { rpm: w * RPM }));
+        continue;
+      }
+      const mdl = models.get(d.id)!;
+      const s = drives[d.id]?.reverse ? -1 : 1;
+      const amps = (s * V - mdl.ke * w) / mdl.R;
+      const torque = mdl.kt * amps - (w !== 0 ? Math.sign(w) : 0) * mdl.friction;
+      const maxTorque = Math.max(0, mdl.kt * V / mdl.R - mdl.friction);
+      const st = base(d, {
+        // held still, it pushes with all it has
+        status: stalled ? 'stalled' : 'running', rpm: w * RPM, amps: Math.abs(amps), torque: stalled ? maxTorque : Math.abs(torque), maxTorque,
+        message: stalled
+          ? (V < 0.05 * d.spec.volts ? `There is almost no voltage left (${fmtV(V)}).` : `Stalled: the load is more than it can turn on ${fmtV(V)}. It draws its full stall current and will overheat.`)
+          : undefined,
+      });
+      if (V > 1.5 * d.spec.volts) st.warning = `${fmtV(V)} is far above its ${d.spec.volts} V rating. It will run hot and wear out fast.`;
+      drivers.set(d.id, st);
+      if (sup.pack !== null) packAmps[sup.pack] += Math.abs(amps);
+    }
+    for (const g of t.groups) {
+      groups[g].rpm = omega * m.groups[g].ratio * RPM;
+      if (powered.length) {
+        const kg = Math.abs(m.groups[g].ratio);
+        groups[g].maxLoad = Math.max(0, (Math.abs(A) - (C - kg * groupLoad[g])) / kg);
+      }
+    }
+  }
+  return { drivers, groups, trains, packAmps };
+}
+
+const fmtV = (v: number) => `${Number(v.toFixed(2))} V`;
+
+/**
+ * A copy of the design where a component body has its turning pieces taken
+ * out, to draw the part that stays still while the rotor spins.
+ */
+export function withoutRotors(doc: Doc, id: string): Doc {
+  const copy = structuredClone(doc);
+  for (const d of descendants(copy, id)) {
+    const n = copy.nodes[d];
+    if (!n?.rotor || !n.parent) continue;
+    const p = copy.nodes[n.parent];
+    if (p.kind !== 'combine' || p.children.length < 2) continue;
+    // a cut or intersection needs its first input; a join can lose any of them
+    if (p.op !== 'union' && p.children[0] === d) continue;
+    p.children = p.children.filter((c) => c !== d);
+  }
+  return copy;
+}
+
+const PLAYBACK_STEPS = [1, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001];
+
+/** How much to slow the motion down so the fastest part turns about once a second. */
+export function playbackRate(setting: RunSettings['playback'], state: RunState | null): number {
+  if (typeof setting === 'number' && setting > 0) return setting;
+  let fastest = 0;
+  for (const g of state?.groups ?? []) fastest = Math.max(fastest, Math.abs(g.rpm));
+  for (const d of state?.drivers.values() ?? []) fastest = Math.max(fastest, Math.abs(d.rpm));
+  return PLAYBACK_STEPS.find((f) => fastest * f <= 60) ?? PLAYBACK_STEPS[PLAYBACK_STEPS.length - 1];
+}

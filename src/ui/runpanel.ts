@@ -1,0 +1,212 @@
+import type { App } from '../app';
+import { fmtAmps, fmtTorque, fmtTorqueOf, type Driver, type DriverState, type Mechanism, type RunState, type TurningGroup } from '../core/mechanism';
+import { openLibrary } from './library';
+import { ICONS } from './icons';
+import { h, svgIcon } from './dom';
+
+const STATUS: Record<DriverState['status'], [string, string]> = {
+  running: ['Running', 'ok'],
+  servo: ['Running', 'ok'],
+  stalled: ['Stalled', 'bad'],
+  jammed: ['Jammed', 'bad'],
+  off: ['Off', 'idle'],
+  'low-voltage': ['Voltage too low', 'bad'],
+};
+
+const KIND_NAME: Record<Driver['spec']['kind'], string> = { dc: 'DC motor', stepper: 'Stepper', servo: 'Servo', fan: 'Fan' };
+const rpmText = (r: number) => `${Math.round(Math.abs(r)).toLocaleString('en')} rpm`;
+const volts = (v: number) => `${Number(v.toFixed(2))} V`;
+
+function hoursText(h: number): string {
+  if (h >= 48) return `about ${Math.round(h / 24)} days`;
+  if (h >= 1) return `about ${Number(h.toFixed(h < 10 ? 1 : 0))} h`;
+  return `about ${Math.max(1, Math.round(h * 60))} min`;
+}
+
+/** Run workspace: power, speed and load settings for each motor, and what everything is doing. */
+export function createRunPanel(app: App) {
+  const count = h('span', { class: 'panel-count' });
+  const body = h('div', { class: 'rn' });
+  const el = h('section', { class: 'panel-section rn-section' },
+    h('header', { class: 'panel-head' }, h('h2', {}, 'Run'), count),
+    body);
+
+  const fig = (label: string, value: string) => h('div', { class: 'rn-fig' }, h('dt', {}, label), h('dd', {}, value));
+
+  function select(id: string) {
+    app.store.select([id]);
+  }
+
+  function powerControl(m: Mechanism, d: Driver) {
+    const setting = app.store.doc.run?.drives[d.id]?.power ?? 'supply';
+    const battery = m.batteries.find((b) => b.id === setting);
+    const value = battery ? m.packs[battery.pack].batteries[0] : setting === 'supply' ? 'supply' : 'off';
+    const id = `rn-power-${d.id}`;
+    const sel = h('select', {
+      id, onchange: () => app.setDrive(d.id, { power: sel.value }),
+    },
+    h('option', { value: 'supply', selected: value === 'supply' }, `Bench supply, ${d.spec.volts} V`),
+    m.packs.map((p) => h('option', { value: p.batteries[0], selected: value === p.batteries[0] }, `${p.name} battery pack, ${volts(p.volts)}`)),
+    h('option', { value: 'off', selected: value === 'off' }, 'Not connected'));
+    return h('div', { class: 'field' }, h('label', { for: id }, 'Power'), sel);
+  }
+
+  function driverControls(d: Driver) {
+    const set = app.store.doc.run?.drives[d.id] ?? {};
+    if (d.spec.kind === 'dc') {
+      const box = h('input', { type: 'checkbox', checked: !!set.reverse, onchange: () => app.setDrive(d.id, { reverse: box.checked }) });
+      return h('label', { class: 'check' }, box, 'Reverse (swap the wires)');
+    }
+    if (d.spec.kind === 'stepper') {
+      const id = `rn-rpm-${d.id}`;
+      const input = h('input', { id, class: 'num', type: 'number', step: 10, value: String(set.rpm ?? 60), inputmode: 'decimal' });
+      input.addEventListener('change', () => {
+        const v = Number(input.value);
+        if (Number.isFinite(v) && Math.abs(v) <= 5000) app.setDrive(d.id, { rpm: v });
+        else input.value = String(set.rpm ?? 60);
+      });
+      return h('div', { class: 'field' }, h('label', { for: id }, 'Speed (rpm, negative turns back)'), input);
+    }
+    if (d.spec.kind === 'servo') {
+      const id = `rn-angle-${d.id}`;
+      const angle = set.angle ?? 90;
+      const out = h('output', { for: id, class: 'rn-angle' }, `${angle}°`);
+      const range = h('input', { id, type: 'range', min: 0, max: 180, step: 1, value: String(angle), disabled: !!set.sweep });
+      range.addEventListener('input', () => { out.textContent = `${range.value}°`; });
+      range.addEventListener('change', () => app.setDrive(d.id, { angle: Number(range.value) }));
+      const sweep = h('input', { type: 'checkbox', checked: !!set.sweep, onchange: () => app.setDrive(d.id, { sweep: sweep.checked }) });
+      return h('div', { class: 'rn-servo' },
+        h('div', { class: 'field' }, h('label', { for: id }, 'Angle'), h('div', { class: 'rn-range' }, range, out)),
+        h('label', { class: 'check' }, sweep, 'Sweep from 0° to 180° and back'));
+    }
+    return null;
+  }
+
+  function driverCard(m: Mechanism, s: RunState, d: Driver) {
+    const st = s.drivers.get(d.id);
+    if (!st) return null;
+    const [label, tone] = STATUS[st.status];
+    const figs: HTMLElement[] = [];
+    if (st.status === 'servo' && st.servo) {
+      figs.push(fig('Moves at', st.servo.canMove ? rpmText(st.servo.rpm) : 'Cannot move'));
+      figs.push(fig(st.servo.sweep ? 'Current' : 'Holding', fmtAmps(st.amps)));
+      figs.push(fig('Torque', fmtTorqueOf(st.torque, st.maxTorque)));
+    } else {
+      figs.push(fig('Speed', rpmText(st.rpm)));
+      figs.push(fig('Current', fmtAmps(st.amps)));
+      if (d.spec.kind === 'fan') figs.push(fig('Air flow', st.airflow ? `${Number(st.airflow.toFixed(1))} m³/h` : '0'));
+      else figs.push(fig('Torque', st.maxTorque > 0 ? fmtTorqueOf(st.torque, st.maxTorque) : fmtTorque(st.torque)));
+    }
+    if (st.status !== 'off') figs.push(fig('At the motor', volts(st.volts)));
+    const current = app.store.selection.includes(d.id);
+    return h('article', { class: 'rn-card', 'aria-current': current ? 'true' : undefined },
+      h('div', { class: 'rn-card-head' },
+        h('button', { class: 'rn-name', type: 'button', onclick: () => select(d.id) }, d.name),
+        h('span', { class: `rn-pill ${tone}` }, label)),
+      h('p', { class: 'rn-kind' }, KIND_NAME[d.spec.kind]),
+      h('dl', { class: 'rn-figs' }, figs),
+      powerControl(m, d),
+      driverControls(d),
+      st.message ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.message)) : null,
+      st.warning ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.warning)) : null);
+  }
+
+  function groupWhy(m: Mechanism, g: TurningGroup): string {
+    if (g.drivers.length) return `On the shaft of ${g.drivers.map((id) => m.drivers.find((d) => d.id === id)?.name).join(' and ')}`;
+    const mesh = m.meshes.find((x) => x.a === g.index || x.b === g.index);
+    if (!mesh) return 'Not driven';
+    const [mine, other] = mesh.a === g.index ? [mesh.gearA, mesh.gearB] : [mesh.gearB, mesh.gearA];
+    const ratio = mine.teeth / other.teeth;
+    const how = ratio > 1 ? `${Number(ratio.toFixed(2))}× slower, ${Number(ratio.toFixed(2))}× the torque` : ratio < 1 ? `${Number((1 / ratio).toFixed(2))}× faster` : 'same speed';
+    return `Meshes with ${other.name}: ${other.teeth} to ${mine.teeth} teeth, ${how}`;
+  }
+
+  function groupCard(m: Mechanism, s: RunState, g: TurningGroup) {
+    const doc = app.store.doc;
+    const st = s.groups[g.index];
+    const names = g.bodies.map((id) => doc.nodes[id]?.name ?? id);
+    const loadId = `rn-load-${g.bodies[0]}`;
+    const load = doc.run?.loads[g.bodies[0]] ?? 0;
+    const input = h('input', { id: loadId, class: 'num', type: 'number', min: 0, step: 0.001, value: String(load), inputmode: 'decimal' });
+    input.addEventListener('change', () => {
+      const v = Number(input.value);
+      if (Number.isFinite(v) && v >= 0) {
+        // the load sits on the group's first body; clear any on the others
+        for (const id of g.bodies.slice(1)) if (doc.run?.loads[id]) app.setLoad(id, 0);
+        app.setLoad(g.bodies[0], v);
+      } else input.value = String(load);
+    });
+    const current = g.bodies.some((id) => app.store.selection.includes(id));
+    return h('article', { class: 'rn-card quiet', 'aria-current': current ? 'true' : undefined },
+      h('div', { class: 'rn-card-head' },
+        h('button', { class: 'rn-name', type: 'button', onclick: () => app.store.select(g.bodies) }, names.join(', ')),
+        h('span', { class: 'rn-speed' }, rpmText(st.rpm))),
+      h('p', { class: 'rn-kind' }, groupWhy(m, g)),
+      h('div', { class: 'rn-load' },
+        h('div', { class: 'field' }, h('label', { for: loadId }, 'Load torque (N·m)'), input),
+        st.maxLoad === null ? null
+          : st.maxLoad > 1e-9 ? h('p', { class: 'muted small' }, `Turns against up to ${fmtTorque(st.maxLoad)} before the motor stalls.`)
+            : h('p', { class: 'muted small' }, 'Cannot turn: the loads set now are more than the motor can drive.')));
+  }
+
+  function packCard(m: Mechanism, s: RunState, pi: number) {
+    const p = m.packs[pi];
+    const st = s.packs[pi];
+    const used = [...s.drivers.values()].filter((d) => d.pack === pi);
+    return h('article', { class: 'rn-card quiet' },
+      h('div', { class: 'rn-card-head' },
+        h('button', { class: 'rn-name', type: 'button', onclick: () => app.store.select(p.batteries) }, `${p.name} pack`),
+        h('span', { class: 'rn-speed' }, volts(p.volts))),
+      used.length
+        ? h('dl', { class: 'rn-figs' },
+          fig('Under load', volts(st.volts)),
+          fig('Current', fmtAmps(st.amps)),
+          fig('Lasts', st.hours ? hoursText(st.hours) : 'No drain'))
+        : h('p', { class: 'rn-kind' }, 'Not wired to anything. Choose it as the power for a motor above.'),
+      st.warning ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.warning)) : null);
+  }
+
+  function playbackField() {
+    const setting = app.store.doc.run?.playback ?? 'auto';
+    const rate = app.run.rate;
+    const label = (f: number) => (f === 1 ? 'Real speed' : `${Math.round(1 / f).toLocaleString('en')}× slower`);
+    const sel = h('select', { id: 'rn-playback', onchange: () => app.setPlayback(sel.value === 'auto' ? 'auto' : Number(sel.value)) },
+      h('option', { value: 'auto', selected: setting === 'auto' }, `Automatic (${label(rate).toLowerCase()})`),
+      [1, 0.1, 0.01, 0.001].map((f) => h('option', { value: String(f), selected: setting === f }, label(f))));
+    return h('div', { class: 'field rn-playback' }, h('label', { for: 'rn-playback' }, 'Show motion at'), sel);
+  }
+
+  function render() {
+    const focused = document.activeElement instanceof HTMLElement && body.contains(document.activeElement) ? document.activeElement.id : '';
+    const m = app.run.mech;
+    const s = app.run.state;
+    if (!m || !s) {
+      body.replaceChildren();
+      return;
+    }
+    count.textContent = m.drivers.length ? `${m.drivers.length} motor${m.drivers.length === 1 ? '' : 's'}` : '';
+    if (!m.drivers.length) {
+      body.replaceChildren(h('div', { class: 'rn-empty' },
+        h('p', {}, 'Nothing in this design can move yet. Add a motor, servo or fan, put a gear or wheel on its shaft, and add batteries to power it.'),
+        h('button', { class: 'btn primary', type: 'button', onclick: () => openLibrary(app) }, svgIcon(ICONS.motor, 16), 'Add a component')));
+      return;
+    }
+    const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
+    const parts: (HTMLElement | null)[] = [
+      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, and gears that mesh turn each other. Batteries that touch form a pack, wired in series.'),
+      ...m.drivers.map((d) => driverCard(m, s, d)),
+    ];
+    if (turning.length) parts.push(h('h3', { class: 'rn-sub' }, 'Turning parts'), ...turning.map((g) => groupCard(m, s, g)));
+    if (m.packs.length) parts.push(h('h3', { class: 'rn-sub' }, 'Batteries'), ...m.packs.map((p) => packCard(m, s, p.index)));
+    const notes = [...m.notes, ...m.trains.filter((t) => t.jammed && t.drivers.length).map((t) => t.jammed!)];
+    if (notes.length) {
+      parts.push(h('h3', { class: 'rn-sub' }, 'Check these'),
+        h('ul', { class: 'rn-notes' }, notes.map((n) => h('li', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, n)))));
+    }
+    parts.push(playbackField());
+    body.replaceChildren(...parts.filter((p): p is HTMLElement => !!p));
+    if (focused) document.getElementById(focused)?.focus();
+  }
+
+  return { el, render };
+}

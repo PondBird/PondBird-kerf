@@ -15,6 +15,7 @@ import { worldMatrix } from '../core/doc';
 import { describeFace, faceBySide, planarFaces, toFaceRef, type Side } from '../sim/faces';
 import { COMPONENTS, getComponent, insertComponent } from '../core/components';
 import { verdict, type SimResult } from '../sim/run';
+import { analyzeMechanism, solveMechanism } from '../core/mechanism';
 
 export interface ToolContext {
   store: Store;
@@ -25,6 +26,8 @@ export interface ToolContext {
   focus(ids: string[]): void;
   /** Runs the document's simulation setup and shows the result in the viewport. */
   simulate(signal?: AbortSignal): Promise<SimResult>;
+  /** Switches the user's view to Run mode, where the motors turn what they drive. */
+  showRun?(): void;
 }
 
 type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
@@ -163,6 +166,21 @@ export const schemas = {
     resolution: z.enum(['coarse', 'medium', 'fine']).describe('Mesh density. medium (default) takes a few seconds; fine is slower and resolves thin walls and small features better').optional(),
   }),
   run_simulation: z.object({}),
+  run_mechanism: z.object({
+    drives: z.array(z.object({
+      id: z.string().describe('Body id of a motor, stepper, servo or fan from the component catalogue'),
+      power: z.string().describe('"supply" (a bench supply at its rated voltage), "off", or the id of any battery: the pack that battery belongs to powers it').optional(),
+      reverse: z.boolean().describe('DC motors: swap the wires so it turns the other way').optional(),
+      rpm: num('Steppers: speed in rpm, negative turns the other way').optional(),
+      angle: num('Servos: target angle, 0 to 180 degrees').optional(),
+      sweep: z.boolean().describe('Servos: swing between 0 and 180 degrees').optional(),
+    })).describe('Changes to how motors are powered and driven. Omit to keep the current settings.').optional(),
+    loads: z.array(z.object({
+      id: z.string().describe('A turning body: something on a motor shaft or a gear it drives'),
+      torque_nm: num('Resisting torque on it in N·m, for example the weight it lifts times the radius. 0 removes the load.'),
+    })).optional(),
+    show: z.boolean().describe('Switch the user\'s view to Run mode to watch it move. Default true.').optional(),
+  }),
 };
 
 export type ToolName = keyof typeof schemas;
@@ -182,6 +200,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   capture_view: 'Renders the current design from a standard view and returns the image. Call it after building or changing geometry to check visually that it matches the intent, and whenever the user asks you to look at or review the design.',
   select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
+  run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
   run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
 };
 
@@ -470,6 +489,70 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           loads: loads.map((l) => ({ ...describeFace(l.face, W), force_N: l.force })),
           resolution: store.doc.sim!.resolution,
         });
+      }
+
+      case 'run_mechanism': {
+        const before = analyzeMechanism(store.doc, engine);
+        const driverIds = new Set(before.drivers.map((d) => d.id));
+        const batteryIds = new Set(before.batteries.map((b) => b.id));
+        for (const d of input.drives ?? []) {
+          if (!driverIds.has(d.id)) {
+            const known = before.drivers.map((x) => `${x.id} (${x.name})`).join(', ');
+            return fail('Could not change the drive', `${d.id} is not a motor, servo or fan that can run.${known ? ` These can: ${known}.` : ' The design has none; add one with add_component.'}`);
+          }
+          if (d.power && !['supply', 'off'].includes(d.power) && !batteryIds.has(d.power)) {
+            return fail('Could not wire the motor', `${d.power} is not a battery. Use "supply", "off" or one of: ${[...batteryIds].join(', ') || '(no batteries in the design)'}.`);
+          }
+        }
+        if (input.drives?.length || input.loads?.length) {
+          store.apply('Change how the design runs', (doc) => {
+            doc.run ??= { drives: {}, loads: {} };
+            for (const d of input.drives ?? []) {
+              const { id, ...patch } = d;
+              doc.run.drives[id] = { ...doc.run.drives[id], ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) };
+            }
+            for (const l of input.loads ?? []) {
+              getNode(doc, l.id);
+              if (l.torque_nm > 0) doc.run.loads[l.id] = l.torque_nm;
+              else delete doc.run.loads[l.id];
+            }
+          });
+        }
+        const doc = store.doc;
+        const m = analyzeMechanism(doc, engine);
+        const s = solveMechanism(m, doc.run);
+        if (input.show !== false) ctx.showRun?.();
+        const nm = (v: number) => r(v, 5);
+        const report = {
+          motors: m.drivers.map((d) => {
+            const st = s.drivers.get(d.id)!;
+            return {
+              id: d.id, name: d.name, kind: d.spec.kind, status: st.status, power: st.source,
+              volts_at_motor: r(st.volts, 2), current_a: r(st.amps, 3), speed_rpm: r(st.rpm, 1),
+              torque_nm: nm(st.torque), max_torque_nm: nm(st.maxTorque),
+              ...(st.airflow !== undefined ? { airflow_m3_per_h: r(st.airflow, 1) } : {}),
+              ...(st.servo ? { servo: { target_deg: st.servo.target, sweep: st.servo.sweep, moving_rpm: r(st.servo.rpm, 1), moving_current_a: r(st.servo.moveAmps, 3), holding_current_a: r(st.servo.holdAmps, 3) } } : {}),
+              ...(st.message ? { message: st.message } : {}),
+              ...(st.warning ? { warning: st.warning } : {}),
+            };
+          }),
+          turning_bodies: m.groups.filter((g) => g.bodies.length).map((g) => ({
+            bodies: g.bodies,
+            speed_rpm: r(s.groups[g.index].rpm, 1),
+            driven_by: g.drivers.length ? `shaft of ${g.drivers.join(', ')}` : m.meshes.filter((x) => x.a === g.index || x.b === g.index).map((x) => `${x.gearA.name} meshing with ${x.gearB.name}`).join('; ') || 'nothing',
+            load_nm: s.groups[g.index].load,
+            ...(s.groups[g.index].maxLoad !== null ? { max_load_nm: nm(s.groups[g.index].maxLoad!) } : {}),
+          })),
+          battery_packs: m.packs.map((p) => ({
+            batteries: p.batteries, name: p.name, nominal_v: p.volts,
+            under_load_v: r(s.packs[p.index].volts, 3), current_a: r(s.packs[p.index].amps, 3),
+            ...(s.packs[p.index].hours ? { lasts_hours: r(s.packs[p.index].hours!, 1) } : {}),
+            ...(s.packs[p.index].warning ? { warning: s.packs[p.index].warning } : {}),
+          })),
+          notes: [...m.notes, ...m.trains.filter((t) => t.jammed).map((t) => t.jammed!)],
+        };
+        const running = report.motors.filter((x) => x.status === 'running' || x.status === 'servo').length;
+        return ok(m.drivers.length ? `Ran the design: ${running} of ${m.drivers.length} motor${m.drivers.length > 1 ? 's' : ''} turning` : 'Nothing in the design can run', report);
       }
 
       case 'run_simulation': {

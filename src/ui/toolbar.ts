@@ -91,12 +91,24 @@ export function createToolbar(app: App) {
     group('Results', deformBtn),
   );
 
-  el.append(design, sim);
+  // ---- run mode
+  const playBtn = h('button', { class: 'btn primary run', type: 'button', onclick: () => app.setRunPlaying(!app.run.playing) });
+  const restartBtn = tool('restore', 'Restart', 'Put every moving part back where it starts', () => app.viewport.restartRun());
+  const run = h('div', { class: 'tool-set' },
+    group('Motion', playBtn, restartBtn),
+    group('Add', tool('motor', 'Components', 'Motors, servos, fans and batteries', () => openLibrary(app))),
+  );
+
+  el.append(design, sim, run);
 
   function update() {
     const isSim = app.mode === 'simulate';
-    design.hidden = isSim;
+    const isRun = app.mode === 'run';
+    design.hidden = isSim || isRun;
     sim.hidden = !isSim;
+    run.hidden = !isRun;
+    playBtn.replaceChildren(svgIcon(ICONS[app.run.playing ? 'pause' : 'play'], 16), app.run.playing ? 'Pause' : 'Play');
+    playBtn.title = 'Space';
     const sel = app.store.selection;
     for (const b of Object.values(combineBtns)) b.disabled = sel.length < 2;
     pattern.disabled = sel.length === 0;

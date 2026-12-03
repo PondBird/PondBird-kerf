@@ -45,6 +45,7 @@ export const ICONS = {
   newchat: '<path d="M4 5h16v11H9l-5 4z"/><path d="M12 8v5M9.5 10.5h5"/>',
   fixed: '<path d="M4 14h16"/><path d="M6 14l-2 4M10 14l-2 4M14 14l-2 4M18 14l-2 4"/><path d="M8 14V8h8v6"/>',
   force: '<path d="M12 3v13"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/>',
+  pause: '<path d="M9 5v14M15 5v14"/>',
   play: '<path d="M7 4.5v15l12.5-7.5z"/>',
   stress: '<path d="M4 20V10M9 20V4M14 20v-8M19 20V7"/>',
   deform: '<path d="M3 8h18"/><path d="M3 16c4 0 6-3 9-3s5 3 9 3" stroke-dasharray="2.5 2"/>',

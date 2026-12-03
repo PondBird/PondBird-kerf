@@ -1,4 +1,5 @@
 import { addPart, combine, createDoc, createPattern } from './core/doc';
+import { insertComponent } from './core/components';
 import type { Doc } from './core/types';
 
 /**
@@ -81,6 +82,28 @@ export function gearPairDoc(): Doc {
   return doc;
 }
 
+/**
+ * A 130 motor on two AA cells turning a 12:36 gear pair, with a pointer on the
+ * big gear. Made to show Run mode: the motor is wired to the battery pack.
+ */
+export function gearDriveDoc(): Doc {
+  const doc = createDoc('Battery gear drive');
+  addPart(doc, { shape: 'box', name: 'Base plate', params: { width: 110, depth: 60, height: 4, corner_radius: 4 }, position: [0, 0, 2], material: 'pla' });
+  // motor standing on the plate, shaft up: the mounting face is 26.5 mm above its rear boss
+  const motor = insertComponent(doc, 'dc-motor-130', {}, { position: [-10, 0, 30.5] });
+  addPart(doc, { shape: 'gear', name: 'Pinion (12 teeth)', params: { module: 1, teeth: 12, thickness: 6, bore_diameter: 2 }, position: [-10, 0, 36.5], material: 'pla' });
+  // the big gear, half a tooth round so its gaps meet the pinion's teeth, with a pointer joined on top
+  const wheel = addPart(doc, { shape: 'gear', name: 'Wheel (36 teeth)', params: { module: 1, teeth: 36, thickness: 6, bore_diameter: 4 }, position: [14, 0, 36.5], rotation: [0, 0, 5], material: 'pla' });
+  const pointer = addPart(doc, { shape: 'box', name: 'Pointer', params: { width: 24, depth: 5, height: 3, corner_radius: 2 }, position: [25, 0, 41], material: 'pla' });
+  combine(doc, 'union', wheel, [pointer], 'Output wheel');
+  addPart(doc, { shape: 'cylinder', name: 'Axle', params: { diameter: 4, height: 35.5 }, position: [14, 0, 21.75], material: 'steel_1018' });
+  // two AA cells side by side make a 3 V pack
+  const cell = insertComponent(doc, 'battery', { type: 'AA' }, { position: [-42, -7.25, 4] });
+  insertComponent(doc, 'battery', { type: 'AA' }, { position: [-42, 7.25, 4] });
+  doc.run = { drives: { [motor]: { power: cell } }, loads: {} };
+  return doc;
+}
+
 export interface Template {
   id: string;
   name: string;
@@ -92,5 +115,6 @@ export interface Template {
 export const TEMPLATES: Template[] = [
   { id: 'motor-mount', name: 'NEMA 17 motor mount', summary: 'Bracket with bore, screw pattern and slots. Stress test ready to run.', icon: 'stress', build: exampleDoc },
   { id: 'shelf-bracket', name: 'Wall shelf bracket', summary: 'L-bracket with a gusset and countersunk holes. Stress test ready to run.', icon: 'stress', build: shelfBracketDoc },
+  { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];

@@ -4,7 +4,8 @@ import { GeometryEngine, kernel, type EvalResult } from './core/kernel';
 import {
   addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, ungroup, updateNode, worldMatrix,
 } from './core/doc';
-import type { CombineOp, Doc, PatternSpec, ShapeType, SimResolution, Vec3 } from './core/types';
+import type { CombineOp, Doc, DriveSetting, PatternSpec, RunSettings, ShapeType, SimResolution, Vec3 } from './core/types';
+import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, insertComponent } from './core/components';
 import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
@@ -19,7 +20,17 @@ import { toast } from './ui/dom';
 import { storage } from './storage';
 import { confirmDialog } from './ui/confirm';
 
-export type Mode = 'design' | 'simulate';
+export type Mode = 'design' | 'run' | 'simulate';
+
+interface RunView {
+  mech: Mechanism | null;
+  /** The geometry the mechanism was worked out from. */
+  stamp: string;
+  state: RunState | null;
+  playing: boolean;
+  /** Playback speed as a fraction of real time. */
+  rate: number;
+}
 
 interface SimState {
   result: SimResult | null;
@@ -54,6 +65,7 @@ export class App {
   mode: Mode = 'design';
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
+  run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
   status = '';
   private listeners = new Set<() => void>();
   private saveTimer = 0;
@@ -73,6 +85,7 @@ export class App {
           this.setMode('simulate');
           return this.runSim(signal);
         },
+        showRun: () => this.setMode('run'),
       },
       () => this.settings,
     );
@@ -87,6 +100,7 @@ export class App {
     this.store.subscribe((e) => {
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
       if (e.doc) this.evaluate();
+      if (e.doc) this.refreshRun();
       if (e.doc || e.selection) this.refreshSimView();
       if (e.doc) this.scheduleSave();
       this.emit();
@@ -169,6 +183,63 @@ export class App {
       }
     }
     this.refreshSimView();
+    this.refreshRun();
+    this.emit();
+  }
+
+  // ------------------------------------------------------------------ run mode
+
+  /** Works out what moves, at what speed, and shows it. Re-reads the geometry only when it changed. */
+  refreshRun() {
+    if (this.mode !== 'run') {
+      this.viewport.setRunMode(false);
+      return;
+    }
+    const doc = this.store.doc;
+    const stamp = JSON.stringify([doc.order, doc.nodes]);
+    if (!this.run.mech || stamp !== this.run.stamp) {
+      this.run.mech = analyzeMechanism(doc, this.engine);
+      this.run.stamp = stamp;
+    }
+    this.run.state = solveMechanism(this.run.mech, doc.run);
+    this.run.rate = playbackRate(doc.run?.playback, this.run.state);
+    this.viewport.setRunMode(true);
+    this.viewport.showRun(this.run.mech, this.run.state, this.run.rate, this.run.playing);
+  }
+
+  private editRun(label: string, fn: (r: RunSettings) => void) {
+    this.tryApply(label, (d) => {
+      d.run ??= { drives: {}, loads: {} };
+      d.run.drives ??= {};
+      d.run.loads ??= {};
+      fn(d.run);
+    });
+  }
+
+  /** Changes how a motor, fan or servo is driven. */
+  setDrive(id: string, patch: Partial<DriveSetting>) {
+    const name = this.store.doc.nodes[id]?.name ?? 'motor';
+    const label = patch.power !== undefined ? `Wire ${name}` : `Set ${name}`;
+    this.editRun(label, (r) => {
+      r.drives[id] = { ...r.drives[id], ...patch };
+    });
+  }
+
+  /** Sets the resisting torque on a turning body, N·m. */
+  setLoad(id: string, nm: number) {
+    this.editRun(`Load on ${this.store.doc.nodes[id]?.name ?? 'part'}`, (r) => {
+      if (nm > 0) r.loads[id] = nm;
+      else delete r.loads[id];
+    });
+  }
+
+  setPlayback(v: 'auto' | number) {
+    this.editRun('Playback speed', (r) => { r.playback = v; });
+  }
+
+  setRunPlaying(on: boolean) {
+    this.run.playing = on;
+    this.refreshRun();
     this.emit();
   }
 

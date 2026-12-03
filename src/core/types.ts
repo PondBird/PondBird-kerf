@@ -70,6 +70,18 @@ interface NodeBase {
   visible: boolean;
   material: string;
   color?: string | null;
+  /** Set on a component from the library (its top-level body), so it can run. */
+  component?: ComponentTag;
+  /** A piece of a component that turns when it runs: a motor shaft, fan blades, a servo output. */
+  rotor?: boolean;
+}
+
+/** Which library component a body is, and where the component's own origin sits in the body. */
+export interface ComponentTag {
+  id: string;
+  options: Record<string, string>;
+  /** The component's origin (see the catalogue) in this node's local frame. */
+  origin: { position: Vec3; rotation: Vec3 };
 }
 
 export interface PartNode extends NodeBase {
@@ -123,6 +135,30 @@ export interface Doc {
   /** Top-level body order. */
   order: string[];
   sim?: SimSetup;
+  run?: RunSettings;
+}
+
+/** How a motor, fan or servo is driven in Run mode. */
+export interface DriveSetting {
+  /** 'supply' (a bench supply at the rated voltage, the default), 'off', or the id of a battery: its pack powers this. */
+  power?: string;
+  /** DC motors: wires swapped, so it turns the other way. */
+  reverse?: boolean;
+  /** Steppers: speed in rpm (negative turns the other way). */
+  rpm?: number;
+  /** Servos: target angle, 0 to 180 degrees. */
+  angle?: number;
+  /** Servos: swing between 0 and 180 degrees. */
+  sweep?: boolean;
+}
+
+export interface RunSettings {
+  /** By component body id. */
+  drives: Record<string, DriveSetting>;
+  /** Resisting torque in N·m on a turning body, by its id (for example a wheel that drives a load). */
+  loads: Record<string, number>;
+  /** How much slower than real time the motion is shown: 'auto' picks a rate you can follow by eye. */
+  playback?: 'auto' | number;
 }
 
 export function isGroup(n: DocNode): n is GroupNode {

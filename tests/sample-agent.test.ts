@@ -136,6 +136,27 @@ describe('assistant inside Claude', () => {
     expect(events.rows[0]).toMatch(/^add_component: Added NEMA 17 stepper/);
   });
 
+  it('builds a battery-driven gear pair and runs it', async () => {
+    const { results } = fakeClaude([[
+      { op: 'add_component', component: 'dc-motor-130' },
+      { op: 'create_part', shape: 'gear', name: 'Pinion', params: { module: 0.5, teeth: 20, thickness: 4, bore_diameter: 2 }, position: [0, 0, 6] },
+      { op: 'create_part', shape: 'gear', name: 'Wheel', params: { module: 0.5, teeth: 40, thickness: 4 }, position: [15, 0, 6] },
+      { op: 'add_component', component: 'battery', options: { type: '18650' }, position: [40, 0, -26.5] },
+      { op: 'run_mechanism', drives: [{ id: '$1', power: '$4' }], loads: [{ id: '$3', torque_nm: 0.002 }] },
+    ]]);
+    const { events, assistant } = setup();
+    await assistant.send('Make a gear drive on a battery', events, new AbortController().signal);
+    const out = JSON.parse(results[0]);
+    const run = out.steps[4].result;
+    expect(run.motors[0]).toMatchObject({ status: 'running', power: '18650' });
+    expect(run.motors[0].volts_at_motor).toBeGreaterThan(3.6);
+    const [pinion, wheel] = run.turning_bodies;
+    expect(wheel.speed_rpm / pinion.speed_rpm).toBeCloseTo(-0.5);
+    expect(wheel.load_nm).toBe(0.002);
+    expect(run.battery_packs[0]).toMatchObject({ name: '18650', nominal_v: 3.7 });
+    expect(events.rows[4]).toMatch(/^run_mechanism: Ran the design: 1 of 1 motor turning/);
+  });
+
   it('sets up and runs a stress test as one step', async () => {
     const { results } = fakeClaude([[...PLATE, {
       op: 'stress_test', body_id: '$4', fixed_faces: [{ side: '-z' }], loads: [{ side: '+z', force: [0, 0, -300] }], resolution: 'coarse',

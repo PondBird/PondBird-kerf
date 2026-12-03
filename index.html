@@ -81,7 +81,24 @@
         </figure>
       </section>
 
-      <section class="feature wrap" id="assistant" aria-labelledby="ai-title">
+      <section class="feature wrap" id="run" aria-labelledby="run-title">
+        <div class="copy">
+          <h2 id="run-title">Watch it move, powered by real batteries</h2>
+          <p>Drop in a motor, put a gear on its shaft and wire it to a battery pack. The Run tab turns everything it drives and shows the speed, torque and current, so you know whether two AA cells can do the job before you buy parts.</p>
+          <ul class="ticks">
+            <li>DC motors, steppers, servos and fans with datasheet ratings</li>
+            <li>Gears that mesh drive each other at the right ratio</li>
+            <li>Battery voltage, internal resistance and load set the speed</li>
+            <li>Warnings for stalls, gears that will not mesh and drained cells</li>
+          </ul>
+        </div>
+        <figure class="shot">
+          <img src="./src/home/img/run.webp" width="2880" height="1800" loading="lazy"
+            alt="The Run workspace: a small DC motor powered by two AA cells turns a 12-tooth pinion at 11,308 rpm, which drives a 36-tooth gear at 3,769 rpm. The panel shows 150 mA drawn and 2.96 V at the motor." />
+        </figure>
+      </section>
+
+      <section class="feature wrap flip" id="assistant" aria-labelledby="ai-title">
         <div class="copy">
           <h2 id="ai-title">Describe it and Claude builds it</h2>
           <p>The assistant works on your design directly. It adds and edits parts, looks at the model from different angles, checks fits, sets up and runs stress tests, then tells you what it found.</p>
@@ -101,7 +118,7 @@
       <section class="band templates" id="templates" aria-labelledby="tpl-title">
         <div class="wrap">
           <h2 id="tpl-title">Start from a template</h2>
-          <p class="sub">Each one opens in Kerf, ready to change. The two brackets come with a stress test already set up.</p>
+          <p class="sub">Each one opens in Kerf, ready to change. The two brackets come with a stress test already set up, and the gear drive is wired up to run.</p>
           <div class="cards">
             <a class="card" href="app/?template=motor-mount">
               <img src="./src/home/img/motor-mount.webp" width="720" height="540" loading="lazy" alt="" />
@@ -111,9 +128,9 @@
               <img src="./src/home/img/shelf-bracket.webp" width="720" height="540" loading="lazy" alt="" />
               <span class="card-text"><strong>Wall shelf bracket</strong><span>L-bracket with a gusset and countersunk wall screws. Stress test ready to run.</span></span>
             </a>
-            <a class="card" href="app/?template=gear-pair">
-              <img src="./src/home/img/gear-pair.webp" width="720" height="540" loading="lazy" alt="" />
-              <span class="card-text"><strong>Spur gear pair</strong><span>Module 1.5 gears with 20 and 40 teeth, meshed at 45 mm centres.</span></span>
+            <a class="card" href="app/?template=gear-drive">
+              <img src="./src/home/img/gear-drive.webp" width="720" height="540" loading="lazy" alt="" />
+              <span class="card-text"><strong>Battery gear drive</strong><span>A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.</span></span>
             </a>
           </div>
         </div>

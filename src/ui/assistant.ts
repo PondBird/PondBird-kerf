@@ -9,6 +9,7 @@ const TOOL_LABEL: Record<string, string> = {
   get_design: 'Reading the design',
   create_part: 'Adding a part',
   add_component: 'Adding a component',
+  run_mechanism: 'Running the motors',
   update_part: 'Editing a part',
   combine: 'Combining bodies',
   create_pattern: 'Making a pattern',

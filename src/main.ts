@@ -9,6 +9,7 @@ import { createToolbar } from './ui/toolbar';
 import { createTree } from './ui/tree';
 import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
+import { createRunPanel } from './ui/runpanel';
 import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
@@ -50,10 +51,11 @@ async function start() {
   ]);
   const undoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.undo() }, svgIcon(ICONS.undo, 18));
   const redoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.redo() }, svgIcon(ICONS.redo, 18));
-  const modeTabs = (['design', 'simulate'] as const).map((m) => h('button', {
+  const MODE_TAB = { design: ['box', 'Design'], run: ['motor', 'Run'], simulate: ['stress', 'Simulate'] } as const;
+  const modeTabs = (['design', 'run', 'simulate'] as const).map((m) => h('button', {
     class: 'mode-tab', type: 'button', role: 'tab', dataset: { mode: m },
     onclick: () => app.setMode(m),
-  }, svgIcon(ICONS[m === 'design' ? 'box' : 'stress'], 16), m === 'design' ? 'Design' : 'Simulate'));
+  }, svgIcon(ICONS[MODE_TAB[m][0]], 16), MODE_TAB[m][1]));
   const assistantToggle = h('button', { class: 'top-btn accent', type: 'button', 'aria-controls': 'assistant' }, svgIcon(ICONS.sparkle, 16), 'Assistant');
   const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: BACKEND.settingsTitle }, svgIcon(ICONS.settings, 18));
   const helpBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Help', title: 'Help (?)', onclick: () => openHelp(app) }, svgIcon(ICONS.help, 18));
@@ -73,13 +75,14 @@ async function start() {
   const tree = createTree(app);
   const props = createProperties(app);
   const simPanel = createSimPanel(app);
+  const runPanel = createRunPanel(app);
   const legend = createLegend(app);
   const showSettings = () => openSettings(app, () => assistant.refresh());
   const assistant = createAssistant(app, showSettings);
   assistant.el.id = 'assistant';
   settingsBtn.addEventListener('click', showSettings);
 
-  const left = h('div', { class: 'left-panel' }, tree.el, props.el, simPanel.el);
+  const left = h('div', { class: 'left-panel' }, tree.el, props.el, simPanel.el, runPanel.el);
   const viewportEl = h('div', { class: 'viewport' });
   const status = h('div', { class: 'status-text', role: 'status' });
   const selInfo = h('div', { class: 'status-right' });
@@ -129,17 +132,20 @@ async function start() {
     redoBtn.setAttribute('aria-label', redoBtn.title);
     for (const t of modeTabs) t.setAttribute('aria-selected', String(t.dataset.mode === app.mode));
     const isSim = app.mode === 'simulate';
-    tree.el.hidden = isSim;
-    props.el.hidden = isSim;
+    const isRun = app.mode === 'run';
+    tree.el.hidden = isSim || isRun;
+    props.el.hidden = isSim || isRun;
     simPanel.el.hidden = !isSim;
+    runPanel.el.hidden = !isRun;
     toolbar.update();
     if (isSim) simPanel.render();
+    else if (isRun) runPanel.render();
     else { tree.render(); props.render(); }
     legend.render();
     orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
     const sel = app.store.selection;
-    emptyCard.hidden = isSim || doc.order.length > 0;
-    status.textContent = app.status || (isSim ? simHint() : designHint(sel.length, doc.order.length));
+    emptyCard.hidden = isSim || isRun || doc.order.length > 0;
+    status.textContent = app.status || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
   }
   function simHint() {
@@ -149,6 +155,13 @@ async function start() {
     if (!sim.fixed.length) return 'Step 3: choose Pick fixed faces, then click the faces that are bolted, clamped or resting on something.';
     if (!sim.loads.length) return 'Step 4: choose Pick a loaded face, then click the face the force pushes on. Set the force in newtons.';
     return 'Ready. Choose Run simulation.';
+  }
+  function runHint() {
+    const m = app.run.mech;
+    if (!m?.drivers.length) return 'Add a motor, servo or fan from Components to see it run.';
+    if (!app.run.playing) return 'Paused. Press Space or Play to carry on.';
+    const rate = app.run.rate;
+    return `${rate === 1 ? 'Shown at real speed' : `Shown ${Math.round(1 / rate).toLocaleString('en')} times slower than real life so you can follow it`}. Choose power, speeds and loads on the left.`;
   }
   function designHint(selected: number, bodies: number) {
     if (!bodies) return 'Add a shape from the toolbar to begin. Drag to orbit, right-drag to pan, scroll to zoom.';
@@ -199,6 +212,11 @@ async function start() {
         break;
       case 'm': case 'M':
         if (app.mode === 'design') { app.viewport.setMeasuring(!app.viewport.measuring); render(); }
+        break;
+      case ' ':
+        if (app.mode !== 'run') return;
+        e.preventDefault();
+        app.setRunPlaying(!app.run.playing);
         break;
       case '?':
         openHelp(app);

@@ -22,6 +22,72 @@ export interface ComponentOption {
   default: string;
 }
 
+/** A DC motor (or gear motor), described at its output shaft by datasheet values at its rated voltage. */
+export interface DcSpec {
+  kind: 'dc';
+  volts: number;
+  /** No-load speed at the rated voltage. */
+  rpm: number;
+  noLoadAmps: number;
+  stallAmps: number;
+  /** Stall torque in N·m at the output. Left out for a plain motor, where it follows from the other values. */
+  stallTorque?: number;
+}
+
+/** A stepper motor on a current-limiting driver: it turns at the speed it is told, if it has the torque. */
+export interface StepperSpec {
+  kind: 'stepper';
+  /** The usual supply voltage for the driver. */
+  volts: number;
+  holdingTorque: number;
+  /** Rated current per phase, and the resistance of one phase. */
+  amps: number;
+  ohms: number;
+  /** Speed (rpm per supply volt) above which the torque starts to fall away. */
+  cornerRpmPerVolt: number;
+}
+
+/** A hobby servo: turns its output to an angle and holds it there. */
+export interface ServoSpec {
+  kind: 'servo';
+  volts: number;
+  minVolts: number;
+  maxVolts: number;
+  /** Output speed with no load at the rated voltage (0.1 s per 60° is 100 rpm). */
+  rpm: number;
+  stallTorque: number;
+  noLoadAmps: number;
+  stallAmps: number;
+  idleAmps: number;
+}
+
+/** A fan: its speed follows the supply voltage. */
+export interface FanSpec {
+  kind: 'fan';
+  volts: number;
+  rpm: number;
+  amps: number;
+  /** Free air flow at the rated speed, m³/h. */
+  airflow: number;
+}
+
+export interface BatterySpec {
+  kind: 'battery';
+  volts: number;
+  /** Internal resistance: the voltage sags by this many volts per amp drawn. */
+  ohms: number;
+  mah: number;
+  /** Current above which this cell sags badly and runs down fast. */
+  maxAmps: number;
+}
+
+export type DriverSpec = DcSpec | StepperSpec | ServoSpec | FanSpec;
+
+/** How a component behaves in Run mode. Points and directions are in the component's own frame. */
+export type Behaviour =
+  | (DriverSpec & { axis: { at: Vec3; dir: Vec3 }; terminals: [Vec3, Vec3] })
+  | (BatterySpec & { terminals: [Vec3, Vec3] });
+
 export interface ComponentDef {
   id: string;
   name: string;
@@ -33,6 +99,8 @@ export interface ComponentDef {
   options?: ComponentOption[];
   /** Builds the component at its own origin and returns the id of its top-level body. */
   build(doc: Doc, o: Record<string, string>): string;
+  /** What it does when the design runs. */
+  behaviour?(o: Record<string, string>): Behaviour;
 }
 
 // ---------------------------------------------------------------------------
@@ -49,6 +117,16 @@ interface PartSpec {
 
 const part = (doc: Doc, shape: ShapeType, s: PartSpec) =>
   addPart(doc, { shape, name: s.name, params: s.params, position: s.at ?? [0, 0, 0], rotation: s.rot ?? [0, 0, 0], material: s.material });
+
+/** Marks a piece that turns when the component runs. */
+function rotor(doc: Doc, id: string): string {
+  getNode(doc, id).rotor = true;
+  return id;
+}
+
+const Z_AXIS = { at: [0, 0, 0] as Vec3, dir: [0, 0, 1] as Vec3 };
+/** The + and - wire connections, either side of a point. */
+const wires = (x: number, y: number, z: number, dx = 0, dy = 0): [Vec3, Vec3] => [[x + dx, y + dy, z], [x - dx, y - dy, z]];
 
 type Look = { material: string; color: string };
 
@@ -85,7 +163,7 @@ function dShaft(doc: Doc, d: number, z0: number, z1: number, across: number, fla
   const shaft = cyl(doc, 'Round shaft', d, z0, z1 - z0);
   const depth = d - across;
   const flat = block(doc, 'Shaft flat', -d, d, d / 2 - depth, d, z1 - flatLength, z1 + 0.5);
-  return cut(doc, shaft, [flat], 'Shaft');
+  return rotor(doc, cut(doc, shaft, [flat], 'Shaft'));
 }
 
 /** Holes on the mounting face (z = 0), pointing into the body. */
@@ -131,7 +209,7 @@ function canMotor(doc: Doc, s: {
     ids.push(canPart);
   }
   ids.push(cyl(doc, 'Front bearing boss', s.boss[0], 0, s.boss[1]));
-  ids.push(cyl(doc, 'Shaft', s.shaft[0], -2, s.boss[1] + s.shaft[1] + 2));
+  ids.push(rotor(doc, cyl(doc, 'Shaft', s.shaft[0], -2, s.boss[1] + s.shaft[1] + 2)));
   if (s.rearBoss) ids.push(cyl(doc, 'Rear bearing boss', s.rearBoss[0], -s.length - s.rearBoss[1], s.rearBoss[1]));
   let id = join(doc, 'Motor body', ids);
   if (s.holes) {
@@ -141,6 +219,12 @@ function canMotor(doc: Doc, s: {
   }
   return finish(doc, id, s.name, STEEL);
 }
+
+/** Holding torque (N·m), rated amps per phase and ohms per phase, by body length. */
+const NEMA_ELECTRICAL: Record<string, Record<string, [number, number, number]>> = {
+  '17': { '34': [0.26, 1.3, 2.4], '40': [0.42, 1.7, 1.5], '48': [0.52, 1.7, 1.8], '60': [0.65, 2.0, 1.6] },
+  '23': { '41': [0.55, 2.0, 1.1], '56': [1.26, 2.8, 0.9], '76': [1.89, 2.8, 1.13] },
+};
 
 const NEMA = {
   '17': { side: 42.3, corner: 4, pilot: [22, 2], shaft: 5, flat: 4.5, shaftLength: 24, holeSize: 'M3', fit: 'tap' as const, holeDepth: 4.5, pitch: 31, lengths: ['34', '40', '48', '60'], length: '40' },
@@ -168,6 +252,13 @@ function stepper(frame: '17' | '23'): ComponentDef {
       const p = f.pitch / 2;
       const holes = faceHoles(doc, f.holeSize, f.fit, f.holeDepth, [[-p, -p], [p, -p], [p, p], [-p, p]], `${f.holeSize} mounting holes`);
       return finish(doc, cut(doc, motor, [holes], name), name, { material: 'steel_1018', color: '#3b4046' });
+    },
+    behaviour(o) {
+      const [holdingTorque, amps, ohms] = NEMA_ELECTRICAL[frame][o.length];
+      return {
+        kind: 'stepper', volts: frame === '17' ? 12 : 24, holdingTorque, amps, ohms, cornerRpmPerVolt: frame === '17' ? 30 : 20,
+        axis: Z_AXIS, terminals: wires(0, 0, -Number(o.length), 4),
+      };
     },
   };
 }
@@ -201,6 +292,16 @@ const FANS: Record<string, [number, number, string]> = {
   '30': [10, 24, 'M3'], '40': [10, 32, 'M3'], '50': [10, 40, 'M3'], '60': [15, 50, 'M3'], '80': [25, 71.5, 'M4'], '120': [25, 105, 'M4'],
 };
 
+/** Typical fan ratings: volts, rpm, amps, free air flow in m³/h. */
+const FAN_RATINGS: Record<string, [number, number, number, number]> = {
+  '30': [5, 10000, 0.1, 3], '40': [12, 6000, 0.1, 9], '50': [12, 5000, 0.12, 17], '60': [12, 4000, 0.15, 30], '80': [12, 2500, 0.15, 60], '120': [12, 1500, 0.2, 120],
+};
+
+/** Typical cells: volts, internal ohms, capacity in mAh, current where it starts to struggle. */
+const CELLS: Record<string, [number, number, number, number]> = {
+  AA: [1.5, 0.15, 2500, 1], AAA: [1.5, 0.2, 1000, 0.5], '18650': [3.7, 0.05, 3000, 10], '9V': [9, 1.7, 550, 0.3], CR2032: [3, 20, 225, 0.003],
+};
+
 /** Outline of a 20 × 20 mm T-slot profile with four 6.2 mm slots. */
 function tSlot2020(): Vec2[] {
   // the top slot, traced right to left: opening through the lip, then the wider cavity narrowing toward the core
@@ -230,13 +331,25 @@ export const COMPONENTS: ComponentDef[] = [
     summary: 'Small hobby motor for 3 to 6 V. 20 × 15 mm can with flat sides, 25 mm long, Ø2 mm shaft. About 18 g.',
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 130', can: 20.1, flats: 15.1, length: 25, boss: [6, 1.5], shaft: [2, 8], rearBoss: [6, 1.5] }),
+    behaviour: () => ({ kind: 'dc', volts: 3, rpm: 11500, noLoadAmps: 0.15, stallAmps: 1.5, axis: Z_AXIS, terminals: wires(0, 0, -25, 6) }),
   },
   {
     id: 'n20-gear-motor',
     name: 'N20 micro gear motor',
     category: 'Motors',
-    summary: '6 or 12 V gear motor. 12 × 10 mm, 24 mm long without the shaft, Ø3 mm D-shaft 10 mm long, 2 × M1.6 holes 9 mm apart on the gearbox face. About 10 g.',
+    summary: '6 V gear motor. 12 × 10 mm, 24 mm long without the shaft, Ø3 mm D-shaft 10 mm long, 2 × M1.6 holes 9 mm apart on the gearbox face. About 10 g.',
     origin: MOTOR_ORIGIN,
+    options: [{ key: 'speed', label: 'Speed at 6 V (rpm)', values: ['15', '50', '100', '150', '300', '500', '1000'], default: '100' }],
+    behaviour(o) {
+      // a 15,000 rpm motor behind a gearbox; bigger reductions lose more to friction
+      const rpm = Number(o.speed);
+      const ratio = 15000 / rpm;
+      const efficiency = ratio <= 30 ? 0.8 : ratio <= 150 ? 0.65 : 0.5;
+      return {
+        kind: 'dc', volts: 6, rpm, noLoadAmps: 0.04, stallAmps: 0.5, stallTorque: Number((1.616e-3 * ratio * efficiency).toFixed(4)),
+        axis: Z_AXIS, terminals: wires(0, 0, -24, 2.5),
+      };
+    },
     build(doc) {
       const gearbox = block(doc, 'Gearbox', -6, 6, -5, 5, -9, 0);
       const canPart = cyl(doc, 'Round can', 12, -24, 15);
@@ -256,6 +369,7 @@ export const COMPONENTS: ComponentDef[] = [
     summary: 'RC car motor for 7.2 V. Ø36 × 50 mm can, Ø3.17 mm shaft, 2 × M3 tapped holes 25 mm apart. About 160 g.',
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 540', can: 35.8, length: 50, boss: [12, 2], shaft: [3.17, 12], rearBoss: [10, 2], holes: { size: 'M3', depth: 4, spacing: 25 } }),
+    behaviour: () => ({ kind: 'dc', volts: 7.2, rpm: 21000, noLoadAmps: 1.6, stallAmps: 42, axis: Z_AXIS, terminals: wires(0, 0, -50, 8) }),
   },
   {
     id: 'dc-motor-775',
@@ -264,6 +378,7 @@ export const COMPONENTS: ComponentDef[] = [
     summary: '12 to 24 V high-torque motor. Ø42 × 66.7 mm can, Ø5 mm shaft 17 mm long, 2 × M4 tapped holes 29 mm apart. About 350 g.',
     origin: MOTOR_ORIGIN,
     build: (doc) => canMotor(doc, { name: 'DC motor 775', can: 42, length: 66.7, boss: [17.5, 4.5], shaft: [5, 17], rearBoss: [12, 3], holes: { size: 'M4', depth: 6, spacing: 29 } }),
+    behaviour: () => ({ kind: 'dc', volts: 12, rpm: 12000, noLoadAmps: 0.8, stallAmps: 40, axis: Z_AXIS, terminals: wires(0, 0, -66.7, 9) }),
   },
   stepper('17'),
   stepper('23'),
@@ -271,19 +386,31 @@ export const COMPONENTS: ComponentDef[] = [
     id: 'sg90-servo',
     name: 'SG90 micro servo',
     category: 'Motors',
-    summary: '9 g hobby servo. 22.8 × 12.2 × 22.7 mm case, tabs 32.3 mm across with Ø2 mm holes 27.8 mm apart, output spline 5.5 mm in from the +X end.',
+    summary: '9 g hobby servo, turns 0 to 180°. 22.8 × 12.2 × 22.7 mm case, tabs 32.3 mm across with Ø2 mm holes 27.8 mm apart, output spline 5.5 mm in from the +X end. Comes with a single-arm horn.',
     origin: 'centre of the bottom of the case, output shaft along +Z near the +X end',
-    build(doc) {
+    options: [{ key: 'horn', label: 'Horn', values: ['Single arm', 'None'], default: 'Single arm' }],
+    build(doc, o) {
       const caseId = block(doc, 'Case', -11.4, 11.4, -6.1, 6.1, 0, 22.7);
       const tabs = block(doc, 'Mounting tabs', -16.15, 16.15, -6.1, 6.1, 15.9, 18.4);
       const tower = cyl(doc, 'Gear housing', 11.8, 22.7, 4, 5.5, 0);
       const bump = cyl(doc, 'Gear housing bump', 6, 22.7, 4, -0.5, 0);
-      const spline = cyl(doc, 'Output spline', 4.8, 26.7, 3.2, 5.5, 0);
-      const servo = join(doc, 'Servo body', [caseId, tabs, tower, bump, spline]);
+      const spline = rotor(doc, cyl(doc, 'Output spline', 4.8, 26.7, 3.2, 5.5, 0));
+      const pieces = [caseId, tabs, tower, bump, spline];
+      if (o.horn !== 'None') {
+        // the usual single-arm horn: a hub over the spline and an arm 16 mm long, pointing along +X at 90°
+        const hub = cyl(doc, 'Horn hub', 7, 28, 3.9, 5.5, 0);
+        const arm = part(doc, 'box', { name: 'Horn arm', params: { width: 19.5, depth: 5, height: 1.6, corner_radius: 2.4 }, at: [5.5 + 6.25, 0, 31.1] });
+        pieces.push(rotor(doc, combine(doc, 'union', hub, [arm], 'Horn')));
+      }
+      const servo = join(doc, 'Servo body', pieces);
       const holes = [-13.9, 13.9].map((x, i) => cyl(doc, `Tab hole ${i + 1}`, 2, 15, 4, x, 0));
       const pair = combine(doc, 'union', holes[0], [holes[1]], 'Tab holes');
       return finish(doc, cut(doc, servo, [pair], 'SG90 servo'), 'SG90 servo', { material: 'abs', color: '#2f63c9' });
     },
+    behaviour: () => ({
+      kind: 'servo', volts: 4.8, minVolts: 3.5, maxVolts: 6, rpm: 100, stallTorque: 0.176, noLoadAmps: 0.12, stallAmps: 0.65, idleAmps: 0.006,
+      axis: { at: [5.5, 0, 0], dir: [0, 0, 1] }, terminals: wires(-11.4, 0, 4, 0, 1.2),
+    }),
   },
   {
     id: 'ball-bearing',
@@ -440,7 +567,7 @@ export const COMPONENTS: ComponentDef[] = [
       const holes = createPattern(doc, [hole], { type: 'linear', count: 2, step: [pitch, 0, 0], count2: 2, step2: [0, pitch, 0] }, undefined, 'Mounting holes');
       const frame = cut(doc, frameBox, [opening, holes], 'Frame');
       const hubD = S * 0.42;
-      const hub = cyl(doc, 'Hub', hubD, T * 0.05, T * 0.9);
+      const hub = rotor(doc, cyl(doc, 'Hub', hubD, T * 0.05, T * 0.9));
       const strut = block(doc, 'Strut', 0, S * 0.49, -0.6 - S * 0.006, 0.6 + S * 0.006, 0, Math.min(2, T * 0.15));
       const struts = createPattern(doc, [strut], { type: 'circular', count: 4, axis: 'z', angle: 360 }, [0, 0, 0], 'Struts');
       // a blade is a thin plate leaning 35° about its own radial line
@@ -449,8 +576,13 @@ export const COMPONENTS: ComponentDef[] = [
         name: 'Blade', params: { width: r1 - r0, depth: S * 0.16, height: Math.max(0.8, S * 0.012) },
         at: [(r0 + r1) / 2, 0, T / 2], rot: [35, 0, 0],
       });
-      const blades = createPattern(doc, [blade], { type: 'circular', count: 7, axis: 'z', angle: 360 }, [0, 0, 0], 'Blades');
+      const blades = rotor(doc, createPattern(doc, [blade], { type: 'circular', count: 7, axis: 'z', angle: 360 }, [0, 0, 0], 'Blades'));
       return body(doc, name, [frame, hub, struts, blades], { material: 'abs', color: '#2d3136' });
+    },
+    behaviour(o) {
+      const S = Number(o.size);
+      const [volts, rpm, amps, airflow] = FAN_RATINGS[o.size];
+      return { kind: 'fan', volts, rpm, amps, airflow, axis: Z_AXIS, terminals: wires(S * 0.42, -S * 0.42, FANS[o.size][0] / 2, 1.2) };
     },
   },
   {
@@ -482,6 +614,13 @@ export const COMPONENTS: ComponentDef[] = [
         }
       }
     },
+    behaviour(o) {
+      const [volts, ohms, mah, maxAmps] = CELLS[o.type];
+      const terminals: [Vec3, Vec3] = o.type === '9V' ? [[-6.35, 0, 48.5], [6.35, 0, 48.5]]
+        : o.type === 'CR2032' ? [[0, 0, 3.2], [0, 0, 0]]
+          : o.type === 'AA' ? [[0, 0, 50.5], [0, 0, 0]] : o.type === 'AAA' ? [[0, 0, 44.5], [0, 0, 0]] : [[0, 0, 65.2], [0, 0, 0]];
+      return { kind: 'battery', volts, ohms, mah, maxAmps, terminals };
+    },
   },
 ];
 
@@ -503,8 +642,9 @@ export function componentOptions(def: ComponentDef, given: Record<string, unknow
   for (const o of def.options ?? []) {
     const v = given[o.key];
     if (v === undefined || v === null || v === '') { out[o.key] = o.default; continue; }
-    const want = String(v).toLowerCase().replace(/\s+/g, '');
-    const match = o.values.find((x) => x.toLowerCase() === want);
+    const norm = (x: string) => x.toLowerCase().replace(/\s+/g, '');
+    const want = norm(String(v));
+    const match = o.values.find((x) => norm(x) === want);
     if (!match) throw new Error(`${def.name}: ${o.key} must be one of ${o.values.join(', ')}`);
     out[o.key] = match;
   }
@@ -522,9 +662,12 @@ export function insertComponent(
 ): string {
   const def = byId.get(id);
   if (!def) throw new Error(`Unknown component "${id}". Use one of: ${COMPONENTS.map((c) => c.id).join(', ')}`);
-  const top = def.build(doc, componentOptions(def, options));
+  const opts = componentOptions(def, options);
+  const top = def.build(doc, opts);
   const n = getNode(doc, top);
   if (place.name?.trim()) n.name = place.name.trim();
+  // remember where the component's own origin is inside the body, so it still runs after moves
+  n.component = { id, options: opts, origin: decompose(worldMatrix(doc, top).invert()) };
   const T = composeMatrix(place.position ?? [0, 0, 0], place.rotation ?? [0, 0, 0]);
   const t = decompose(T.multiply(worldMatrix(doc, top)));
   n.position = t.position;
@@ -538,6 +681,21 @@ export function dropAt(doc: Doc, id: string, box: { min: number[]; max: number[]
   const shift = new Vector3(x - (box.min[0] + box.max[0]) / 2, y - (box.min[1] + box.max[1]) / 2, z - box.min[2]);
   const t = decompose(new Matrix4().makeTranslation(shift.x, shift.y, shift.z).multiply(worldMatrix(doc, id)));
   n.position = t.position;
+}
+
+/** The component a body is, its behaviour, and its own frame in world space. */
+export function componentOf(doc: Doc, id: string): { def: ComponentDef; behaviour: Behaviour | null; frame: Matrix4 } | null {
+  const n = doc.nodes[id];
+  const tag = n?.component;
+  const def = tag && byId.get(tag.id);
+  if (!tag || !def) return null;
+  let behaviour: Behaviour | null = null;
+  try {
+    behaviour = def.behaviour?.(componentOptions(def, tag.options)) ?? null;
+  } catch {
+    behaviour = null; // options from an older version of the catalogue
+  }
+  return { def, behaviour, frame: worldMatrix(doc, id).multiply(composeMatrix(tag.origin.position, tag.origin.rotation)) };
 }
 
 /** The catalogue as text for the assistant. */

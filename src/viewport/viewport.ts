@@ -22,6 +22,8 @@ import type { SimSetup } from '../core/types';
 import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
 import { subdivide } from './subdivide';
+import { RunView } from './runview';
+import type { Mechanism, RunState } from '../core/mechanism';
 
 export type ViewName = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'right' | 'left';
 export type GizmoMode = 'translate' | 'rotate' | null;
@@ -291,6 +293,7 @@ export class Viewport {
       }
     }
     this.updateGround();
+    this.runView?.afterSync();
     this.refreshSelection();
   }
 
@@ -321,7 +324,8 @@ export class Viewport {
   sceneBounds(ids?: string[]): Box3 {
     const box = new Box3();
     for (const [id, b] of this.bodies) {
-      if (!b.group.visible || (ids && !ids.includes(id))) continue;
+      // a motor body is hidden in Run mode while its moving and still parts are drawn instead
+      if (!this.store.doc.nodes[id]?.visible || (ids && !ids.includes(id))) continue;
       box.expandByObject(b.mesh, true);
     }
     return box;
@@ -383,7 +387,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -457,7 +461,7 @@ export class Viewport {
   private updateDimensions() {
     this.clearGroup(this.dims);
     const sel = this.store.selection;
-    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode) return;
+    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode || this.runMode) return;
     let box = new Box3();
     const b = this.bodies.get(sel[0]);
     if (b && b.group.visible) box.expandByObject(b.mesh, true);
@@ -598,6 +602,7 @@ export class Viewport {
     const meshes = [...this.bodies.entries()]
       .filter(([id, b]) => b.group.visible && (!this.facePick || id === this.simBody))
       .map(([id, b]) => (this.result?.id === id ? this.result.mesh : b.mesh));
+    if (this.runView?.active) meshes.push(...this.runView.pickMeshes());
     return this.raycaster.intersectObjects(meshes, false);
   }
 
@@ -861,6 +866,43 @@ export class Viewport {
     label.position.copy(end).addScaledVector(d.normal, tick * 5);
     this.ppGroup.add(line, label);
     this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- run mode
+
+  runMode = false;
+  private runView: RunView | null = null;
+  private lastFrame = 0;
+
+  /** Run workspace: motors turn what they drive. Turns off editing tools while it is on. */
+  setRunMode(on: boolean) {
+    if (on === this.runMode) return;
+    if (on) {
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+    }
+    this.runMode = on;
+    if (!on) this.runView?.clear();
+    this.refreshSelection();
+  }
+
+  showRun(mech: Mechanism, state: RunState, rate: number, playing: boolean) {
+    if (!this.runView) {
+      this.runView = new RunView({
+        doc: () => this.store.doc,
+        engine: this.engine,
+        body: (id) => this.bodies.get(id),
+        invalidate: () => this.invalidate(),
+      });
+      this.scene.add(this.runView.root);
+    }
+    this.runView.playing = playing;
+    this.runView.show(mech, state, rate);
+  }
+
+  /** Puts every moving part back to where it starts. */
+  restartRun() {
+    this.runView?.restart();
   }
 
   // ---------------------------------------------------------------- simulation
@@ -1282,6 +1324,10 @@ export class Viewport {
 
   private loop = () => {
     requestAnimationFrame(this.loop);
+    const now = performance.now();
+    const dt = this.lastFrame ? (now - this.lastFrame) / 1000 : 0;
+    this.lastFrame = now;
+    if (this.runMode && this.runView?.tick(dt)) this.needsRender = true;
     if (this.tween) {
       const k = Math.min(1, (performance.now() - this.tween.t0) / this.tween.ms);
       const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;

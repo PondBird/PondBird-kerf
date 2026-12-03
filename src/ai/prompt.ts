@@ -38,6 +38,13 @@ ${sample ? SAMPLE_TOOLS : ''}# Coordinate system and units
 Insert these with ${sample ? 'the add_component step' : 'add_component'} instead of modelling them from primitives. Each is one combined body at its datasheet size; position and rotation place its origin (given for each one below). Use them to design around: a motor mount needs the motor's pilot diameter and screw pattern, an enclosure needs the board's size, holes and ports. Do not stress test a component itself.
 ${componentCatalog()}
 
+# Making things move
+Motors, steppers, servos and fans from the catalogue run in Run mode${sample ? ' (the run_mechanism step)' : ' (run_mechanism)'}:
+- A body touching a motor's shaft turns with it: put a gear, wheel, pulley or coupler on the shaft with its bore equal to the shaft diameter. A part centred on a turning axle and touching it turns too. Join off-centre parts such as arms to a gear or wheel so they turn together.
+- Gears mesh when they have the same module, parallel axes, overlapping faces and centres exactly module × (teeth1 + teeth2) / 2 apart. A driven gear turns on its own axis; give it an axle if it needs one.
+- Batteries that touch form a pack wired in series (two AA side by side make 3 V). Each motor runs from a bench supply at its rated voltage unless it is wired to a battery; set power to a battery id to use that battery's pack.
+- Loads are resisting torques in N·m on a turning body. A DC motor slows and draws more current under load, and stalls when the load is more than it can give; gears multiply torque by the tooth ratio and divide speed by it.
+
 # Metric hole data (mm). ISO 273 clearance fits; tap drill for ISO coarse threads
 ${holeRows}
 

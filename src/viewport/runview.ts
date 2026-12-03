@@ -1,0 +1,349 @@
+import {
+  Box3, Color, CubicBezierCurve3, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Material, Matrix4, Mesh,
+  MeshStandardMaterial, Object3D, TubeGeometry, Vector3,
+} from 'three';
+import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
+import type { Doc } from '../core/types';
+import type { GeometryEngine } from '../core/kernel';
+import { toBufferGeometry } from '../core/analysis';
+import { fmtAmps, withoutRotors, type Mechanism, type RunState } from '../core/mechanism';
+
+export interface RunHost {
+  doc(): Doc;
+  engine: GeometryEngine;
+  body(id: string): { group: Group; mesh: Mesh; edges: LineSegments } | undefined;
+  invalidate(): void;
+}
+
+interface DriverParts {
+  still: Group | null;
+  rotor: Group | null;
+  group: number;
+}
+
+const WIRE_RED = new Color('#d63a2f');
+const WIRE_BLACK = new Color('#26292e');
+const WIRE_LINK = new Color('#9aa1a9');
+const fmtRpm = (r: number) => `${Math.round(Math.abs(r)).toLocaleString('en')} rpm`;
+
+/** Run mode in the 3D view: turns rotors and the bodies they drive, draws wires and speed labels. */
+export class RunView {
+  readonly root = new Group();
+  private still = new Group();
+  private wires = new Group();
+  private labels = new Group();
+  private mech: Mechanism | null = null;
+  private state: RunState | null = null;
+  private parts = new Map<string, DriverParts>();
+  /** Per train: angle of its first group (rad). */
+  private angles: number[] = [];
+  /** Per train with a servo: the servo's angle (deg) and where it is heading. */
+  private servo = new Map<number, { angle: number; target: number }>();
+  private rate = 1;
+  playing = true;
+  active = false;
+
+  constructor(private host: RunHost) {
+    this.root.add(this.still, this.wires, this.labels);
+  }
+
+  /** Shows a mechanism and its solved state. Rebuilds geometry only when the mechanism changed. */
+  show(mech: Mechanism, state: RunState, rate: number) {
+    this.active = true;
+    if (mech !== this.mech) {
+      this.restoreBodies();
+      this.disposeParts();
+      this.mech = mech;
+      this.angles = mech.trains.map(() => 0);
+      this.servo.clear();
+      this.buildParts();
+    }
+    this.state = state;
+    this.rate = rate;
+    for (const t of state.trains) {
+      if (!t.servo) continue;
+      const s = this.servo.get(t.index);
+      if (!s) this.servo.set(t.index, { angle: 90, target: t.servo.target });
+      else if (!t.servo.sweep) s.target = t.servo.target;
+    }
+    this.buildWires();
+    this.buildLabels();
+    this.afterSync();
+    this.apply();
+  }
+
+  /** Puts everything back as the design draws it. */
+  clear() {
+    this.active = false;
+    this.restoreBodies();
+    this.disposeParts();
+    this.clearGroup(this.wires);
+    this.clearGroup(this.labels);
+    this.mech = null;
+    this.state = null;
+    this.host.invalidate();
+  }
+
+  /** Starts every part from its design position again. */
+  restart() {
+    this.angles = this.angles.map(() => 0);
+    for (const [k, s] of this.servo) this.servo.set(k, { angle: 90, target: this.state?.trains[k]?.servo?.target ?? s.target });
+    this.apply();
+  }
+
+  /** The viewport rebuilt its body objects: hide the motor bodies again and keep driven bodies under our control. */
+  afterSync() {
+    if (!this.mech) return;
+    for (const d of this.mech.drivers) {
+      const b = this.host.body(d.id);
+      const p = this.parts.get(d.id);
+      if (!b || !p?.still) continue;
+      b.group.visible = false;
+      // share the body's material so selection highlighting still shows
+      for (const g of [p.still, p.rotor]) {
+        for (const c of g?.children ?? []) {
+          if (c instanceof LineSegments) c.material = b.edges.material;
+          else if (c instanceof Mesh) c.material = b.mesh.material;
+        }
+      }
+    }
+    for (const g of this.mech.groups) {
+      for (const id of g.bodies) {
+        const b = this.host.body(id);
+        if (b) b.group.matrixAutoUpdate = false;
+      }
+    }
+    this.apply();
+  }
+
+  /** Meshes that can be clicked to select a motor. */
+  pickMeshes(): Mesh[] {
+    const out: Mesh[] = [];
+    for (const p of this.parts.values()) {
+      for (const g of [p.still, p.rotor]) for (const c of g?.children ?? []) if (c instanceof Mesh) out.push(c);
+    }
+    return out;
+  }
+
+  /** Advances the motion. Returns true when something moved. */
+  tick(dt: number): boolean {
+    if (!this.active || !this.playing || !this.state || !this.mech) return false;
+    const step = Math.min(dt, 0.1) * this.rate;
+    let moved = false;
+    for (const t of this.state.trains) {
+      if (t.servo) {
+        const s = this.servo.get(t.index);
+        if (!s || t.servo.rate <= 0) continue;
+        if (t.servo.sweep && Math.abs(s.angle - s.target) < 1e-3) s.target = s.target >= 90 ? 0 : 180;
+        const max = t.servo.rate * (180 / Math.PI) * step;
+        const delta = Math.max(-max, Math.min(max, s.target - s.angle));
+        if (Math.abs(delta) > 1e-6) {
+          s.angle += delta;
+          moved = true;
+        }
+      } else if (t.omega !== 0) {
+        this.angles[t.index] = (this.angles[t.index] + t.omega * step) % (Math.PI * 2 * 1e6);
+        moved = true;
+      }
+    }
+    if (moved) this.apply();
+    return moved;
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  private groupAngle(gi: number): number {
+    const m = this.mech!;
+    const g = m.groups[gi];
+    const t = this.state?.trains[g.train];
+    if (t?.servo) {
+      const s = this.servo.get(t.index);
+      const servoRatio = m.groups[t.servo.group].ratio;
+      return s ? ((s.angle - 90) * Math.PI / 180) * (g.ratio / servoRatio) : 0;
+    }
+    return (this.angles[g.train] ?? 0) * g.ratio;
+  }
+
+  private rotation(gi: number, out = new Matrix4()): Matrix4 {
+    const g = this.mech!.groups[gi];
+    const { origin, dir } = g.axis;
+    out.makeRotationAxis(dir, this.groupAngle(gi));
+    const shift = origin.clone().sub(origin.clone().applyMatrix4(out));
+    out.setPosition(shift);
+    return out;
+  }
+
+  private apply() {
+    const m = this.mech;
+    if (!m) return;
+    const R = new Matrix4();
+    const base = new Matrix4();
+    for (const g of m.groups) {
+      this.rotation(g.index, R);
+      for (const id of g.bodies) {
+        const b = this.host.body(id);
+        if (!b) continue;
+        base.compose(b.group.position, b.group.quaternion, b.group.scale);
+        b.group.matrix.multiplyMatrices(R, base);
+        b.group.matrixWorldNeedsUpdate = true;
+      }
+    }
+    for (const d of m.drivers) {
+      const p = this.parts.get(d.id);
+      if (!p?.rotor) continue;
+      this.rotation(d.group, p.rotor.matrix);
+      p.rotor.matrixWorldNeedsUpdate = true;
+    }
+    this.host.invalidate();
+  }
+
+  /** A mesh and its edges for a world-space solid, drawn with the body's own materials. */
+  private meshes(solid: import('manifold-3d').Manifold, id: string): [Mesh, LineSegments] {
+    const b = this.host.body(id);
+    const geometry = toBufferGeometry(solid);
+    const mesh = new Mesh(geometry, b?.mesh.material ?? new MeshStandardMaterial());
+    mesh.castShadow = true;
+    mesh.userData.id = id;
+    const edges = new LineSegments(new EdgesGeometry(geometry, 24), b?.edges.material ?? new LineBasicMaterial());
+    return [mesh, edges];
+  }
+
+  private buildParts() {
+    const m = this.mech!;
+    const doc = this.host.doc();
+    const engine = this.host.engine;
+    for (const d of m.drivers) {
+      const parts: DriverParts = { still: null, rotor: null, group: d.group };
+      if (d.rotors.length) {
+        const still = engine.worldSolid(withoutRotors(doc, d.id), d.id);
+        if (still) {
+          parts.still = new Group();
+          parts.still.add(...this.meshes(still, d.id));
+          still.delete();
+          const rotor = new Group();
+          rotor.matrixAutoUpdate = false;
+          for (const r of d.rotors) {
+            const s = engine.worldSolid(doc, r);
+            if (!s) continue;
+            rotor.add(...this.meshes(s, d.id));
+            s.delete();
+          }
+          parts.rotor = rotor;
+          this.still.add(parts.still, rotor);
+        }
+      }
+      this.parts.set(d.id, parts);
+    }
+  }
+
+  private disposeParts() {
+    for (const p of this.parts.values()) {
+      for (const g of [p.still, p.rotor]) {
+        if (!g) continue;
+        g.removeFromParent();
+        for (const c of g.children) (c as Mesh | LineSegments).geometry.dispose();
+      }
+    }
+    this.parts.clear();
+  }
+
+  private restoreBodies() {
+    const m = this.mech;
+    if (!m) return;
+    const doc = this.host.doc();
+    for (const d of m.drivers) {
+      const b = this.host.body(d.id);
+      if (b) b.group.visible = doc.nodes[d.id]?.visible ?? true;
+    }
+    for (const g of m.groups) {
+      for (const id of g.bodies) {
+        const b = this.host.body(id);
+        if (!b) continue;
+        b.group.matrixAutoUpdate = true;
+        b.group.updateMatrix();
+        b.group.matrixWorldNeedsUpdate = true;
+      }
+    }
+  }
+
+  private clearGroup(g: Group) {
+    for (const c of [...g.children]) {
+      g.remove(c);
+      if (c instanceof CSS2DObject) c.element.remove();
+      const any = c as Object3D & { geometry?: { dispose(): void }; material?: Material };
+      any.geometry?.dispose();
+      any.material?.dispose();
+    }
+  }
+
+  private wire(a: Vector3, b: Vector3, color: Color, radius: number) {
+    const dist = a.distanceTo(b);
+    const lift = new Vector3(0, 0, Math.min(60, Math.max(4, dist * 0.35)));
+    const curve = new CubicBezierCurve3(a, a.clone().add(lift), b.clone().add(lift), b);
+    const mesh = new Mesh(new TubeGeometry(curve, 48, radius, 8, false), new MeshStandardMaterial({ color, roughness: 0.5, metalness: 0 }));
+    mesh.castShadow = true;
+    this.wires.add(mesh);
+  }
+
+  private buildWires() {
+    this.clearGroup(this.wires);
+    const m = this.mech!;
+    const s = this.state!;
+    const used = new Set<number>();
+    const r = 0.7;
+    for (const d of m.drivers) {
+      const st = s.drivers.get(d.id);
+      if (st?.pack === null || st?.pack === undefined) continue;
+      const p = m.packs[st.pack];
+      used.add(p.index);
+      this.wire(p.plus, d.terminals[0], WIRE_RED, r);
+      this.wire(p.minus, d.terminals[1], WIRE_BLACK, r);
+    }
+    for (const pi of used) {
+      const ids = m.packs[pi].batteries;
+      for (let i = 0; i + 1 < ids.length; i++) {
+        const a = m.batteries.find((b) => b.id === ids[i])!;
+        const b = m.batteries.find((x) => x.id === ids[i + 1])!;
+        this.wire(a.terminals[0], b.terminals[1], WIRE_LINK, r * 0.8);
+      }
+    }
+  }
+
+  private label(text: string, at: Vector3, kind = '') {
+    const el = document.createElement('div');
+    el.className = `run-label${kind ? ` ${kind}` : ''}`;
+    el.textContent = text;
+    const obj = new CSS2DObject(el);
+    obj.position.copy(at);
+    this.labels.add(obj);
+  }
+
+  private buildLabels() {
+    this.clearGroup(this.labels);
+    const m = this.mech!;
+    const s = this.state!;
+    for (const d of m.drivers) {
+      const st = s.drivers.get(d.id);
+      if (!st) continue;
+      const box = new Box3();
+      const b = this.host.body(d.id);
+      if (b) box.setFromObject(b.mesh);
+      const top = box.isEmpty() ? d.axis.origin : new Vector3((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z);
+      const text = st.status === 'servo' ? `${st.servo?.sweep ? 'Sweeping' : `To ${st.servo?.target}°`} · ${fmtAmps(st.amps)}`
+        : st.status === 'running' ? `${fmtRpm(st.rpm)} · ${fmtAmps(st.amps)}`
+          : st.status === 'off' ? 'Off' : st.status === 'low-voltage' ? 'Voltage too low' : st.status === 'jammed' ? 'Jammed' : `Stalled · ${fmtAmps(st.amps)}`;
+      this.label(text, top, st.status === 'running' || st.status === 'servo' ? '' : 'stopped');
+    }
+    for (const g of m.groups) {
+      if (!g.bodies.length || !g.gears.length) continue;
+      const st = s.groups[g.index];
+      const box = new Box3();
+      for (const id of g.bodies) {
+        const b = this.host.body(id);
+        if (b) box.expandByObject(b.mesh);
+      }
+      if (box.isEmpty()) continue;
+      this.label(fmtRpm(st.rpm), new Vector3((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z), 'quiet');
+    }
+  }
+}
