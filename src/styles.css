@@ -596,3 +596,30 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .suggestions li > div { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .suggestions li strong { font-weight: 500; }
 .suggestions .btn { flex: none; }
+
+/* ------------------------------------------------------------------ manufacturing checks */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.make-fields { display: flex; flex-direction: column; gap: 8px; }
+.make-fields .field select { width: 100%; }
+.make-summary { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.make-summary.ok { color: var(--ok); }
+.make-summary.warn { color: var(--amber); }
+.make-summary.bad { color: var(--red); }
+.dfm-issues { list-style: none; margin: -4px -8px 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.dfm-issue { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-radius: var(--r); }
+.dfm-issue[aria-current='true'] { background: var(--bg); }
+.dfm-issue p { margin: 0; padding-left: 16px; color: var(--text-2); line-height: 1.5; }
+.dfm-title { display: flex; align-items: flex-start; gap: 8px; border: 0; background: none; padding: 0; text-align: left; color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+.dfm-title:hover { color: var(--blue-strong); }
+.dfm-dot { flex: none; width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: #e08a00; }
+.dfm-issue.error .dfm-dot { background: var(--red); }
+.dfm-issue.info .dfm-dot { background: var(--blue); }
+.dfm-fix { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-left: 16px; }
+.check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+.dfm-status {
+  flex: none; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 9px; padding: 2px 9px 2px 7px;
+  background: var(--amber-wash); color: var(--amber); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.dfm-status:hover { filter: brightness(0.97); }
+.dfm-status.bad { background: var(--red-wash); color: var(--red); }
+.dfm-status[hidden] { display: none; }

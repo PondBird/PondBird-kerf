@@ -100,7 +100,8 @@ export function findPushPull(doc: Doc, engine: GeometryEngine, bodyId: string, f
   };
 }
 
-function findResize(doc: Doc, engine: GeometryEngine, bodyId: string, normalW: Vector3, hit: Vector3): PushPull | null {
+/** The simple part whose end face lies on the body's face at `hit` (world), and which parameter sets its size there. */
+export function findResize(doc: Doc, engine: GeometryEngine, bodyId: string, normalW: Vector3, hit: Vector3): (PushPull & { kind: 'resize' }) | null {
   // every placement of every simple part in the body, including each copy in a pattern
   const placements: { id: string; M: Matrix4 }[] = [];
   const walk = (id: string, parent: Matrix4) => {

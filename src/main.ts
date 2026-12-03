@@ -86,6 +86,16 @@ async function start() {
   const viewportEl = h('div', { class: 'viewport' });
   const status = h('div', { class: 'status-text', role: 'status' });
   const selInfo = h('div', { class: 'status-right' });
+  // the count of manufacturing problems; it takes you to the first one
+  const dfmBtn = h('button', {
+    class: 'dfm-status', type: 'button', hidden: true,
+    onclick: () => {
+      const first = app.dfmProblems()[0];
+      if (!first) return;
+      app.store.select([first.body]);
+      app.focusDfm(first.body, first.issue);
+    },
+  });
   const viewBtn = (name: ViewName, label: string) => h('button', { class: 'view-btn', type: 'button', onclick: () => app.viewport.setView(name) }, label);
   const orthoBtn = h('button', { class: 'view-btn', type: 'button', title: 'Orthographic projection', onclick: () => { app.viewport.setProjection(!app.viewport.isOrtho); render(); } }, svgIcon(ICONS.ortho, 15));
   const views = h('div', { class: 'view-bar', role: 'group', 'aria-label': 'Camera views' },
@@ -99,7 +109,7 @@ async function start() {
       h('button', { class: 'btn primary', type: 'button', onclick: () => app.addShape('box') }, svgIcon(ICONS.box, 16), 'Add a box'),
       h('button', { class: 'btn', type: 'button', onclick: () => openStart(app) }, svgIcon(ICONS.template, 16), 'Browse templates'),
       h('button', { class: 'btn', type: 'button', onclick: () => setAssistant(true) }, svgIcon(ICONS.sparkle, 16), 'Ask the assistant')));
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, legend.el, h('footer', { class: 'statusbar' }, status, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, legend.el, h('footer', { class: 'statusbar' }, status, dfmBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -146,6 +156,11 @@ async function start() {
     const sel = app.store.selection;
     emptyCard.hidden = isSim || isRun || doc.order.length > 0;
     status.textContent = app.status || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
+    const problems = app.dfmProblems();
+    dfmBtn.hidden = !problems.length || isSim || isRun;
+    dfmBtn.classList.toggle('bad', problems.some((p) => p.severity === 'error'));
+    dfmBtn.replaceChildren(svgIcon(ICONS.alert, 14), `${problems.length} manufacturing ${problems.length === 1 ? 'problem' : 'problems'}`);
+    dfmBtn.title = 'Show the first one';
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
   }
   function simHint() {

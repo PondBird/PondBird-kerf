@@ -13,6 +13,7 @@ import { AssistantError, type AgentEvents, type AssistantBackend, type ModelTier
 const DIRECT_OPS = new Set([
   'create_part', 'add_component', 'update_part', 'combine', 'create_pattern', 'duplicate_part', 'delete_parts', 'ungroup',
   'select_parts', 'get_properties', 'check_fit', 'run_mechanism', 'mount_component', 'change_component',
+  'check_manufacturing',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */

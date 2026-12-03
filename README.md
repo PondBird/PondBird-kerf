@@ -31,6 +31,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Push/pull (`P`): drag a flat face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in.
 - A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
 - Mount on a face: drop a motor, servo, bearing, fan, board or extrusion onto a plate and Kerf squares it on the face, measures the plate, cuts the clearance holes, shaft openings, servo cut-outs and bearing pockets, and adds stock-length screws with washers, nuts or standoffs (counterbored when the plate is thicker than the screws allow). It warns about holes off the edge and suggests parts that fit: planetary gearheads for steppers, shaft couplings for the shaft size, and gear stages for DC motors. Change a component's size or gearbox and it mounts again with screws to suit; Remove mount puts the plate back as it was.
+- Manufacturing checks as you model, for FDM 3D printing, CNC machining or injection moulding (plastics default to printing, metals to machining). Kerf casts rays through each body's mesh to find walls thinner than the process allows (and sections too thick to mould), holes deeper than 10 × their diameter for a drill (3 × for a blind moulded hole), sharp inside corners a round cutter cannot make (it asks for a radius of a third of the pocket's depth), faces a 3-axis mill cannot reach and the setups it needs, undercuts and walls without draft for moulding, overhangs steeper than 45° that need support, and parts bigger than a 256 mm printer. Problems are marked on the model and listed in Properties, and most come with a one-click fix: shrink the cutting tool or move the hole to thicken a wall, round the pocket's corners, shorten a blind hole, turn the part over for printing, or open the mould along another axis.
 - Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
 - Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 16 engineering materials.
 - Undo and redo, autosave, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
@@ -47,7 +48,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Solved in a Web Worker so the app stays responsive.
 
 **Assistant**
-- Claude works directly on the model through 18 tools: create and edit parts, insert and mount library components with their screws, gearboxes and couplings, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
+- Claude works directly on the model through 19 tools: create and edit parts, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
@@ -82,7 +83,8 @@ Limits to keep in mind:
 
 ```
 src/core       document model, geometry kernel wrapper, analysis, export, undo store,
-               push/pull, component library, mounting and fasteners, mechanism and motor models (Run tab)
+               push/pull, component library, mounting and fasteners, manufacturing checks (with a
+               ray-casting BVH), mechanism and motor models (Run tab)
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,

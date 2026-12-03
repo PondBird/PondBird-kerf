@@ -19,6 +19,8 @@ import {
 } from '../core/mount';
 import { verdict, type SimResult } from '../sim/run';
 import { analyzeMechanism, solveMechanism } from '../core/mechanism';
+import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
+import { topLevelOf } from '../core/doc';
 
 export interface ToolContext {
   store: Store;
@@ -179,6 +181,12 @@ export const schemas = {
     point: vec3('Where on that face the component\'s centre goes, world mm (projected onto the face). Omit for the middle of the face.').optional(),
     spin: num('Turn about the face normal in degrees, usually a multiple of 90. Default 0: the component\'s X axis follows world X (world Y on faces that face ±x).').optional(),
   }),
+  check_manufacturing: z.object({
+    ids: z.array(z.string()).describe('Bodies to check (a part inside a body checks that body). Omit for every body that is not a library component.').optional(),
+    process: z.enum(['print', 'cnc', 'mould', 'none']).describe('First set how these bodies will be made: print (FDM 3D printing), cnc (CNC machining), mould (injection moulding) or none (not checked).').optional(),
+    up: z.enum(['+x', '-x', '+y', '-y', '+z', '-z']).describe('Printing: which of the body\'s own directions points up on the printer (the opposite face goes on the bed). Moulding: the direction the mould opens along.').optional(),
+    fix: z.array(z.string()).describe('Ids of issues to fix, from an earlier check of this design. Their fixes are applied in order and the bodies checked again.').optional(),
+  }),
   change_component: z.object({
     id: z.string().describe('A library component in the design'),
     options: z.record(z.string(), z.union([z.string(), z.number()])).describe('New option values, e.g. {"gearbox": "13.73:1"} or {"size": "6202"}. A mounted component is mounted again with screws to suit.').optional(),
@@ -221,6 +229,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
   mount_component: 'Fastens a library component (motor, servo, bearing, fan, board, extrusion) to a flat face of a plate the way it would really be fixed: places it square on the face, measures the plate thickness, cuts the clearance holes, openings, cut-outs and bearing pockets into the plate, picks stock screw lengths for the plate and the thread depth (counterboring when the plate is too thick), and adds the screws, washers, nuts and standoffs as bodies. Returns the plate\'s id afterwards (a plain plate becomes a cut body with a new id), the fasteners, what was cut, warnings (holes off the edge, a plate thinner than a bearing) and suggestions that fit it (gearboxes, couplings, gear stages) to apply with change_component. Prefer this to placing a component and cutting holes by hand.',
+  check_manufacturing: 'Checks bodies for problems with the way each will be made: FDM 3D printing, CNC machining or injection moulding (plastics default to printing, everything else to machining; library components and fasteners are not checked). Finds walls thinner than the process allows (and, for moulding, too thick), holes deeper than a drill or a mould\'s core pin reaches, sharp inside corners a round milling cutter cannot make, faces a 3-axis mill or a mould cannot reach (undercuts, closed cavities), walls with no draft for moulding, overhangs that need support when printing, and parts too big for a printer. Returns per body a summary, the thinnest wall, machining setups or print support area, and issues with an id, severity, explanation and, where Kerf can make the change, a fix (shrink a cutting tool, move a hole, round corners, shorten a hole, turn the part for printing or the mould). Can set the process and direction first, and apply fixes by issue id. The same checks run live in the app.',
   change_component: 'Changes a library component where it is: new options (size, length, gearbox), applying a suggestion by id (a gearbox, a shaft coupling, or a gear stage with pinion, gear and axle), or removing its mount. Keeps its id, so Run settings still apply. Returns what changed and fresh suggestions.',
   run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
 };
@@ -611,6 +620,56 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           cut: rep.holes,
           ...(rep.warnings.length ? { warnings: rep.warnings } : {}),
           suggestions: suggestionsFor(store.doc, id).map(({ id: sid, title, detail }) => ({ id: sid, title, detail })),
+        });
+      }
+
+      case 'check_manufacturing': {
+        const doc0 = store.doc;
+        const ids = [...new Set<string>((input.ids as string[] | undefined)?.length
+          ? (input.ids as string[]).map((id) => topLevelOf(doc0, getNode(doc0, id).id))
+          : doc0.order.filter((id) => !doc0.nodes[id].component && !doc0.nodes[id].hardware))];
+        if (input.process || input.up) {
+          store.apply('Set how it is made', (d) => {
+            for (const id of ids) {
+              const cur = makeOf(d, id);
+              const up = input.up ?? (cur.up !== '+z' ? cur.up : undefined);
+              getNode(d, id).make = { process: input.process ?? cur.process, ...(up ? { up } : {}) };
+            }
+          });
+        }
+        const fixed: string[] = [];
+        const missing: string[] = [];
+        for (const fid of (input.fix as string[] | undefined) ?? []) {
+          const body = fid.split('/')[0];
+          const issue = store.doc.nodes[body] ? checkBody(store.doc, engine, body)?.issues.find((i) => i.id === fid) : undefined;
+          if (!issue?.fix) { missing.push(fid); continue; }
+          const fix = issue.fix;
+          store.apply(fix.label, (d) => applyDfmFix(d, fix));
+          fixed.push(`${fix.label}: ${fix.change}`);
+        }
+        const reports = ids.map((id) => checkBody(store.doc, engine, id)).filter((r): r is DfmReport => !!r);
+        const r1 = (v: number) => Math.round(v * 10) / 10;
+        const said = [
+          ...fixed.map((f) => `${f}.`),
+          ...reports.map((r) => `${r.name}: ${r.summary}.`),
+        ].join(' ');
+        return ok(said || 'Nothing to check.', {
+          ...(fixed.length ? { fixed } : {}),
+          ...(missing.length ? { not_fixed: missing.map((m) => `${m}: no such issue with a fix in the current design. Check again and use the new ids.`) } : {}),
+          bodies: reports.map((r) => ({
+            id: r.body, name: r.name, process: r.process,
+            ...(r.process === 'print' || r.process === 'mould' ? { up: r.up } : {}),
+            summary: r.summary,
+            ...(r.minWall !== undefined ? { thinnest_wall_mm: r.minWall } : {}),
+            ...(r.setups ? { setups_cut_from: r.setups } : {}),
+            ...(r.supportArea !== undefined ? { support_area_mm2: r.supportArea } : {}),
+            issues: r.issues.map((i) => ({
+              id: i.id, severity: i.severity, title: i.title, detail: i.detail,
+              ...(i.part ? { part: i.part } : {}),
+              ...(i.at ? { at_in_body_frame: i.at.map(r1) } : {}),
+              ...(i.fix ? { fix: `${i.fix.label}: ${i.fix.change}` } : {}),
+            })),
+          })),
         });
       }
 

@@ -78,6 +78,23 @@ interface NodeBase {
   mount?: MountRecord;
   /** Set on screws, washers, nuts and standoffs that Mount added (one body may hold several). */
   hardware?: HardwareTag;
+  /** How a top-level body will be made, for the manufacturing checks. Unset: chosen from its material. */
+  make?: MakeSetting;
+}
+
+/** A direction along one of a body's own axes. */
+export type AxisDir = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
+
+/** 3D printing (FDM), CNC machining, injection moulding, or not checked (a bought part). */
+export type Process = 'print' | 'cnc' | 'mould' | 'none';
+
+export interface MakeSetting {
+  process: Process;
+  /**
+   * Printing: which of the body's own directions points up on the printer (the opposite face is on the bed).
+   * Moulding: the direction the mould opens along. Default +z.
+   */
+  up?: AxisDir;
 }
 
 export interface MountRecord {

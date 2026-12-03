@@ -3,7 +3,7 @@ import {
   LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
   OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
-  CylinderGeometry, ConeGeometry, Quaternion,
+  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -86,6 +86,8 @@ export class Viewport {
   private dims = new Group();
   private measureGroup = new Group();
   private highlightGroup = new Group();
+  /** Manufacturing problems marked on the model. */
+  private dfmGroup = new Group();
   private world = new Group();
   private ground: Mesh;
   private sun: DirectionalLight;
@@ -143,7 +145,7 @@ export class Viewport {
     this.scene.add(this.ground);
 
     this.buildGrid(400);
-    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup);
+    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -1371,6 +1373,34 @@ export class Viewport {
     this.invalidate();
   }
 
+  // ---------------------------------------------------------------- manufacturing marks
+
+  /** Draws manufacturing problems as dots on the model's surface (world coordinates). */
+  setDfmMarks(marks: { points: number[]; tris?: number[]; color: string; size: number; opacity: number }[]) {
+    this.clearGroup(this.dfmGroup);
+    for (const m of marks) {
+      if (m.tris?.length) {
+        const tg = new BufferGeometry();
+        tg.setAttribute('position', new Float32BufferAttribute(m.tris, 3));
+        const tint = new Mesh(tg, new MeshBasicMaterial({
+          color: m.color, transparent: true, opacity: 0.12 + 0.33 * m.opacity, depthWrite: false, side: DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        }));
+        tint.renderOrder = 2;
+        this.dfmGroup.add(tint);
+      }
+      if (!m.points.length) continue;
+      const g = new BufferGeometry();
+      g.setAttribute('position', new Float32BufferAttribute(m.points, 3));
+      const pts = new Points(g, new PointsMaterial({
+        color: m.color, size: m.size, sizeAttenuation: false, transparent: m.opacity < 1, opacity: m.opacity, depthWrite: false,
+      }));
+      pts.renderOrder = 3;
+      this.dfmGroup.add(pts);
+    }
+    this.invalidate();
+  }
+
   // ---------------------------------------------------------------- capture for the assistant
 
   /** Renders a view to a JPEG data URL without disturbing the user's camera. */
@@ -1382,6 +1412,8 @@ export class Viewport {
     const saved = { pos: this.camera.position.clone(), target: this.controls.target.clone(), up: this.camera.up.clone(), zoom: this.ortho.zoom };
     const gizmoVisible = this.gizmo.getHelper().visible;
     this.gizmo.getHelper().visible = false;
+    const marksVisible = this.dfmGroup.visible;
+    this.dfmGroup.visible = false;
     try {
       if (opts.view && opts.view !== 'current') {
         const box = opts.ids?.length ? this.sceneBounds(opts.ids) : this.sceneBounds();
@@ -1410,6 +1442,7 @@ export class Viewport {
       return out.toDataURL('image/jpeg', 0.86);
     } finally {
       this.gizmo.getHelper().visible = gizmoVisible;
+      this.dfmGroup.visible = marksVisible;
       this.camera.position.copy(saved.pos);
       this.camera.up.copy(saved.up);
       this.ortho.zoom = saved.zoom;

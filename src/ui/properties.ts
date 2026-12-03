@@ -1,13 +1,15 @@
 import type { App } from '../app';
-import type { DocNode, PartNode, ShapeParams, Vec2, Vec3 } from '../core/types';
-import { SHAPE_KEYS, SHAPE_LABEL, getNode, updateNode, worldTransform } from '../core/doc';
+import type { AxisDir, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from '../core/types';
+import { SHAPE_KEYS, SHAPE_LABEL, getNode, topLevelOf, updateNode, worldTransform } from '../core/doc';
+import { AXIS_DIRS, FACE_NAME, OPPOSITE, PROCESSES, PROCESS_LABEL, makeOf, type DfmReport } from '../core/dfm';
 import { MATERIALS, getMaterial } from '../core/materials';
 import { HOLE_SIZES } from '../core/holes';
 import { evalLength, evalNumber, fmt } from '../core/expr';
 import { massProperties } from '../core/analysis';
 import { componentOptions, getComponent } from '../core/components';
 import { describeHardware, suggestionsFor } from '../core/mount';
-import { h } from './dom';
+import { h, svgIcon } from './dom';
+import { ICONS } from './icons';
 
 const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
   width: 'Width', depth: 'Depth', height: 'Height', corner_radius: 'Corner radius', edge_radius: 'Edge radius',
@@ -173,6 +175,64 @@ export function createProperties(app: App) {
     return out;
   }
 
+  /** How the body will be made, and what would stop it being made that way. */
+  function makeSection(n: DocNode): HTMLElement | null {
+    const doc = app.store.doc;
+    const bodyId = topLevelOf(doc, n.id);
+    const b = doc.nodes[bodyId];
+    if (!b || b.component || b.hardware || (b.kind === 'part' && b.shape === 'hole')) return null;
+    const { process, up } = makeOf(doc, bodyId);
+    const out = h('div', { class: 'comp-section make-section' },
+      h('h3', {}, bodyId === n.id ? 'Manufacturing' : `Manufacturing: ${b.name}`));
+    const grid = h('div', { class: 'make-fields' },
+      selectField('make', 'Made by', process, PROCESSES.map((p) => ({ value: p, label: PROCESS_LABEL[p] })),
+        (v) => app.setMake(bodyId, { process: v as Process, ...(b.make?.up ? { up: b.make.up } : {}) })));
+    if (process === 'print') {
+      grid.append(selectField('bed', 'Face on the bed', OPPOSITE[up], AXIS_DIRS.map((d) => ({ value: d, label: capital(FACE_NAME[d]) })),
+        (v) => app.setMake(bodyId, { process, up: OPPOSITE[v as AxisDir] })));
+    } else if (process === 'mould') {
+      grid.append(selectField('pull', 'Mould opens along', up[1], ['z', 'x', 'y'].map((a) => ({ value: a, label: a.toUpperCase() })),
+        (v) => app.setMake(bodyId, { process, up: `+${v}` as AxisDir })));
+    }
+    out.append(grid);
+    if (process === 'none') {
+      out.append(h('p', { class: 'muted small' }, 'Kerf does not check this body. Choose how it will be made to check it for thin walls, deep holes and other problems.'));
+      return out;
+    }
+    const report = app.dfmReport(bodyId);
+    if (!report || app.dfmPending && report.process !== process) {
+      out.append(h('p', { class: 'muted small' }, 'Checking…'));
+      return out;
+    }
+    const problems = report.issues.filter((i) => i.severity !== 'info');
+    const bad = problems.some((i) => i.severity === 'error');
+    out.append(h('p', { class: `make-summary ${bad ? 'bad' : problems.length ? 'warn' : 'ok'}`, role: 'status' },
+      svgIcon(problems.length ? ICONS.alert : ICONS.check, 15), report.summary));
+    if (report.issues.length) {
+      out.append(h('ul', { class: 'dfm-issues' }, report.issues.map((i) => {
+        const focused = app.dfmFocus?.body === bodyId && app.dfmFocus.issue === i.id;
+        return h('li', { class: `dfm-issue ${i.severity}`, 'aria-current': focused ? 'true' : null },
+          h('button', {
+            class: 'dfm-title', type: 'button', 'aria-expanded': String(focused),
+            onclick: () => app.focusDfm(bodyId, focused ? null : i.id),
+          }, h('span', { class: 'dfm-dot', 'aria-hidden': 'true' }),
+          h('span', { class: 'sr-only' }, i.severity === 'error' ? 'Problem: ' : i.severity === 'warning' ? 'Warning: ' : 'Note: '),
+          h('span', {}, i.title)),
+          focused ? h('p', { class: 'small' }, i.detail) : null,
+          i.fix ? h('div', { class: 'dfm-fix' },
+            h('button', { class: 'btn small', type: 'button', title: i.fix.change, onclick: () => app.fixDfm(bodyId, i.id) }, i.fix.label),
+            focused ? h('span', { class: 'muted small' }, i.fix.change) : null) : null);
+      })));
+    } else {
+      out.append(h('p', { class: 'muted small' }, makeFacts(report)));
+    }
+    const markId = `f${++fieldSeq}`;
+    out.append(h('label', { class: 'check', for: markId },
+      h('input', { id: markId, type: 'checkbox', checked: app.showDfmMarks, onchange: (e: Event) => app.setDfmMarksShown((e.target as HTMLInputElement).checked) }),
+      'Mark problems on the model'));
+    return out;
+  }
+
   function info(n: DocNode): HTMLElement | null {
     if (n.parent) return null;
     const solid = app.evalResult?.bodies.get(n.id);
@@ -262,6 +322,8 @@ export function createProperties(app: App) {
     }
     const facts = info(n);
     if (facts) body.append(facts);
+    const make = makeSection(n);
+    if (make) body.append(make);
     const err = app.evalResult?.errors.get(n.id);
     if (err) body.append(h('p', { class: 'error-note', role: 'alert' }, err));
 
@@ -273,4 +335,17 @@ export function createProperties(app: App) {
   }
 
   return { el, render, isEditing: () => body.contains(document.activeElement) };
+}
+
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/** What the check found, when it found nothing wrong. */
+function makeFacts(r: DfmReport): string {
+  const wall = r.minWall !== undefined ? `Thinnest wall ${fmt(r.minWall, 2)} mm.` : '';
+  if (r.process === 'print') return `${wall} ${r.supportArea ? `${fmt(r.supportArea, 0)} mm² of small overhangs print without support.` : 'Nothing needs support.'}`.trim();
+  if (r.process === 'cnc') {
+    const sides = (r.setups ?? []).map((d) => FACE_NAME[d]);
+    return `${wall} ${sides.length ? `Cut from the ${sides.length > 1 ? `${sides.slice(0, -1).join(', ')} and ${sides[sides.length - 1]}` : sides[0]}.` : ''}`.trim();
+  }
+  return `${wall} No undercuts, and every wall has draft.`.trim();
 }

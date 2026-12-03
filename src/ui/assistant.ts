@@ -12,6 +12,7 @@ const TOOL_LABEL: Record<string, string> = {
   run_mechanism: 'Running the motors',
   mount_component: 'Mounting a component',
   change_component: 'Changing a component',
+  check_manufacturing: 'Checking it can be made',
   update_part: 'Editing a part',
   combine: 'Combining bodies',
   create_pattern: 'Making a pattern',

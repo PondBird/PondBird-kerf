@@ -2,9 +2,10 @@ import { Box3, Vector3 } from 'three';
 import { Store } from './core/store';
 import { GeometryEngine, kernel, type EvalResult } from './core/kernel';
 import {
-  addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, ungroup, updateNode, worldMatrix,
+  addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
 } from './core/doc';
-import type { CombineOp, Doc, DriveSetting, PatternSpec, RunSettings, ShapeType, SimResolution, Vec3 } from './core/types';
+import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
+import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, RunSettings, ShapeType, SimResolution, Vec3 } from './core/types';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, getComponent, insertComponent } from './core/components';
@@ -72,6 +73,14 @@ export class App {
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
   status = '';
+  /** The manufacturing issue picked in the panel, marked more strongly on the model. */
+  dfmFocus: { body: string; issue: string } | null = null;
+  /** True while some bodies have changed and are waiting to be checked. */
+  dfmPending = false;
+  showDfmMarks = storage.get('kerf.dfmMarks') !== 'off';
+  /** Manufacturing check per top-level body, with a key of the design state it was made from. */
+  private dfmCache = new Map<string, { key: string; report: DfmReport | null }>();
+  private dfmTimer = 0;
   private listeners = new Set<() => void>();
   private saveTimer = 0;
 
@@ -108,10 +117,13 @@ export class App {
       if (e.doc) this.refreshRun();
       if (e.doc || e.selection) this.refreshSimView();
       if (e.doc) this.scheduleSave();
+      if (e.doc) this.scheduleDfm();
+      if (e.doc || e.selection) this.refreshDfmMarks();
       this.emit();
     });
     this.evaluate();
     this.viewport.fitAll();
+    this.scheduleDfm();
   }
 
   onChange(fn: () => void) {
@@ -190,7 +202,125 @@ export class App {
     }
     this.refreshSimView();
     this.refreshRun();
+    this.refreshDfmMarks();
     this.emit();
+  }
+
+  // ------------------------------------------------------------------ manufacturing checks
+
+  private dfmKey(id: string): string {
+    const doc = this.store.doc;
+    const n = doc.nodes[id];
+    return `${this.engine.innerKey(doc, id)}|${n.material}|${JSON.stringify(n.make ?? null)}|${n.component ? 'c' : ''}${n.hardware ? 'h' : ''}`;
+  }
+
+  private scheduleDfm() {
+    clearTimeout(this.dfmTimer);
+    this.dfmPending = true;
+    this.dfmTimer = window.setTimeout(() => this.runDfm(), 350);
+  }
+
+  /** Checks the bodies that changed since the last check, a few at a time so the app stays responsive. */
+  private runDfm() {
+    const doc = this.store.doc;
+    for (const id of [...this.dfmCache.keys()]) if (!doc.nodes[id] || doc.nodes[id].parent) this.dfmCache.delete(id);
+    const start = performance.now();
+    for (const id of doc.order) {
+      const key = this.dfmKey(id);
+      if (this.dfmCache.get(id)?.key === key) continue;
+      if (performance.now() - start > 50) {
+        this.dfmTimer = window.setTimeout(() => this.runDfm(), 0);
+        return;
+      }
+      let report: DfmReport | null = null;
+      try {
+        report = checkBody(doc, this.engine, id);
+      } catch (e) {
+        console.warn('Manufacturing check failed', e);
+      }
+      this.dfmCache.set(id, { key, report });
+    }
+    this.dfmPending = false;
+    const f = this.dfmFocus;
+    if (f && !this.dfmReport(f.body)?.issues.some((i) => i.id === f.issue)) this.dfmFocus = null;
+    this.refreshDfmMarks();
+    this.emit();
+  }
+
+  dfmReport(id: string): DfmReport | null {
+    return this.dfmCache.get(id)?.report ?? null;
+  }
+
+  dfmReports(): DfmReport[] {
+    return this.store.doc.order.map((id) => this.dfmReport(id)).filter((r): r is DfmReport => !!r);
+  }
+
+  /** Problems (not notes) across the design. */
+  dfmProblems(): { body: string; issue: string; severity: 'error' | 'warning' }[] {
+    return this.dfmReports().flatMap((r) => r.issues
+      .filter((i) => i.severity !== 'info')
+      .map((i) => ({ body: r.body, issue: i.id, severity: i.severity as 'error' | 'warning' })));
+  }
+
+  setMake(id: string, make: MakeSetting) {
+    this.tryApply('Change how it is made', (d) => { getNode(d, id).make = make; });
+  }
+
+  fixDfm(body: string, issueId: string) {
+    const fix = this.dfmReport(body)?.issues.find((i) => i.id === issueId)?.fix;
+    if (!fix) return;
+    if (this.tryApply(fix.label, (d) => { applyDfmFix(d, fix); return true; })) {
+      this.dfmFocus = null;
+      this.setStatus(`${fix.label}: ${fix.change}`);
+    }
+  }
+
+  focusDfm(body: string, issue: string | null) {
+    this.dfmFocus = issue ? { body, issue } : null;
+    this.refreshDfmMarks();
+    this.emit();
+  }
+
+  setDfmMarksShown(on: boolean) {
+    this.showDfmMarks = on;
+    storage.set('kerf.dfmMarks', on ? 'on' : 'off');
+    this.refreshDfmMarks();
+    this.emit();
+  }
+
+  /** Marks problems on the model: the picked one strongly, the selected body's clearly, the rest faintly. */
+  private refreshDfmMarks() {
+    if (!this.viewport) return;
+    const doc = this.store.doc;
+    if (this.mode !== 'design' || !this.showDfmMarks) return this.viewport.setDfmMarks([]);
+    const selected = this.store.selection.filter((id) => doc.nodes[id]).map((id) => topLevelOf(doc, id))[0];
+    const colour = { error: '#d93a3a', warning: '#e08a00', info: '#1f6fff' };
+    const marks: { points: number[]; tris: number[]; color: string; size: number; opacity: number }[] = [];
+    for (const r of this.dfmReports()) {
+      if (!doc.nodes[r.body]?.visible) continue;
+      const W = worldMatrix(doc, r.body);
+      for (const i of r.issues) {
+        const focused = this.dfmFocus?.body === r.body && this.dfmFocus.issue === i.id;
+        if (i.severity === 'info' && !focused) continue;
+        const strong = focused || (!this.dfmFocus && r.body === selected);
+        const v = new Vector3();
+        const toWorld = (local: number[]) => {
+          const out: number[] = [];
+          for (let k = 0; k + 2 < local.length; k += 3) {
+            v.set(local[k], local[k + 1], local[k + 2]).applyMatrix4(W);
+            out.push(v.x, v.y, v.z);
+          }
+          return out;
+        };
+        const spot = !i.points?.length && !i.tris?.length;
+        marks.push({
+          points: toWorld(spot ? i.at ?? [] : i.points ?? []), tris: toWorld(i.tris ?? []), color: colour[i.severity],
+          size: spot ? (focused ? 16 : strong ? 12 : 8) : focused ? 7 : strong ? 5 : 3.5,
+          opacity: focused ? 1 : strong ? 0.85 : 0.4,
+        });
+      }
+    }
+    this.viewport.setDfmMarks(marks);
   }
 
   // ------------------------------------------------------------------ run mode
