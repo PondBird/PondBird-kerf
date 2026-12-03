@@ -22,6 +22,7 @@ import { analyzeMechanism, solveMechanism } from '../core/mechanism';
 import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
+import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
 
 export interface ToolContext {
   store: Store;
@@ -34,6 +35,8 @@ export interface ToolContext {
   simulate(signal?: AbortSignal): Promise<SimResult>;
   /** Switches the user's view to Run mode, where the motors turn what they drive. */
   showRun?(): void;
+  /** Opens the Cost and carbon panel at a batch size. */
+  showCost?(quantity: number): void;
 }
 
 type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
@@ -202,6 +205,10 @@ export const schemas = {
     to_point: vec3('Where on the to body it arrives, world mm').optional(),
     id: z.string().describe('A cable made by route_cable to route again after parts moved, or with another cable type; from and to are then not needed').optional(),
   }),
+  estimate_cost: z.object({
+    quantity: z.number().int().min(1).max(1_000_000).describe('Batch size: how many assemblies are made together. One-off costs (CNC programming and setups, a mould tool) are shared across the batch and bought parts get quantity price breaks. Default 1.').optional(),
+    show: z.boolean().describe('Also open the Cost and carbon panel in the user\'s view, at the nearest of 1, 10, 100 or 1000. Use it when the user asks what the design costs.').optional(),
+  }),
   run_mechanism: z.object({
     drives: z.array(z.object({
       id: z.string().describe('Body id of a motor, stepper, servo or fan from the component catalogue'),
@@ -241,6 +248,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   check_manufacturing: 'Checks bodies for problems with the way each will be made: FDM 3D printing, CNC machining or injection moulding (plastics default to printing, everything else to machining; library components and fasteners are not checked). Finds walls thinner than the process allows (and, for moulding, too thick), holes deeper than a drill or a mould\'s core pin reaches, sharp inside corners a round milling cutter cannot make, faces a 3-axis mill or a mould cannot reach (undercuts, closed cavities), walls with no draft for moulding, overhangs that need support when printing, and parts too big for a printer. Returns per body a summary, the thinnest wall, machining setups or print support area, and issues with an id, severity, explanation and, where Kerf can make the change, a fix (shrink a cutting tool, move a hole, round corners, shorten a hole, turn the part for printing or the mould). Can set the process and direction first, and apply fixes by issue id. The same checks run live in the app.',
   change_component: 'Changes a library component where it is: new options (size, length, gearbox), applying a suggestion by id (a gearbox, a shaft coupling, or a gear stage with pinion, gear and axle), or removing its mount. Keeps its id, so Run settings still apply. Returns what changed and fresh suggestions.',
   route_cable: 'Lays a flexible wire, air tube or hydraulic hose between two bodies the way it would really be run: it finds a path through the free space of the design that keeps 10 mm from hot parts (motors) and 5 mm from anything that turns (gears, shafts and the space they sweep), stays a little off every other part, hugs surfaces and runs beside other cables, and bends no tighter than the cable allows (hoses leave their fitting straight). It adds nylon P-clips on flat faces at the cable\'s support spacing. Battery to motor with a wire routes the red (+) and black (−) wires together, sharing clips, and sets Run to power that motor from the battery. Returns each cable\'s id, length, tightest bend radius against its limit, clip count, and notes on anything it could not avoid (a bend tighter than allowed, passing close to a hot or moving part, a long span with nowhere to clip). Cables move with nothing: after moving parts, route again by id.',
+  estimate_cost: 'Estimates what one assembly of the design costs to make at a batch size, how many working days until it can be built, and its carbon footprint. Made parts are priced by how they are made: FDM printing by filament and printer time; CNC machining by stock, machine time, programming and a setup per side cut; injection moulding by the mould tool and cycle time; plain rods, tubes and plates as saw-cut stock. Bought parts (library components, screws, nuts, cables, clips) use typical distributor prices with quantity breaks. Carbon is cradle to gate: the material\'s embodied carbon, electricity to make each part, and typical figures for bought parts. Returns cost per assembly and for the batch, the one-off setup, the lead time and what it waits on, kg CO2e by source, notes on what drives the cost, a line per part, and the cost each at 1, 10, 100 and 1000. These are estimates from typical prices, not quotes: Kerf cannot see live stock, prices or lead times, so bought parts carry a link to search distributors\' current stock.',
   run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
 };
 
@@ -714,6 +722,44 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
               ...(i.fix ? { fix: `${i.fix.label}: ${i.fix.change}` } : {}),
             })),
           })),
+        });
+      }
+
+      case 'estimate_cost': {
+        const doc = store.doc;
+        if (!doc.order.length) return ok('The design is empty: there is nothing to cost.', { lines: [] });
+        const q = input.quantity ?? 1;
+        const memo = new Map<string, DfmReport | null>();
+        const dfm = (id: string) => {
+          if (!memo.has(id)) memo.set(id, checkBody(doc, engine, id));
+          return memo.get(id) ?? null;
+        };
+        const r = estimateCost(doc, engine, q, { dfm });
+        const m2 = (v: number) => Math.round(v * 100) / 100;
+        const kg3 = (v: number) => Math.round(v * 1000) / 1000;
+        const eachAt = Object.fromEntries(QUANTITIES.map((n) => [String(n), m2(n === r.quantity ? r.perUnit : estimateCost(doc, engine, n, { dfm }).perUnit)]));
+        if (input.show) ctx.showCost?.(QUANTITIES.reduce((a, b) => (Math.abs(Math.log(b / q)) < Math.abs(Math.log(a / q)) ? b : a)));
+        const said = `About ${formatMoney(r.perUnit)} each in a batch of ${r.quantity.toLocaleString('en')} (${formatMoney(r.batch)} in all), ready in about ${r.lead.days} working day${r.lead.days === 1 ? '' : 's'}, ${kg3(r.co2.total)} kg CO2e each.`;
+        return ok(said, {
+          quantity: r.quantity,
+          usd_each: m2(r.perUnit),
+          usd_batch: m2(r.batch),
+          usd_one_off_setup: m2(r.setup),
+          usd_each_at: eachAt,
+          working_days: r.lead.days,
+          ...(r.lead.what ? { waiting_on: r.lead.what } : {}),
+          kg_co2e_each: { materials: kg3(r.co2.material), making: kg3(r.co2.making), bought_parts: kg3(r.co2.bought), total: kg3(r.co2.total) },
+          mass_g: Math.round(r.mass * 10) / 10,
+          ...(r.notes.length ? { notes: r.notes } : {}),
+          lines: r.lines.map((l) => ({
+            name: l.name, ids: l.ids, made_or_bought: l.kind, how: l.how, qty: l.qty,
+            usd_each_piece: m2(l.unit), ...(l.setup > 0 ? { usd_one_off: m2(l.setup) } : {}),
+            usd_per_assembly: m2(l.unit * l.qty + l.setup / r.quantity),
+            kg_co2e_per_assembly: kg3((l.co2Material + l.co2Making + l.co2Bought) * l.qty),
+            working_days: l.lead, basis: l.detail,
+            ...(l.search ? { stock_search: stockSearchUrl(l.search) } : {}),
+          })),
+          about: 'Estimates from typical US prices, not quotes. No live stock or lead times. Carbon is cradle to gate.',
         });
       }
 

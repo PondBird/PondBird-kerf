@@ -636,3 +636,55 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .dfm-status:hover { filter: brightness(0.97); }
 .dfm-status.bad { background: var(--red-wash); color: var(--red); }
 .dfm-status[hidden] { display: none; }
+
+/* ------------------------------------------------------------------ cost and carbon */
+.cost-status {
+  flex: none; display: flex; align-items: center; gap: 5px; border: 0; border-radius: 9px; padding: 2px 9px 2px 7px;
+  background: none; color: var(--text-2); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.cost-status:hover, .cost-status[aria-expanded='true'] { background: var(--bg); color: var(--text); }
+.cost-status[hidden] { display: none; }
+.cost-panel {
+  position: absolute; top: 12px; right: 12px; bottom: 40px; width: min(360px, calc(100% - 24px)); z-index: 4;
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.cost-panel[hidden] { display: none; }
+.cost-head { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 14px; border-bottom: 1px solid var(--line); color: var(--blue); }
+.cost-head h2 { flex: 1; font-size: 14px; color: var(--text); }
+.cost-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+.cost-body > * { flex: none; }
+.cost-body h3 { font-size: 12px; font-weight: 600; color: var(--text-2); margin: 0 0 6px; }
+.cost-qty { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-2); }
+.cost-qty .seg { height: 26px; padding: 0 10px; font-size: 12px; }
+.cost-figures { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin: 0; background: var(--line); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.cost-figures > div { background: #fff; padding: 8px 10px; min-width: 0; }
+.cost-figures dt { font-size: 11px; color: var(--text-2); }
+.cost-figures dd { margin: 2px 0 0; font-size: 18px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.cost-sub { display: block; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cost-note { margin: -6px 0 0; color: var(--text-2); }
+.co2-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--bg); }
+.co2-bar span { display: block; height: 100%; }
+.co2-mat { background: var(--navy-3); }
+.co2-make { background: var(--load); }
+.co2-buy { background: var(--fixed); }
+.co2-key { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 3px; font-size: 12px; color: var(--text-2); }
+.co2-key li { display: flex; align-items: center; gap: 6px; }
+.co2-key strong { margin-left: auto; color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.co2-dot { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+.cost-notes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.cost-notes li { display: flex; gap: 7px; padding: 7px 9px; background: var(--amber-wash); color: #6f4404; border-radius: var(--r); font-size: 12px; line-height: 1.45; }
+.cost-notes svg { flex: none; margin-top: 2px; color: var(--amber); }
+.cost-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.cost-item { border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; display: grid; gap: 3px; }
+.cost-item[aria-current='true'] { border-color: var(--blue-line); box-shadow: 0 0 0 1px var(--blue-line); }
+.cost-item-head { display: flex; align-items: baseline; gap: 8px; }
+.cost-name { flex: 1; min-width: 0; text-align: left; border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.cost-name:hover { color: var(--blue-strong); }
+.cost-money { font-weight: 600; font-variant-numeric: tabular-nums; }
+.cost-how { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-2); }
+.cost-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-3); }
+.cost-meta a { display: inline-flex; align-items: center; gap: 3px; color: var(--blue-strong); text-decoration: none; font-weight: 500; }
+.cost-meta a:hover { text-decoration: underline; }
+.cost-about { border-top: 1px solid var(--line); padding-top: 12px; }
+.cost-about p { margin: 0 0 8px; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.cost-body .btn-row .btn { display: inline-flex; align-items: center; gap: 6px; }

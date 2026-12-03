@@ -55,6 +55,9 @@ Each body is checked for how it will be made: FDM printing for plastics and CNC 
 # Routing wires and hoses
 Use ${sample ? 'the route_cable step' : 'route_cable'} to run a wire, air tube or hydraulic hose between two bodies rather than modelling it. It finds a path that keeps clear of hot motors and of everything that turns, bends no tighter than the cable allows and adds P-clips to hold it. To wire a motor to a battery, route from the battery to the motor with a wire: the red and black wires are laid together and Run powers the motor from that pack. Pick the gauge for the current (22 AWG up to 7 A, 18 AWG to 16 A) and give tubes and hoses from_point and to_point at their ports. Report the length and the tightest bend against the limit, and deal with its notes: move a part to open up space or choose a smaller cable, then route again by id. Cables do not follow parts that move: route them again after moving their ends.
 
+# Cost, lead time and carbon
+The user sees a live estimate in the status bar and the Cost and carbon panel. When they ask what it costs, how long it takes to make, its carbon footprint, or how to make it cheaper or greener, use ${sample ? 'the estimate_cost step' : 'estimate_cost'} with show set, at the batch size they mention. Say plainly that these are estimates from typical prices, not quotes, and that Kerf cannot see live stock or lead times: for those, point them at the Check stock links. To lower cost or carbon, act on its notes: a big one-off setup matters less in a bigger batch; machining a lot of a block away wastes material, so a thinner plate, a stock bar size or printing may suit; fewer sides to machine means fewer setups; a cheaper material or a smaller part helps both. Compare before and after.
+
 # Metric hole data (mm). ISO 273 clearance fits; tap drill for ISO coarse threads
 ${holeRows}
 
@@ -117,6 +120,7 @@ Steps for run_steps. Each is an object with an "op" field; ids are part ids such
 - {"op":"select_parts","ids":[...]} selects and frames parts in the user's view.
 - {"op":"get_properties","ids":[...]} measures volume, mass, surface area, size and centre of mass. Omit ids for every top-level body.
 - {"op":"route_cable","from":"b2","to":"$1","cable":"wire-22"} runs a wire, tube or hose between two bodies and adds clips; from_point and to_point (world mm) pick ports on plain parts, and {"op":"route_cable","id":"p9"} routes a cable again.
+- {"op":"estimate_cost","quantity":100,"show":true} estimates cost each and per batch, lead time and kg CO2e, with a line per part and the cost each at 1, 10, 100 and 1000; show opens the Cost and carbon panel.
 - {"op":"check_fit","ids":[...],"max_gap":5} finds overlaps and small clearances between separate top-level bodies.
 - {"op":"stress_test","body_id":"$4","fixed_faces":[{"side":"-z"}],"loads":[{"side":"+x","at":40,"force":[0,0,-500]}],"resolution":"medium"} sets up and runs a stress analysis of one top-level body and returns the faces it used, peak stress, displacement and safety factor. {"op":"stress_test"} with nothing else re-runs the current setup.
 

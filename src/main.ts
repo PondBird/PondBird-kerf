@@ -10,6 +10,7 @@ import { createTree } from './ui/tree';
 import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
 import { createRunPanel } from './ui/runpanel';
+import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
@@ -97,6 +98,14 @@ async function start() {
       app.focusDfm(first.body, first.issue);
     },
   });
+  // the live cost and carbon estimate; it opens the breakdown
+  const costPanel = createCostPanel(app);
+  const costBtn = h('button', {
+    class: 'cost-status', type: 'button', hidden: true, 'aria-controls': 'cost-panel',
+    title: 'Cost, lead time and carbon footprint (estimates)',
+    onclick: () => app.setCostOpen(!app.costOpen),
+  });
+  costPanel.el.id = 'cost-panel';
   const viewBtn = (name: ViewName, label: string) => h('button', { class: 'view-btn', type: 'button', onclick: () => app.viewport.setView(name) }, label);
   const orthoBtn = h('button', { class: 'view-btn', type: 'button', title: 'Orthographic projection', onclick: () => { app.viewport.setProjection(!app.viewport.isOrtho); render(); } }, svgIcon(ICONS.ortho, 15));
   const views = h('div', { class: 'view-bar', role: 'group', 'aria-label': 'Camera views' },
@@ -119,7 +128,7 @@ async function start() {
   const routeBar = h('div', { class: 'route-bar', role: 'group', 'aria-label': 'Route', hidden: true },
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, legend.el, h('footer', { class: 'statusbar' }, status, dfmBtn, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -177,6 +186,12 @@ async function start() {
     dfmBtn.classList.toggle('bad', problems.some((p) => p.severity === 'error'));
     dfmBtn.replaceChildren(svgIcon(ICONS.alert, 14), `${problems.length} manufacturing ${problems.length === 1 ? 'problem' : 'problems'}`);
     dfmBtn.title = 'Show the first one';
+    costBtn.hidden = isSim || !doc.order.length;
+    if (!costBtn.hidden) {
+      costBtn.replaceChildren(svgIcon(ICONS.tag, 13), costSummary(app.costReport()));
+      costBtn.setAttribute('aria-expanded', String(app.costOpen));
+    }
+    costPanel.render();
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
   }
   function simHint() {

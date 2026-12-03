@@ -14,6 +14,7 @@ import {
 } from './core/mount';
 import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
 import { cableEnd, cableType, componentIsElectric, DEFAULT_CABLE, rerouteCable, routeCable, routeSummary, type RouteReport, type RouteRequest } from './core/route';
+import { QUANTITIES, costCsv, estimateCost, type CostReport } from './core/cost';
 import { Viewport, type RoutePoint } from './viewport/viewport';
 import { createBackend } from '@backend';
 import type { AssistantBackend } from './ai/types';
@@ -86,6 +87,10 @@ export class App {
   /** Manufacturing check per top-level body, with a key of the design state it was made from. */
   private dfmCache = new Map<string, { key: string; report: DfmReport | null }>();
   private dfmTimer = 0;
+  /** Batch size for the cost estimate, and whether its panel is open. */
+  quantity = QUANTITIES.includes(Number(storage.get('kerf.qty')) as 1) ? Number(storage.get('kerf.qty')) : 1;
+  costOpen = storage.get('kerf.cost') === 'open';
+  private costMemo: { doc: Doc; q: number; dfm: boolean; evaluated: EvalResult | null; report: CostReport } | null = null;
   private listeners = new Set<() => void>();
   private saveTimer = 0;
 
@@ -105,6 +110,11 @@ export class App {
           return this.runSim(signal);
         },
         showRun: () => this.setMode('run'),
+        showCost: (q) => {
+          if (this.mode === 'simulate') this.setMode('design');
+          this.setQuantity(q);
+          this.setCostOpen(true);
+        },
       },
       () => this.settings,
     );
@@ -545,6 +555,40 @@ export class App {
     const r = report as ReturnType<typeof rebuildComponent>;
     this.setStatus(r ? r.summary : `Changed to ${this.store.doc.nodes[id].name}.`);
     for (const w of r?.warnings ?? []) toast(w, 'info', 7000);
+  }
+
+  // ------------------------------------------------------------------ cost
+
+  /** The cost, lead time and carbon estimate for the design as it is, worked out again only when something changed. */
+  costReport(): CostReport {
+    const doc = this.store.doc;
+    const m = this.costMemo;
+    if (m && m.doc === doc && m.q === this.quantity && m.dfm === this.dfmPending && m.evaluated === this.evalResult) return m.report;
+    const report = estimateCost(doc, this.engine, this.quantity, {
+      solids: this.evalResult?.bodies,
+      dfm: (id) => this.dfmReport(id),
+    });
+    this.costMemo = { doc, q: this.quantity, dfm: this.dfmPending, evaluated: this.evalResult, report };
+    return report;
+  }
+
+  setQuantity(q: number) {
+    if (q === this.quantity) return;
+    this.quantity = q;
+    storage.set('kerf.qty', String(q));
+    this.emit();
+  }
+
+  setCostOpen(open: boolean) {
+    this.costOpen = open;
+    storage.set('kerf.cost', open ? 'open' : 'closed');
+    this.emit();
+  }
+
+  /** The bill of materials with the estimate, as a CSV file. */
+  exportCostCsv() {
+    const r = this.costReport();
+    download(new Blob([costCsv(r)], { type: 'text/csv' }), `${fileBase(this.store.doc)}-bom-${r.quantity}.csv`);
   }
 
   // ------------------------------------------------------------------ route

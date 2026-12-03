@@ -14,6 +14,7 @@ const TOOL_LABEL: Record<string, string> = {
   change_component: 'Changing a component',
   check_manufacturing: 'Checking it can be made',
   route_cable: 'Routing a cable',
+  estimate_cost: 'Estimating cost and carbon',
   update_part: 'Editing a part',
   combine: 'Combining bodies',
   create_pattern: 'Making a pattern',
