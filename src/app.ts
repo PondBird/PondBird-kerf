@@ -1,0 +1,501 @@
+import { Box3, Vector3 } from 'three';
+import { Store } from './core/store';
+import { GeometryEngine, kernel, type EvalResult } from './core/kernel';
+import {
+  addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, ungroup, updateNode, worldMatrix,
+} from './core/doc';
+import type { CombineOp, Doc, PatternSpec, ShapeType, SimResolution, Vec3 } from './core/types';
+import { findInterference, toBufferGeometry } from './core/analysis';
+import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, type ExportBody } from './core/export';
+import { Viewport } from './viewport/viewport';
+import { DesignAssistant } from './ai/agent';
+import { loadSettings, saveSettings, type Settings } from './settings';
+import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
+import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
+import { exampleDoc } from './examples';
+import { toast } from './ui/dom';
+
+export type Mode = 'design' | 'simulate';
+
+interface SimState {
+  result: SimResult | null;
+  running: AbortController | null;
+  progress: number;
+  stage: string;
+  error: string | null;
+  outdated: boolean;
+  deformed: boolean;
+}
+
+const AUTOSAVE_KEY = 'kerf.autosave';
+
+function loadAutosave(): Doc | null {
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    if (!raw) return null;
+    const doc = JSON.parse(raw) as Doc;
+    return doc && doc.version === 1 && doc.nodes && doc.order ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+export class App {
+  readonly store: Store;
+  readonly engine = new GeometryEngine();
+  viewport!: Viewport;
+  readonly assistant: DesignAssistant;
+  settings: Settings = loadSettings();
+  evalResult: EvalResult | null = null;
+  mode: Mode = 'design';
+  sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
+  facePick: 'fixed' | 'load' | null = null;
+  status = '';
+  private listeners = new Set<() => void>();
+  private saveTimer = 0;
+
+  constructor() {
+    this.store = new Store(loadAutosave() ?? createDoc());
+    this.assistant = new DesignAssistant(
+      {
+        store: this.store,
+        engine: this.engine,
+        capture: (view, ids) => this.viewport.capture({ view: view as never, ids }),
+        focus: (ids) => {
+          this.store.select(ids);
+          if (ids.length) this.viewport.fitSelection();
+        },
+        simulate: (signal) => {
+          this.setMode('simulate');
+          return this.runSim(signal);
+        },
+      },
+      () => this.settings,
+    );
+  }
+
+  /** Attaches the viewport and starts listening for changes. */
+  mount(viewportEl: HTMLElement) {
+    this.viewport = new Viewport(viewportEl, this.store, this.engine);
+    this.viewport.snap = { move: this.settings.snapMove, angle: this.settings.snapAngle };
+    this.viewport.applySnap();
+    this.viewport.onFacePick = (kind, face) => (kind === 'fixed' ? this.addFixed(face) : this.addLoad(face));
+    this.store.subscribe((e) => {
+      if (e.doc && !this.facePick && !this.viewport.measuring) this.status = '';
+      if (e.doc) this.evaluate();
+      if (e.doc || e.selection) this.refreshSimView();
+      if (e.doc) this.scheduleSave();
+      this.emit();
+    });
+    this.evaluate();
+    this.viewport.fitAll();
+  }
+
+  onChange(fn: () => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit() {
+    for (const l of this.listeners) l();
+  }
+
+  setStatus(text: string) {
+    this.status = text;
+    this.emit();
+  }
+
+  private evaluate() {
+    this.evalResult = this.engine.evaluate(this.store.doc);
+    this.viewport.sync(this.evalResult);
+    const r = this.sim.result;
+    if (r && simStamp(this.store.doc, this.engine) !== r.stamp) {
+      this.sim.result = null;
+      this.sim.outdated = true;
+      this.viewport.showResults(null);
+    }
+  }
+
+  private scheduleSave() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(this.store.doc));
+      } catch {
+        /* storage full or blocked: the design still lives in memory */
+      }
+    }, 500);
+  }
+
+  saveSettings(s: Settings) {
+    this.settings = s;
+    saveSettings(s);
+    this.viewport.snap = { move: s.snapMove, angle: s.snapAngle };
+    this.viewport.applySnap();
+    this.emit();
+  }
+
+  /** Runs an edit and shows a readable message if it fails. */
+  tryApply<T>(label: string, fn: (d: Doc) => T): T | undefined {
+    try {
+      return this.store.apply(label, fn);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error');
+      return undefined;
+    }
+  }
+
+  // ------------------------------------------------------------------ modes
+
+  setMode(mode: Mode) {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.setFacePick(null);
+    if (mode === 'simulate') {
+      this.viewport.setMeasuring(false);
+      const sim = simSetup(this.store.doc);
+      if (!sim.body || !this.store.doc.nodes[sim.body]) {
+        const doc = this.store.doc;
+        const sel = this.store.selection.find((id) => doc.order.includes(id));
+        const candidates = doc.order.filter((id) => {
+          const n = doc.nodes[id];
+          return n.visible && !(n.kind === 'part' && n.shape === 'hole');
+        });
+        const body = sel ?? (candidates.length === 1 ? candidates[0] : null);
+        if (body) this.store.apply('Choose body to simulate', (d) => { d.sim = { ...DEFAULT_SIM, ...d.sim, body, fixed: [], loads: [] }; });
+      }
+    }
+    this.refreshSimView();
+    this.emit();
+  }
+
+  private refreshSimView() {
+    const sim = this.mode === 'simulate' ? simSetup(this.store.doc) : null;
+    this.viewport.setSimMode(this.mode === 'simulate', sim?.body ?? null);
+    this.viewport.showSimSetup(sim, { tint: !this.sim.result });
+    if (this.mode !== 'simulate') this.viewport.showResults(null);
+    else if (this.sim.result) this.showResult();
+  }
+
+  private showResult() {
+    const r = this.sim.result;
+    if (!r) return this.viewport.showResults(null);
+    this.viewport.showResults(r, this.sim.deformed ? this.viewport.autoDeformScale(r) : 0);
+  }
+
+  // ------------------------------------------------------------------ modelling
+
+  /** Adds a shape next to the existing parts, on top of the selected body, or through it for a hole. */
+  addShape(shape: ShapeType) {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((id) => doc.order.includes(id));
+    const target = sel.length === 1 ? sel[0] : null;
+    const targetBox = target ? this.worldBox(target) : null;
+    const scene = this.viewport.sceneBounds();
+    let selectAfter: string[] = [];
+    const id = this.tryApply(`Add ${shape}`, (d) => {
+      const params = shape === 'hole' && targetBox ? { depth: Math.ceil(targetBox.getSize(new Vector3()).z + 2) } : undefined;
+      const nid = addPart(d, { shape, params });
+      const local = this.engine.localSolid(d, nid);
+      if (!local) return nid;
+      const b = local.boundingBox();
+      const half = new Vector3((b.max[0] - b.min[0]) / 2, (b.max[1] - b.min[1]) / 2, (b.max[2] - b.min[2]) / 2);
+      const centre = new Vector3((b.max[0] + b.min[0]) / 2, (b.max[1] + b.min[1]) / 2, (b.max[2] + b.min[2]) / 2);
+      let pos: Vector3;
+      if (targetBox && shape === 'hole') {
+        pos = targetBox.getCenter(new Vector3()).sub(centre);
+        selectAfter = [target!, nid];
+      } else if (targetBox) {
+        const c = targetBox.getCenter(new Vector3());
+        pos = new Vector3(c.x, c.y, targetBox.max.z + half.z).sub(centre);
+        selectAfter = [nid];
+      } else {
+        const x = scene.isEmpty() ? 0 : scene.max.x + 10 + half.x;
+        pos = new Vector3(x, 0, half.z).sub(centre);
+        selectAfter = [nid];
+      }
+      const r = (v: number) => Number(v.toFixed(3));
+      setWorldTransform(d, nid, [r(pos.x), r(pos.y), r(pos.z)]);
+      return nid;
+    });
+    if (!id) return;
+    this.store.select(selectAfter);
+    if (shape === 'hole' && selectAfter.length === 2) {
+      this.setStatus(`Hole placed through ${doc.nodes[target!]?.name}. Move it into place, then choose Cut.`);
+    }
+  }
+
+  worldBox(id: string): Box3 | null {
+    const m = this.engine.worldSolid(this.store.doc, id);
+    if (!m) return null;
+    try {
+      const b = m.boundingBox();
+      return new Box3(new Vector3(...b.min), new Vector3(...b.max));
+    } finally {
+      m.delete();
+    }
+  }
+
+  combineSelected(op: CombineOp) {
+    const sel = this.store.selection;
+    if (sel.length < 2) {
+      toast(op === 'subtract'
+        ? 'Select the body to cut first, then shift-click the cutting tools.'
+        : 'Select two or more bodies (shift-click to add to the selection).');
+      return;
+    }
+    const doc = this.store.doc;
+    const label = op === 'union' ? 'Join' : op === 'subtract' ? `Cut ${getNode(doc, sel[0]).name}` : 'Intersect';
+    const id = this.tryApply(label, (d) => combine(d, op, sel[0], sel.slice(1)));
+    if (id) this.store.select([id]);
+  }
+
+  patternSelected(type: PatternSpec['type']) {
+    const sel = this.store.selection;
+    if (!sel.length) {
+      toast('Select the bodies to pattern first.');
+      return;
+    }
+    const box = this.selectionBox();
+    const size = box ? box.getSize(new Vector3()) : new Vector3(20, 20, 20);
+    const spec: PatternSpec = type === 'linear'
+      ? { type, count: 3, step: [Number((size.x + 10).toFixed(2)), 0, 0] }
+      : type === 'circular' ? { type, count: 6, axis: 'z', angle: 360 } : { type, plane: 'yz' };
+    const id = this.tryApply(type === 'mirror' ? 'Mirror' : 'Pattern', (d) => createPattern(d, sel, spec, type === 'linear' ? undefined : [0, 0, 0]));
+    if (id) this.store.select([id]);
+  }
+
+  private selectionBox(): Box3 | null {
+    const box = new Box3();
+    for (const id of this.store.selection) {
+      const b = this.worldBox(id);
+      if (b) box.union(b);
+    }
+    return box.isEmpty() ? null : box;
+  }
+
+  deleteSelected() {
+    const sel = this.store.selection;
+    if (!sel.length) return;
+    const doc = this.store.doc;
+    const label = sel.length === 1 ? getNode(doc, sel[0]).name : `${sel.length} items`;
+    this.tryApply(`Delete ${label}`, (d) => deleteNodes(d, sel));
+  }
+
+  duplicateSelected() {
+    const sel = this.store.selection;
+    if (!sel.length) return;
+    const ids = this.tryApply('Duplicate', (d) => sel.map((id) => duplicate(d, id, [10, 0, 0])));
+    if (ids) this.store.select(ids);
+  }
+
+  ungroupSelected() {
+    const sel = this.store.selection;
+    if (sel.length !== 1) {
+      toast('Select one combined body or pattern to ungroup.');
+      return;
+    }
+    const ids = this.tryApply(`Ungroup ${getNode(this.store.doc, sel[0]).name}`, (d) => ungroup(d, sel[0]));
+    if (ids) this.store.select(ids);
+  }
+
+  toggleVisible(id: string) {
+    const n = this.store.doc.nodes[id];
+    if (n) this.tryApply(n.visible ? `Hide ${n.name}` : `Show ${n.name}`, (d) => updateNode(d, id, { visible: !n.visible }));
+  }
+
+  /** Highlights overlaps between visible bodies. */
+  checkFit() {
+    const doc = this.store.doc;
+    const ids = doc.order.filter((id) => {
+      const n = doc.nodes[id];
+      return n.visible && !(n.kind === 'part' && n.shape === 'hole');
+    });
+    if (ids.length < 2) {
+      toast('Check fit needs at least two separate bodies.');
+      return;
+    }
+    const hits = findInterference(doc, this.engine, ids);
+    const { Manifold } = kernel();
+    const shapes = hits.map((hit) => {
+      const a = this.engine.worldSolid(doc, hit.a)!, b = this.engine.worldSolid(doc, hit.b)!;
+      const both = Manifold.intersection([a, b]);
+      const geometry = toBufferGeometry(both);
+      a.delete(); b.delete(); both.delete();
+      return { geometry };
+    });
+    this.viewport.showHighlights(shapes);
+    if (!hits.length) toast('No overlaps between visible bodies.');
+    else {
+      const list = hits.map((x) => `${doc.nodes[x.a].name} and ${doc.nodes[x.b].name} (${x.volume.toFixed(1)} mm³)`).join('; ');
+      toast(`Overlap: ${list}`, 'error', 7000);
+    }
+    window.setTimeout(() => this.viewport.showHighlights([]), 7000);
+  }
+
+  // ------------------------------------------------------------------ files
+
+  private exportBodies(): ExportBody[] {
+    const doc = this.store.doc;
+    const isHole = (id: string) => doc.nodes[id].kind === 'part' && (doc.nodes[id] as { shape?: string }).shape === 'hole';
+    const sel = this.store.selection.filter((id) => doc.order.includes(id) && !isHole(id));
+    const ids = sel.length ? sel : doc.order.filter((id) => doc.nodes[id].visible && !isHole(id));
+    const out: ExportBody[] = [];
+    for (const id of ids) {
+      const solid = this.evalResult?.bodies.get(id);
+      if (solid) out.push({ id, name: doc.nodes[id].name, solid });
+    }
+    return out;
+  }
+
+  async exportAs(format: 'stl' | '3mf' | 'obj' | 'glb') {
+    const bodies = this.exportBodies();
+    if (!bodies.length) {
+      toast('Nothing to export yet.');
+      return;
+    }
+    const doc = this.store.doc;
+    const blob = format === 'stl' ? toSTL(doc, bodies) : format === '3mf' ? to3MF(doc, bodies) : format === 'obj' ? toOBJ(doc, bodies) : await toGLB(doc, bodies);
+    download(blob, `${fileBase(doc)}.${format}`);
+    toast(`Exported ${bodies.length} bod${bodies.length === 1 ? 'y' : 'ies'} as ${format.toUpperCase()}.`);
+  }
+
+  save() {
+    const blob = new Blob([JSON.stringify({ format: 'kerf', version: 1, doc: this.store.doc }, null, 1)], { type: 'application/json' });
+    download(blob, `${fileBase(this.store.doc)}.kerf`);
+  }
+
+  open() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.kerf,application/json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        const data = JSON.parse(await file.text());
+        const doc = data?.format === 'kerf' ? data.doc : data;
+        if (!doc || doc.version !== 1 || typeof doc.nodes !== 'object' || !Array.isArray(doc.order)) throw new Error('bad');
+        this.loadDoc(doc as Doc);
+        toast(`Opened ${doc.name}.`);
+      } catch {
+        toast('That file is not a Kerf design.', 'error');
+      }
+    };
+    input.click();
+  }
+
+  loadDoc(doc: Doc) {
+    this.sim.result = null;
+    this.sim.outdated = false;
+    this.sim.error = null;
+    this.viewport.showResults(null);
+    this.store.load(doc);
+    this.assistant.reset();
+    this.viewport.fitAll();
+  }
+
+  newDesign() {
+    if (Object.keys(this.store.doc.nodes).length && !confirm('Start a new design? The current one is replaced (download it first with Save if you want to keep it).')) return;
+    this.setMode('design');
+    this.loadDoc(createDoc());
+  }
+
+  openExample() {
+    if (Object.keys(this.store.doc.nodes).length && !confirm('Open the example? It replaces the current design.')) return;
+    this.setMode('design');
+    this.loadDoc(exampleDoc());
+  }
+
+  rename(name: string) {
+    const n = name.trim();
+    if (n && n !== this.store.doc.name) this.store.apply('Rename design', (d) => { d.name = n; });
+  }
+
+  // ------------------------------------------------------------------ simulation
+
+  private editSim(label: string, fn: (sim: NonNullable<Doc['sim']>) => void) {
+    this.tryApply(label, (d) => {
+      const sim = structuredClone(d.sim ?? DEFAULT_SIM);
+      fn(sim);
+      d.sim = sim;
+    });
+  }
+
+  setSimBody(id: string | null) {
+    this.editSim('Choose body to simulate', (s) => {
+      if (s.body !== id) { s.fixed = []; s.loads = []; }
+      s.body = id;
+    });
+  }
+
+  setFacePick(kind: 'fixed' | 'load' | null) {
+    this.facePick = kind;
+    this.viewport.setFacePick(kind);
+    if (kind) this.setStatus(kind === 'fixed' ? 'Click flat faces that are bolted, clamped or supported. Press Esc when done.' : 'Click the flat face the force acts on. Press Esc when done.');
+    else this.setStatus('');
+  }
+
+  private addFixed(face: PlanarFace) {
+    const ref = toFaceRef(face);
+    const sim = simSetup(this.store.doc);
+    if (sim.fixed.some((f) => f.normal.join() === ref.normal.join() && Math.abs(f.offset - ref.offset) < 1e-3)) return;
+    this.editSim('Add fixed face', (s) => s.fixed.push(ref));
+  }
+
+  private addLoad(face: PlanarFace) {
+    const sim = simSetup(this.store.doc);
+    if (!sim.body) return;
+    const w = describeFace(face, worldMatrix(this.store.doc, sim.body));
+    const r = (v: number) => (Math.abs(v) < 1e-6 ? 0 : Number(v.toFixed(1)));
+    const force: Vec3 = [r(-w.normal[0] * 100), r(-w.normal[1] * 100), r(-w.normal[2] * 100)];
+    this.editSim('Add load', (s) => s.loads.push({ face: toFaceRef(face), force }));
+  }
+
+  removeFixed(i: number) { this.editSim('Remove fixed face', (s) => s.fixed.splice(i, 1)); }
+  removeLoad(i: number) { this.editSim('Remove load', (s) => s.loads.splice(i, 1)); }
+  setLoadForce(i: number, force: Vec3) { this.editSim('Change load', (s) => { s.loads[i].force = force; }); }
+  setResolution(r: SimResolution) { this.editSim('Change mesh resolution', (s) => { s.resolution = r; }); }
+
+  setDeformed(on: boolean) {
+    this.sim.deformed = on;
+    this.showResult();
+    this.emit();
+  }
+
+  async runSim(signal?: AbortSignal): Promise<SimResult> {
+    if (this.sim.running) throw new SimError('A simulation is already running.');
+    const ctrl = new AbortController();
+    signal?.addEventListener('abort', () => ctrl.abort(), { once: true });
+    this.setFacePick(null);
+    this.sim = { ...this.sim, running: ctrl, progress: 0, stage: 'Meshing', error: null, outdated: false };
+    this.emit();
+    try {
+      // let the UI paint the running state before meshing blocks the thread briefly
+      await new Promise((r) => setTimeout(r, 30));
+      const result = await runSimulation(this.store.doc, this.engine, (p, stage) => {
+        this.sim.progress = p;
+        this.sim.stage = stage;
+        this.emit();
+      }, ctrl.signal);
+      this.sim.result = result;
+      this.refreshSimView();
+      return result;
+    } catch (e) {
+      const msg = e instanceof DOMException && e.name === 'AbortError' ? 'Simulation stopped.' : e instanceof Error ? e.message : String(e);
+      this.sim.error = msg;
+      throw e instanceof SimError ? e : new SimError(msg);
+    } finally {
+      this.sim.running = null;
+      this.emit();
+    }
+  }
+
+  runSimFromUI() {
+    this.runSim().catch(() => { /* shown in the panel */ });
+  }
+
+  cancelSim() {
+    this.sim.running?.abort();
+  }
+}

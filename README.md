@@ -1,0 +1,69 @@
+# Kerf
+
+Parametric 3D design and stress simulation for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
+
+## Run it
+
+```bash
+npm install
+npm run dev
+```
+
+Open the address Vite prints (usually http://localhost:5173). A production build goes to `dist/` with `npm run build`; it is a static site you can host anywhere.
+
+To use the assistant, open **Settings** and paste an Anthropic API key. The key is kept in your browser's local storage and sent only to `api.anthropic.com`.
+
+## What it does
+
+**Design**
+- Solid modelling on the Manifold kernel: box/plate, cylinder, tube, cone, sphere, torus, slot, standard metric holes (M2 to M24, ISO 273 close/normal/loose clearance, tap drill, counterbore, countersink), involute spur gears, custom extrusions and revolves.
+- Join, cut and intersect; linear, grid, circular and mirror patterns. Everything stays editable in the parts tree.
+- Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
+- Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 16 engineering materials.
+- Undo and redo, autosave, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
+
+**Simulate**
+- Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
+- Shows a von Mises stress map, the deformed shape, peak stress, maximum displacement and the safety factor against yield.
+- Solved in a Web Worker so the app stays responsive.
+
+**Assistant**
+- Claude works directly on the model through 14 tools: create and edit parts, combine, pattern, measure, check fit, look at the model from any view, and set up and run stress tests.
+- It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
+- Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
+
+## How the simulation works, and its limits
+
+The body is meshed on a regular grid of brick elements that spans its bounding box exactly, so plate and beam thicknesses are captured without rounding. The solver uses 8-node hexahedra with incompatible modes (they bend correctly with only a few elements through the thickness) and a matrix-free preconditioned conjugate gradient solve. Tests check it against cantilever beam theory to within a few percent.
+
+Limits to keep in mind:
+- Linear elastic, small deflection, static loads only. No contact, plasticity, buckling, fatigue or thermal loads.
+- Curved and slanted surfaces are approximated by the grid, so stresses right at holes and fillets are estimates. Peaks at sharp inside corners and at the edges of fixed faces depend on the mesh.
+- Only flat faces can be fixed or loaded. To hold a part at its bolt holes, fix the face the bolts clamp against.
+- Use it to compare designs and catch weak spots early, not to sign off safety-critical parts.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | Undo, redo |
+| Ctrl+S, Ctrl+O | Save, open |
+| Ctrl+D | Duplicate |
+| Delete | Delete selection |
+| G, R | Move, rotate gizmo |
+| M | Measure |
+| F | Fit selection (or everything) |
+| Esc | Stop picking or measuring, clear selection |
+
+## Project layout
+
+```
+src/core       document model, geometry kernel wrapper, analysis, export, undo store
+src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
+src/ai         Claude tool definitions, system prompt, conversation loop
+src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay
+src/ui         toolbar, parts tree, properties, simulation workflow, assistant, settings
+tests          geometry, solver and end-to-end simulation tests (npm test)
+```
+
+The assistant uses the Claude Messages API from the browser with tools that run locally against the open design, so there is no server to deploy.

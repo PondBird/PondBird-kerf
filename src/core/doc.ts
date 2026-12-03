@@ -1,0 +1,621 @@
+import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
+import type {
+  CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3,
+} from './types';
+import { SHAPE_TYPES, isGroup } from './types';
+import { DEFAULT_MATERIAL, isMaterialId } from './materials';
+import { HOLE_SIZES, holeGeometry } from './holes';
+
+// ---------------------------------------------------------------------------
+// Shapes: defaults, labels and validation
+// ---------------------------------------------------------------------------
+
+export const SHAPE_LABEL: Record<ShapeType, string> = {
+  box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
+  slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve',
+};
+
+export function defaultParams(shape: ShapeType): ShapeParams {
+  switch (shape) {
+    case 'box': return { width: 40, depth: 40, height: 20, corner_radius: 0, edge_radius: 0 };
+    case 'cylinder': return { diameter: 20, height: 20 };
+    case 'tube': return { outer_diameter: 30, inner_diameter: 20, height: 20 };
+    case 'cone': return { bottom_diameter: 30, top_diameter: 10, height: 30 };
+    case 'sphere': return { diameter: 30 };
+    case 'torus': return { major_diameter: 40, minor_diameter: 8 };
+    case 'slot': return { length: 40, width: 10, height: 5 };
+    case 'hole': return { size: 'M6', fit: 'normal', head: 'none', depth: 10 };
+    case 'gear': return { module: 2, teeth: 20, thickness: 10, pressure_angle: 20, bore_diameter: 8 };
+    case 'extrude': return { points: [[0, 0], [40, 0], [40, 6], [6, 6], [6, 30], [0, 30]], holes: [], height: 20 };
+    case 'revolve': return { points: [[0, 0], [20, 0], [20, 5], [7, 5], [7, 25], [0, 25]], angle: 360 };
+  }
+}
+
+/** Keys that belong to each shape, in display order. */
+export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
+  box: ['width', 'depth', 'height', 'corner_radius', 'edge_radius'],
+  cylinder: ['diameter', 'height'],
+  tube: ['outer_diameter', 'inner_diameter', 'height'],
+  cone: ['bottom_diameter', 'top_diameter', 'height'],
+  sphere: ['diameter'],
+  torus: ['major_diameter', 'minor_diameter'],
+  slot: ['length', 'width', 'height'],
+  hole: ['size', 'fit', 'head', 'depth'],
+  gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
+  extrude: ['points', 'holes', 'height'],
+  revolve: ['points', 'angle'],
+};
+
+function pos(name: string, v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) throw new Error(`${name} must be a number greater than 0 (got ${JSON.stringify(v)})`);
+  return v;
+}
+function nonNeg(name: string, v: unknown): number {
+  if (v === undefined || v === null) return 0;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`${name} must be 0 or more (got ${JSON.stringify(v)})`);
+  return v;
+}
+function polygon(name: string, v: unknown, min = 3): Vec2[] {
+  if (!Array.isArray(v) || v.length < min) throw new Error(`${name} must be a list of at least ${min} [x, y] points`);
+  return v.map((p, i) => {
+    if (!Array.isArray(p) || p.length !== 2 || !p.every((c) => typeof c === 'number' && Number.isFinite(c))) {
+      throw new Error(`${name}[${i}] must be an [x, y] pair of numbers`);
+    }
+    return [p[0], p[1]] as Vec2;
+  });
+}
+
+/** Fills defaults and validates. Throws an Error that explains what is wrong. */
+export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapeParams {
+  const d = defaultParams(shape);
+  const p: ShapeParams = { ...d, ...stripUndefined(input) };
+  const out: ShapeParams = {};
+  switch (shape) {
+    case 'box': {
+      out.width = pos('width', p.width);
+      out.depth = pos('depth', p.depth);
+      out.height = pos('height', p.height);
+      out.corner_radius = nonNeg('corner_radius', p.corner_radius);
+      out.edge_radius = nonNeg('edge_radius', p.edge_radius);
+      const minWD = Math.min(out.width, out.depth);
+      if (out.corner_radius * 2 >= minWD) throw new Error(`corner_radius must be less than half of the smaller of width and depth (${minWD / 2} mm)`);
+      const minAll = Math.min(out.width, out.depth, out.height);
+      if (out.edge_radius * 2 >= minAll) throw new Error(`edge_radius must be less than half of the smallest dimension (${minAll / 2} mm)`);
+      break;
+    }
+    case 'cylinder':
+      out.diameter = pos('diameter', p.diameter);
+      out.height = pos('height', p.height);
+      break;
+    case 'tube':
+      out.outer_diameter = pos('outer_diameter', p.outer_diameter);
+      out.inner_diameter = pos('inner_diameter', p.inner_diameter);
+      out.height = pos('height', p.height);
+      if (out.inner_diameter >= out.outer_diameter) throw new Error('inner_diameter must be smaller than outer_diameter');
+      break;
+    case 'cone':
+      out.bottom_diameter = nonNeg('bottom_diameter', p.bottom_diameter);
+      out.top_diameter = nonNeg('top_diameter', p.top_diameter);
+      out.height = pos('height', p.height);
+      if (out.bottom_diameter === 0 && out.top_diameter === 0) throw new Error('A cone needs a bottom_diameter or top_diameter greater than 0');
+      break;
+    case 'sphere':
+      out.diameter = pos('diameter', p.diameter);
+      break;
+    case 'torus':
+      out.major_diameter = pos('major_diameter', p.major_diameter);
+      out.minor_diameter = pos('minor_diameter', p.minor_diameter);
+      if (out.minor_diameter >= out.major_diameter) throw new Error('minor_diameter must be smaller than major_diameter');
+      break;
+    case 'slot':
+      out.length = pos('length', p.length);
+      out.width = pos('width', p.width);
+      out.height = pos('height', p.height);
+      if (out.length <= out.width) throw new Error('A slot\'s length (end to end) must be greater than its width');
+      break;
+    case 'hole': {
+      out.size = String(p.size ?? '').toUpperCase();
+      if (!HOLE_SIZES.includes(out.size)) throw new Error(`size must be one of ${HOLE_SIZES.join(', ')}`);
+      if (!['close', 'normal', 'loose', 'tap'].includes(p.fit as string)) throw new Error('fit must be close, normal, loose or tap');
+      if (!['none', 'counterbore', 'countersink'].includes(p.head as string)) throw new Error('head must be none, counterbore or countersink');
+      out.fit = p.fit;
+      out.head = p.head;
+      out.depth = pos('depth', p.depth);
+      const g = holeGeometry(out.size, out.fit, out.head);
+      if (g.headDepth >= out.depth) throw new Error(`depth must be greater than the ${g.head} depth (${g.headDepth.toFixed(2)} mm)`);
+      break;
+    }
+    case 'gear':
+      out.module = pos('module', p.module);
+      out.teeth = Math.round(pos('teeth', p.teeth));
+      if (out.teeth < 6 || out.teeth > 300) throw new Error('teeth must be between 6 and 300');
+      out.thickness = pos('thickness', p.thickness);
+      out.pressure_angle = pos('pressure_angle', p.pressure_angle);
+      if (out.pressure_angle < 10 || out.pressure_angle > 35) throw new Error('pressure_angle must be between 10° and 35°');
+      out.bore_diameter = nonNeg('bore_diameter', p.bore_diameter);
+      if (out.bore_diameter >= out.module * (out.teeth - 2.5)) throw new Error('bore_diameter must be smaller than the root diameter');
+      break;
+    case 'extrude':
+      out.points = polygon('points', p.points);
+      out.holes = (Array.isArray(p.holes) ? p.holes : []).map((h, i) => polygon(`holes[${i}]`, h));
+      out.height = pos('height', p.height);
+      break;
+    case 'revolve': {
+      out.points = polygon('points', p.points);
+      if (out.points.some(([r]) => r < 0)) throw new Error('revolve points are [radius, z] pairs; radius must be 0 or more');
+      const a = p.angle ?? 360;
+      if (typeof a !== 'number' || a <= 0 || a > 360) throw new Error('angle must be greater than 0 and at most 360 degrees');
+      out.angle = a;
+      break;
+    }
+  }
+  return out;
+}
+
+function stripUndefined<T extends object>(o: T): Partial<T> {
+  const r: Partial<T> = {};
+  for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== null) (r as any)[k] = v;
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Document helpers
+// ---------------------------------------------------------------------------
+
+export function createDoc(name = 'Untitled design'): Doc {
+  return { version: 1, name, nodes: {}, order: [] };
+}
+
+const ID_PREFIX: Record<string, string> = {
+  box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
+  gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat',
+};
+
+export function newId(doc: Doc, kind: string): string {
+  const prefix = ID_PREFIX[kind] ?? 'n';
+  let i = 1;
+  while (doc.nodes[`${prefix}${i}`]) i++;
+  return `${prefix}${i}`;
+}
+
+function uniqueName(doc: Doc, base: string): string {
+  const names = new Set(Object.values(doc.nodes).map((n) => n.name));
+  if (!names.has(base)) return base;
+  let i = 2;
+  while (names.has(`${base} ${i}`)) i++;
+  return `${base} ${i}`;
+}
+
+export function getNode(doc: Doc, id: string): DocNode {
+  const n = doc.nodes[id];
+  if (!n) throw new Error(`No part with id "${id}"`);
+  return n;
+}
+
+export function siblingsOf(doc: Doc, parent: string | null): string[] {
+  if (parent === null) return doc.order;
+  const p = doc.nodes[parent];
+  if (!p || !isGroup(p)) throw new Error(`Parent ${parent} is not a group`);
+  return p.children;
+}
+
+export function topLevelOf(doc: Doc, id: string): string {
+  let n = getNode(doc, id);
+  while (n.parent) n = getNode(doc, n.parent);
+  return n.id;
+}
+
+export function descendants(doc: Doc, id: string): string[] {
+  const n = doc.nodes[id];
+  if (!n || !isGroup(n)) return [];
+  return n.children.flatMap((c) => [c, ...descendants(doc, c)]);
+}
+
+export function isAncestor(doc: Doc, maybeAncestor: string, id: string): boolean {
+  let n = doc.nodes[id];
+  while (n && n.parent) {
+    if (n.parent === maybeAncestor) return true;
+    n = doc.nodes[n.parent];
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Transforms
+// ---------------------------------------------------------------------------
+
+const D2R = MathUtils.DEG2RAD;
+
+export function composeMatrix(position: Vec3, rotation: Vec3, target = new Matrix4()): Matrix4 {
+  const q = new Quaternion().setFromEuler(new Euler(rotation[0] * D2R, rotation[1] * D2R, rotation[2] * D2R, 'XYZ'));
+  return target.compose(new Vector3(...position), q, new Vector3(1, 1, 1));
+}
+
+export function localMatrix(n: DocNode): Matrix4 {
+  return composeMatrix(n.position, n.rotation);
+}
+
+/** Matrix taking the node's local frame to world. */
+export function worldMatrix(doc: Doc, id: string): Matrix4 {
+  const n = getNode(doc, id);
+  const m = localMatrix(n);
+  return n.parent ? worldMatrix(doc, n.parent).multiply(m) : m;
+}
+
+export function parentWorldMatrix(doc: Doc, id: string): Matrix4 {
+  const n = getNode(doc, id);
+  return n.parent ? worldMatrix(doc, n.parent) : new Matrix4();
+}
+
+function cleanNum(v: number, digits = 6): number {
+  const r = Number(v.toFixed(digits));
+  return Object.is(r, -0) ? 0 : r;
+}
+
+export function decompose(m: Matrix4): { position: Vec3; rotation: Vec3 } {
+  const p = new Vector3();
+  const q = new Quaternion();
+  const s = new Vector3();
+  m.decompose(p, q, s);
+  const e = new Euler().setFromQuaternion(q, 'XYZ');
+  return {
+    position: [cleanNum(p.x), cleanNum(p.y), cleanNum(p.z)],
+    rotation: [cleanNum(e.x / D2R, 4), cleanNum(e.y / D2R, 4), cleanNum(e.z / D2R, 4)],
+  };
+}
+
+export function worldTransform(doc: Doc, id: string) {
+  return decompose(worldMatrix(doc, id));
+}
+
+/** Sets a node's world position and/or rotation, storing them relative to its parent. */
+export function setWorldTransform(doc: Doc, id: string, position?: Vec3, rotation?: Vec3): void {
+  const n = getNode(doc, id);
+  const current = worldTransform(doc, id);
+  const world = composeMatrix(position ?? current.position, rotation ?? current.rotation);
+  const local = parentWorldMatrix(doc, id).invert().multiply(world);
+  const t = decompose(local);
+  n.position = t.position;
+  n.rotation = t.rotation;
+}
+
+// ---------------------------------------------------------------------------
+// Operations (mutate the given doc)
+// ---------------------------------------------------------------------------
+
+export interface AddPartSpec {
+  shape: ShapeType;
+  params?: ShapeParams;
+  name?: string;
+  position?: Vec3;
+  rotation?: Vec3;
+  material?: string;
+  color?: string | null;
+}
+
+export function addPart(doc: Doc, spec: AddPartSpec): string {
+  if (!SHAPE_TYPES.includes(spec.shape)) throw new Error(`Unknown shape "${spec.shape}". Use one of ${SHAPE_TYPES.join(', ')}.`);
+  const params = normalizeParams(spec.shape, spec.params ?? {});
+  const material = spec.material ?? DEFAULT_MATERIAL;
+  if (!isMaterialId(material)) throw new Error(`Unknown material "${material}"`);
+  const id = newId(doc, spec.shape);
+  const node: PartNode = {
+    id,
+    kind: 'part',
+    shape: spec.shape,
+    params,
+    name: uniqueName(doc, spec.name?.trim() || defaultName(spec.shape, params)),
+    parent: null,
+    position: spec.position ?? [0, 0, 0],
+    rotation: spec.rotation ?? [0, 0, 0],
+    visible: true,
+    material,
+    color: spec.color ?? null,
+  };
+  doc.nodes[id] = node;
+  doc.order.push(id);
+  return id;
+}
+
+function defaultName(shape: ShapeType, p: ShapeParams): string {
+  if (shape === 'hole') {
+    const fit = p.fit === 'tap' ? 'tapped' : 'clearance';
+    const head = p.head === 'counterbore' ? ', counterbored' : p.head === 'countersink' ? ', countersunk' : '';
+    return `${p.size} ${fit} hole${head}`;
+  }
+  if (shape === 'gear') return `Spur gear m${p.module} z${p.teeth}`;
+  return SHAPE_LABEL[shape];
+}
+
+export interface NodePatch {
+  name?: string;
+  params?: ShapeParams;
+  position?: Vec3;
+  rotation?: Vec3;
+  material?: string;
+  color?: string | null;
+  visible?: boolean;
+  op?: CombineOp;
+  pattern?: Partial<PatternSpec>;
+}
+
+/** Applies a patch. position/rotation are world coordinates. */
+export function updateNode(doc: Doc, id: string, patch: NodePatch): void {
+  const n = getNode(doc, id);
+  if (patch.name !== undefined) {
+    const name = patch.name.trim();
+    if (!name) throw new Error('Name cannot be empty');
+    n.name = name;
+  }
+  if (patch.params !== undefined) {
+    if (n.kind !== 'part') throw new Error(`${n.name} is a ${n.kind} group; it has no shape parameters`);
+    n.params = normalizeParams(n.shape, { ...n.params, ...patch.params });
+  }
+  if (patch.material !== undefined) {
+    if (!isMaterialId(patch.material)) throw new Error(`Unknown material "${patch.material}"`);
+    n.material = patch.material;
+  }
+  if (patch.color !== undefined) n.color = patch.color;
+  if (patch.visible !== undefined) n.visible = patch.visible;
+  if (patch.op !== undefined) {
+    if (n.kind !== 'combine') throw new Error(`${n.name} is not a combined body`);
+    n.op = patch.op;
+  }
+  if (patch.pattern !== undefined) {
+    if (n.kind !== 'pattern') throw new Error(`${n.name} is not a pattern`);
+    n.pattern = normalizePattern({ ...n.pattern, ...patch.pattern } as PatternSpec);
+  }
+  if (patch.position !== undefined || patch.rotation !== undefined) {
+    for (const v of [patch.position, patch.rotation]) {
+      if (v && (!Array.isArray(v) || v.length !== 3 || !v.every((c) => typeof c === 'number' && Number.isFinite(c)))) {
+        throw new Error('position and rotation must be [x, y, z] numbers');
+      }
+    }
+    setWorldTransform(doc, id, patch.position, patch.rotation);
+  }
+}
+
+function checkSameParent(doc: Doc, ids: string[]): string | null {
+  const parents = new Set(ids.map((i) => getNode(doc, i).parent));
+  if (parents.size > 1) throw new Error('All bodies must be at the same level (for example, all top-level bodies)');
+  for (const a of ids) for (const b of ids) if (a !== b && isAncestor(doc, a, b)) throw new Error(`${a} contains ${b}`);
+  return [...parents][0] ?? null;
+}
+
+function adoptChildren(doc: Doc, group: GroupNode, ids: string[], parent: string | null): void {
+  const siblings = siblingsOf(doc, parent);
+  const insertAt = Math.min(...ids.map((i) => siblings.indexOf(i)));
+  const groupLocal = localMatrix(group);
+  const inv = groupLocal.clone().invert();
+  for (const id of ids) {
+    const child = getNode(doc, id);
+    const t = decompose(inv.clone().multiply(localMatrix(child)));
+    child.position = t.position;
+    child.rotation = t.rotation;
+    child.parent = group.id;
+  }
+  const remaining = siblings.filter((s) => !ids.includes(s));
+  remaining.splice(insertAt, 0, group.id);
+  siblings.splice(0, siblings.length, ...remaining);
+  group.children = [...ids];
+  group.parent = parent;
+  doc.nodes[group.id] = group;
+}
+
+export function combine(doc: Doc, op: CombineOp, targetId: string, toolIds: string[], name?: string): string {
+  if (!['union', 'subtract', 'intersect'].includes(op)) throw new Error('operation must be union, subtract or intersect');
+  const tools = [...new Set(toolIds)].filter((t) => t !== targetId);
+  if (tools.length === 0) throw new Error('Pick at least one other body to combine with the target');
+  const all = [targetId, ...tools];
+  const parent = checkSameParent(doc, all);
+  const target = getNode(doc, targetId);
+  const id = newId(doc, 'combine');
+  const label = op === 'union' ? 'Joined' : op === 'subtract' ? 'Cut' : 'Intersection';
+  const group: CombineNode = {
+    id, kind: 'combine', op, children: [],
+    name: uniqueName(doc, name?.trim() || (op === 'union' ? `${label} body` : `${target.name} (${label.toLowerCase()})`)),
+    parent, position: [...target.position], rotation: [0, 0, 0], visible: true,
+    material: target.material, color: target.color ?? null,
+  };
+  adoptChildren(doc, group, all, parent);
+  for (const c of all) getNode(doc, c).visible = true;
+  pruneSim(doc);
+  return id;
+}
+
+export function normalizePattern(p: PatternSpec): PatternSpec {
+  const vec = (name: string, v: unknown): Vec3 => {
+    if (!Array.isArray(v) || v.length !== 3 || !v.every((c) => typeof c === 'number' && Number.isFinite(c))) {
+      throw new Error(`${name} must be [x, y, z] numbers`);
+    }
+    return [v[0], v[1], v[2]];
+  };
+  const count = (name: string, v: unknown, min: number) => {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > 200) throw new Error(`${name} must be a whole number from ${min} to 200`);
+    return v;
+  };
+  switch (p.type) {
+    case 'linear': {
+      const out: PatternSpec = { type: 'linear', count: count('count', p.count, 1), step: vec('step', p.step) };
+      if (p.count2 !== undefined && p.count2 !== null && p.count2 > 1) {
+        out.count2 = count('count2', p.count2, 1);
+        out.step2 = vec('step2', p.step2);
+      }
+      if (out.count * (out.count2 ?? 1) < 2) throw new Error('A linear pattern needs at least 2 instances');
+      return out;
+    }
+    case 'circular': {
+      if (!['x', 'y', 'z'].includes(p.axis)) throw new Error('axis must be x, y or z');
+      const angle = p.angle ?? 360;
+      if (typeof angle !== 'number' || angle <= 0 || angle > 360) throw new Error('angle must be greater than 0 and at most 360');
+      return { type: 'circular', count: count('count', p.count, 2), axis: p.axis, angle };
+    }
+    case 'mirror':
+      if (!['xy', 'yz', 'xz'].includes(p.plane)) throw new Error('plane must be xy, yz or xz');
+      return { type: 'mirror', plane: p.plane };
+    default:
+      throw new Error('pattern type must be linear, circular or mirror');
+  }
+}
+
+/** origin is the world point the pattern's axis or mirror plane passes through. */
+export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, origin?: Vec3, name?: string): string {
+  const ids = [...new Set(sourceIds)];
+  if (ids.length === 0) throw new Error('Pick at least one body to pattern');
+  const parent = checkSameParent(doc, ids);
+  const pattern = normalizePattern(spec);
+  const first = getNode(doc, ids[0]);
+  const id = newId(doc, 'pattern');
+  const label = pattern.type === 'linear' ? 'Linear pattern' : pattern.type === 'circular' ? 'Circular pattern' : 'Mirror';
+  let localOrigin: Vec3 = [...first.position];
+  if (origin) {
+    const inv = (parent ? worldMatrix(doc, parent) : new Matrix4()).invert();
+    const v = new Vector3(...origin).applyMatrix4(inv);
+    localOrigin = [cleanNum(v.x), cleanNum(v.y), cleanNum(v.z)];
+  } else if (pattern.type !== 'linear') {
+    localOrigin = [0, 0, 0];
+  }
+  const group: PatternNode = {
+    id, kind: 'pattern', pattern, children: [],
+    name: uniqueName(doc, name?.trim() || `${label} of ${first.name}`),
+    parent, position: localOrigin, rotation: [0, 0, 0], visible: true,
+    material: first.material, color: first.color ?? null,
+  };
+  adoptChildren(doc, group, ids, parent);
+  pruneSim(doc);
+  return id;
+}
+
+/** Matrices (in the pattern's frame) for each instance, including the original. */
+export function patternInstances(spec: PatternSpec): Matrix4[] {
+  const out: Matrix4[] = [];
+  if (spec.type === 'linear') {
+    const c2 = spec.count2 ?? 1;
+    const s2 = spec.step2 ?? [0, 0, 0];
+    for (let j = 0; j < c2; j++) {
+      for (let i = 0; i < spec.count; i++) {
+        out.push(new Matrix4().makeTranslation(
+          spec.step[0] * i + s2[0] * j, spec.step[1] * i + s2[1] * j, spec.step[2] * i + s2[2] * j,
+        ));
+      }
+    }
+  } else if (spec.type === 'circular') {
+    const full = Math.abs(spec.angle - 360) < 1e-9;
+    const step = full ? spec.angle / spec.count : spec.angle / (spec.count - 1);
+    const axis = spec.axis === 'x' ? new Vector3(1, 0, 0) : spec.axis === 'y' ? new Vector3(0, 1, 0) : new Vector3(0, 0, 1);
+    for (let i = 0; i < spec.count; i++) out.push(new Matrix4().makeRotationAxis(axis, step * i * D2R));
+  } else {
+    out.push(new Matrix4());
+    const s = spec.plane === 'yz' ? [-1, 1, 1] : spec.plane === 'xz' ? [1, -1, 1] : [1, 1, -1];
+    out.push(new Matrix4().makeScale(s[0], s[1], s[2]));
+  }
+  return out;
+}
+
+function cloneSubtree(doc: Doc, id: string, parent: string | null, idMap: Map<string, string>): string {
+  const src = getNode(doc, id);
+  const kind = src.kind === 'part' ? src.shape : src.kind;
+  const nid = newId(doc, kind);
+  idMap.set(id, nid);
+  const copy = structuredClone(src) as DocNode;
+  copy.id = nid;
+  copy.parent = parent;
+  doc.nodes[nid] = copy; // reserve the id before cloning children
+  if (isGroup(copy)) copy.children = (src as GroupNode).children.map((c) => cloneSubtree(doc, c, nid, idMap));
+  return nid;
+}
+
+export function duplicate(doc: Doc, id: string, offset: Vec3 = [0, 0, 0], name?: string): string {
+  const src = getNode(doc, id);
+  const nid = cloneSubtree(doc, id, src.parent, new Map());
+  const copy = getNode(doc, nid);
+  copy.name = uniqueName(doc, name?.trim() || src.name);
+  const w = worldTransform(doc, id);
+  const siblings = siblingsOf(doc, src.parent);
+  siblings.splice(siblings.indexOf(id) + 1, 0, nid);
+  setWorldTransform(doc, nid, [w.position[0] + offset[0], w.position[1] + offset[1], w.position[2] + offset[2]], w.rotation);
+  return nid;
+}
+
+/**
+ * Dissolves a group. A combined body releases its inputs; a pattern is
+ * converted into separate copies so the result looks the same.
+ */
+export function ungroup(doc: Doc, id: string): string[] {
+  const g = getNode(doc, id);
+  if (!isGroup(g)) throw new Error(`${g.name} is not a combined body or pattern`);
+  const siblings = siblingsOf(doc, g.parent);
+  const at = siblings.indexOf(id);
+  const gm = localMatrix(g);
+  const released: string[] = [];
+  if (g.kind === 'combine') {
+    for (const c of g.children) {
+      const child = getNode(doc, c);
+      const t = decompose(gm.clone().multiply(localMatrix(child)));
+      child.position = t.position;
+      child.rotation = t.rotation;
+      child.parent = g.parent;
+      released.push(c);
+    }
+  } else {
+    if (g.pattern.type === 'mirror') {
+      throw new Error('A mirror cannot be split into separate parts, because a mirrored copy is not a moved copy. Delete the mirror to keep only the original.');
+    }
+    const instances = patternInstances(g.pattern);
+    // Compute every placement before the originals are moved.
+    const placements = instances.map((inst) => g.children.map((c) => decompose(gm.clone().multiply(inst).multiply(localMatrix(getNode(doc, c))))));
+    instances.forEach((_inst, i) => {
+      g.children.forEach((c, k) => {
+        let nid = c;
+        if (i > 0) {
+          nid = cloneSubtree(doc, c, g.parent, new Map());
+          getNode(doc, nid).name = uniqueName(doc, `${getNode(doc, c).name} (${i + 1})`);
+        }
+        const node = getNode(doc, nid);
+        node.position = placements[i][k].position;
+        node.rotation = placements[i][k].rotation;
+        node.parent = g.parent;
+        released.push(nid);
+      });
+    });
+  }
+  siblings.splice(at, 1, ...released);
+  delete doc.nodes[id];
+  pruneSim(doc);
+  return released;
+}
+
+export function deleteNodes(doc: Doc, ids: string[]): void {
+  const all = new Set<string>();
+  for (const id of ids) {
+    if (!doc.nodes[id]) continue;
+    all.add(id);
+    for (const d of descendants(doc, id)) all.add(d);
+  }
+  for (const id of all) {
+    const n = doc.nodes[id];
+    if (!n) continue;
+    if (n.parent && !all.has(n.parent)) {
+      const p = doc.nodes[n.parent];
+      if (p && isGroup(p)) p.children = p.children.filter((c) => c !== id);
+    }
+  }
+  doc.order = doc.order.filter((o) => !all.has(o));
+  for (const id of all) delete doc.nodes[id];
+  // remove groups that became empty
+  const empty = Object.values(doc.nodes).filter((n) => isGroup(n) && n.children.length === 0).map((n) => n.id);
+  if (empty.length) deleteNodes(doc, empty);
+  pruneSim(doc);
+}
+
+/** Clears the simulation setup if its body is no longer a top-level body. */
+export function pruneSim(doc: Doc): void {
+  if (doc.sim?.body && !doc.order.includes(doc.sim.body)) {
+    doc.sim = { ...doc.sim, body: null, fixed: [], loads: [] };
+  }
+}
+
+/** Bodies that are drawn: top-level and visible. */
+export function visibleBodies(doc: Doc): string[] {
+  return doc.order.filter((id) => doc.nodes[id]?.visible);
+}

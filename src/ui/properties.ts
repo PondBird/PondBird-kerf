@@ -1,0 +1,222 @@
+import type { App } from '../app';
+import type { DocNode, PartNode, ShapeParams, Vec2, Vec3 } from '../core/types';
+import { SHAPE_KEYS, SHAPE_LABEL, getNode, updateNode, worldTransform } from '../core/doc';
+import { MATERIALS, getMaterial } from '../core/materials';
+import { HOLE_SIZES } from '../core/holes';
+import { evalLength, evalNumber, fmt } from '../core/expr';
+import { massProperties } from '../core/analysis';
+import { h } from './dom';
+
+const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
+  width: 'Width', depth: 'Depth', height: 'Height', corner_radius: 'Corner radius', edge_radius: 'Edge radius',
+  diameter: 'Diameter', outer_diameter: 'Outer diameter', inner_diameter: 'Inner diameter',
+  bottom_diameter: 'Bottom diameter', top_diameter: 'Top diameter', major_diameter: 'Ring diameter',
+  minor_diameter: 'Section diameter', length: 'Length', size: 'Size', fit: 'Fit', head: 'Head',
+  module: 'Module', teeth: 'Teeth', thickness: 'Face width', pressure_angle: 'Pressure angle',
+  bore_diameter: 'Bore', points: 'Outline', holes: 'Openings', angle: 'Sweep angle',
+};
+
+const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', pressure_angle: '°', angle: '°', module: 'mm' };
+
+let fieldSeq = 0;
+
+/**
+ * A numeric input that accepts expressions with units ("25.4 * 2", "1in"). Enter or
+ * leaving the field commits; arrow keys step by 1 (Shift ×10, Alt ×0.1).
+ */
+function numberField(key: string, label: string, value: number, unit: string, commit: (v: number) => void, opts: { integer?: boolean; lengths?: boolean } = {}) {
+  const id = `f${++fieldSeq}`;
+  const input = h('input', { id, class: 'num', type: 'text', inputmode: 'decimal', autocomplete: 'off', spellcheck: false, value: fmt(value, 4), dataset: { key } });
+  let committed = fmt(value, 4);
+  const apply = () => {
+    if (input.value.trim() === committed) return;
+    try {
+      let v = opts.lengths === false ? evalNumber(input.value) : evalLength(input.value);
+      if (opts.integer) v = Math.round(v);
+      input.classList.remove('invalid');
+      input.removeAttribute('aria-invalid');
+      committed = fmt(v, 4);
+      commit(v);
+    } catch (e) {
+      input.classList.add('invalid');
+      input.setAttribute('aria-invalid', 'true');
+      input.title = e instanceof Error ? e.message : 'Not a number';
+    }
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); apply(); input.select(); }
+    else if (e.key === 'Escape') { input.value = committed; input.classList.remove('invalid'); input.blur(); }
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const step = (e.shiftKey ? 10 : e.altKey ? 0.1 : 1) * (e.key === 'ArrowUp' ? 1 : -1);
+      let cur: number;
+      try { cur = evalNumber(input.value); } catch { cur = value; }
+      input.value = fmt(cur + step, 4);
+      apply();
+    }
+  });
+  input.addEventListener('blur', apply);
+  return h('div', { class: 'field' }, h('label', { for: id }, label), h('div', { class: 'input-wrap' }, input, unit ? h('span', { class: 'unit' }, unit) : null));
+}
+
+function selectField(key: string, label: string, value: string, options: { value: string; label: string }[], commit: (v: string) => void) {
+  const id = `f${++fieldSeq}`;
+  const sel = h('select', { id, dataset: { key }, onchange: () => commit(sel.value) },
+    options.map((o) => h('option', { value: o.value, selected: o.value === value }, o.label)));
+  return h('div', { class: 'field' }, h('label', { for: id }, label), sel);
+}
+
+function vecFields(key: string, label: string, v: Vec3, unit: string, commit: (v: Vec3) => void) {
+  return h('fieldset', { class: 'vec' }, h('legend', {}, label),
+    (['X', 'Y', 'Z'] as const).map((axis, i) =>
+      numberField(`${key}.${i}`, axis, v[i], unit, (x) => { const next = [...v] as Vec3; next[i] = x; commit(next); }, { lengths: unit === 'mm' })));
+}
+
+function outlineField(key: string, label: string, points: Vec2[], commit: (p: Vec2[]) => void) {
+  const id = `f${++fieldSeq}`;
+  const ta = h('textarea', { id, rows: Math.min(8, points.length + 1), spellcheck: false, dataset: { key } }, points.map((p) => `${fmt(p[0], 3)}, ${fmt(p[1], 3)}`).join('\n'));
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  ta.addEventListener('change', () => {
+    try {
+      const pts = ta.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l, i) => {
+        const parts = l.split(/[,\s]+/).filter(Boolean);
+        if (parts.length !== 2) throw new Error(`Line ${i + 1}: write two numbers, like "10, 5"`);
+        return [evalLength(parts[0]), evalLength(parts[1])] as Vec2;
+      });
+      err.textContent = '';
+      commit(pts);
+    } catch (e) {
+      err.textContent = e instanceof Error ? e.message : String(e);
+    }
+  });
+  return h('div', { class: 'field wide' }, h('label', { for: id }, label), ta, h('div', { class: 'hint' }, 'One "x, y" point per line'), err);
+}
+
+export function createProperties(app: App) {
+  const body = h('div', { class: 'props' });
+  const title = h('h2', {}, 'Properties');
+  const el = h('section', { class: 'panel-section props-section' }, h('header', { class: 'panel-head' }, title), body);
+
+  const edit = (id: string, label: string, patch: Parameters<typeof updateNode>[2]) => {
+    app.tryApply(label, (d) => updateNode(d, id, patch));
+  };
+
+  function partFields(n: PartNode): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    for (const key of SHAPE_KEYS[n.shape]) {
+      const v = n.params[key];
+      const label = PARAM_LABEL[key] ?? key;
+      const set = (val: unknown) => edit(n.id, `Change ${label.toLowerCase()}`, { params: { [key]: val } as ShapeParams });
+      if (key === 'size') out.push(selectField(key, label, String(v), HOLE_SIZES.map((s) => ({ value: s, label: s })), set));
+      else if (key === 'fit') out.push(selectField(key, label, String(v), [
+        { value: 'close', label: 'Close clearance' }, { value: 'normal', label: 'Normal clearance' },
+        { value: 'loose', label: 'Loose clearance' }, { value: 'tap', label: 'Tapped (tap drill)' }], set));
+      else if (key === 'head') out.push(selectField(key, label, String(v), [
+        { value: 'none', label: 'None' }, { value: 'counterbore', label: 'Counterbore' }, { value: 'countersink', label: 'Countersink' }], set));
+      else if (key === 'points') out.push(outlineField(key, n.shape === 'revolve' ? 'Profile (radius, z)' : 'Outline (x, y)', (v as Vec2[]) ?? [], set));
+      else if (key === 'holes') continue;
+      else if (typeof v === 'number') {
+        const unit = UNIT[key] ?? 'mm';
+        out.push(numberField(key, label, v, unit, set, { integer: key === 'teeth', lengths: unit === 'mm' }));
+      }
+    }
+    return out;
+  }
+
+  function info(n: DocNode): HTMLElement | null {
+    if (n.parent) return null;
+    const solid = app.evalResult?.bodies.get(n.id);
+    if (!solid) return null;
+    const mp = massProperties(app.store.doc, n.id, solid);
+    const row = (k: string, v: string) => [h('dt', {}, k), h('dd', {}, v)];
+    return h('dl', { class: 'facts' },
+      row('Mass', `${fmt(mp.mass, mp.mass < 10 ? 2 : 1)} g`),
+      row('Volume', `${fmt(mp.volume / 1000, 2)} cm³`),
+      row('Size', mp.size.map((x) => fmt(x, 2)).join(' × ') + ' mm'),
+      row('Surface', `${fmt(mp.area / 100, 1)} cm²`));
+  }
+
+  function render() {
+    const doc = app.store.doc;
+    const sel = app.store.selection.filter((id) => doc.nodes[id]);
+    const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.key;
+    const hadFocus = body.contains(document.activeElement);
+    body.replaceChildren();
+    if (sel.length === 0) {
+      title.textContent = 'Properties';
+      body.append(h('p', { class: 'muted' }, 'Select a part to edit its size, position and material. Type expressions like 25.4*2 or 1in.'));
+      return;
+    }
+    if (sel.length > 1) {
+      title.textContent = `${sel.length} selected`;
+      body.append(
+        h('p', { class: 'muted' }, `The first one, ${getNode(doc, sel[0]).name}, is the target: Cut removes the others from it.`),
+        h('div', { class: 'btn-row' },
+          h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('union') }, 'Join'),
+          h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('subtract') }, 'Cut'),
+          h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('intersect') }, 'Intersect')));
+      return;
+    }
+    const n = getNode(doc, sel[0]);
+    title.textContent = n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : 'Pattern';
+    const nameId = `f${++fieldSeq}`;
+    const name = h('input', { id: nameId, type: 'text', value: n.name, dataset: { key: 'name' }, autocomplete: 'off' });
+    const commitName = () => { if (name.value.trim() && name.value !== n.name) edit(n.id, 'Rename', { name: name.value }); };
+    name.addEventListener('change', commitName);
+    name.addEventListener('keydown', (e) => { if (e.key === 'Enter') name.blur(); });
+    body.append(h('div', { class: 'field wide' }, h('label', { for: nameId }, 'Name'), name));
+
+    if (n.kind === 'part') body.append(h('div', { class: 'grid2' }, partFields(n)));
+    if (n.kind === 'combine') {
+      body.append(selectField('op', 'Operation', n.op, [
+        { value: 'union', label: 'Join' }, { value: 'subtract', label: 'Cut' }, { value: 'intersect', label: 'Intersect' }],
+      (v) => edit(n.id, 'Change operation', { op: v as 'union' })));
+      body.append(h('p', { class: 'muted small' }, `Target: ${getNode(doc, n.children[0]).name}. Select an input in the parts list to edit it.`));
+    }
+    if (n.kind === 'pattern') {
+      const p = n.pattern;
+      const grid = h('div', { class: 'grid2' });
+      if (p.type === 'linear') {
+        grid.append(numberField('count', 'Count', p.count, '', (v) => edit(n.id, 'Edit pattern', { pattern: { count: v } }), { integer: true, lengths: false }));
+        grid.append(numberField('count2', 'Rows', p.count2 ?? 1, '', (v) => edit(n.id, 'Edit pattern', { pattern: { count2: v, step2: p.step2 ?? [0, 20, 0] } }), { integer: true, lengths: false }));
+        body.append(grid, vecFields('step', 'Spacing', p.step, 'mm', (v) => edit(n.id, 'Edit pattern', { pattern: { step: v } })));
+        if ((p.count2 ?? 1) > 1) body.append(vecFields('step2', 'Row spacing', p.step2 ?? [0, 20, 0], 'mm', (v) => edit(n.id, 'Edit pattern', { pattern: { step2: v } })));
+      } else if (p.type === 'circular') {
+        grid.append(numberField('count', 'Count', p.count, '', (v) => edit(n.id, 'Edit pattern', { pattern: { count: v } }), { integer: true, lengths: false }));
+        grid.append(numberField('angle', 'Sweep', p.angle, '°', (v) => edit(n.id, 'Edit pattern', { pattern: { angle: v } }), { lengths: false }));
+        grid.append(selectField('axis', 'Axis', p.axis, [{ value: 'x', label: 'X' }, { value: 'y', label: 'Y' }, { value: 'z', label: 'Z' }], (v) => edit(n.id, 'Edit pattern', { pattern: { axis: v as 'z' } })));
+        body.append(grid);
+      } else {
+        grid.append(selectField('plane', 'Mirror plane', p.plane, [{ value: 'yz', label: 'YZ (left/right)' }, { value: 'xz', label: 'XZ (front/back)' }, { value: 'xy', label: 'XY (top/bottom)' }], (v) => edit(n.id, 'Edit pattern', { pattern: { plane: v as 'yz' } })));
+        body.append(grid);
+      }
+    }
+
+    const t = worldTransform(doc, n.id);
+    body.append(
+      vecFields('pos', 'Position', t.position, 'mm', (v) => edit(n.id, 'Move', { position: v })),
+      vecFields('rot', 'Rotation', t.rotation, '°', (v) => edit(n.id, 'Rotate', { rotation: v })));
+
+    if (!n.parent && !(n.kind === 'part' && n.shape === 'hole')) {
+      const groups = [...new Set(MATERIALS.map((m) => m.group))];
+      const id = `f${++fieldSeq}`;
+      const sel2 = h('select', { id, dataset: { key: 'material' }, onchange: () => edit(n.id, 'Change material', { material: sel2.value }) },
+        groups.map((g) => h('optgroup', { label: g }, MATERIALS.filter((m) => m.group === g).map((m) => h('option', { value: m.id, selected: m.id === n.material }, m.name)))));
+      const m = getMaterial(n.material);
+      body.append(h('div', { class: 'field wide' }, h('label', { for: id }, 'Material'), sel2,
+        h('div', { class: 'hint' }, `${m.density} g/cm³, E ${m.E} GPa, yield ${m.yield} MPa`)));
+    }
+    const facts = info(n);
+    if (facts) body.append(facts);
+    const err = app.evalResult?.errors.get(n.id);
+    if (err) body.append(h('p', { class: 'error-note', role: 'alert' }, err));
+
+    if (hadFocus && focusKey) {
+      const again = body.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`);
+      again?.focus();
+      if (again instanceof HTMLInputElement) again.select();
+    }
+  }
+
+  return { el, render, isEditing: () => body.contains(document.activeElement) };
+}

@@ -1,0 +1,1081 @@
+import {
+  AmbientLight, Box3, BufferGeometry, Color, DirectionalLight, EdgesGeometry, Float32BufferAttribute, Group, HemisphereLight,
+  LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
+  OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
+  SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
+  CylinderGeometry, ConeGeometry, Quaternion,
+} from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import type { Store } from '../core/store';
+import type { EvalResult, GeometryEngine } from '../core/kernel';
+import type { DocNode, Vec3 } from '../core/types';
+import { getMaterial } from '../core/materials';
+import { worldMatrix, worldTransform, setWorldTransform, getNode } from '../core/doc';
+import { toBufferGeometry } from '../core/analysis';
+import { fmt } from '../core/expr';
+import type { SimSetup } from '../core/types';
+import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
+import { colormap, sampleField, type SimResult } from '../sim/run';
+import { subdivide } from './subdivide';
+
+export type ViewName = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'right' | 'left';
+export type GizmoMode = 'translate' | 'rotate' | null;
+
+export const COLORS = {
+  ink: new Color('#1b2a44'),
+  dykem: new Color('#1f6fff'),
+  dykemSoft: new Color('#7aa7ff'),
+  cut: new Color('#d93a3a'),
+  fixed: new Color('#0f9d84'),
+  load: new Color('#f0741a'),
+  gridMinor: new Color('#c9ced2'),
+  gridMajor: new Color('#a7afb6'),
+  axisX: new Color('#c2352b'),
+  axisY: new Color('#2f8a4a'),
+};
+
+const VIEW_DIRS: Record<ViewName, Vec3> = {
+  iso: [1, -1.15, 0.85],
+  top: [0, -0.0001, 1],
+  bottom: [0, 0.0001, -1],
+  front: [0, -1, 0],
+  back: [0, 1, 0],
+  right: [1, 0, 0],
+  left: [-1, 0, 0],
+};
+
+interface BodyObj {
+  group: Group;
+  mesh: Mesh;
+  edges: LineSegments;
+  key: string;
+  isCutter: boolean;
+}
+
+interface GeoEntry { geometry: BufferGeometry; edges: BufferGeometry; used: boolean }
+
+const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+export class Viewport {
+  readonly renderer: WebGLRenderer;
+  readonly scene = new Scene();
+  private persp = new PerspectiveCamera(35, 1, 0.5, 200000);
+  private ortho = new OrthographicCamera(-1, 1, 1, -1, -100000, 100000);
+  camera: PerspectiveCamera | OrthographicCamera = this.persp;
+  readonly controls: OrbitControls;
+  private gizmo: TransformControls;
+  private gizmoProxy = new Object3D();
+  private gizmoTarget: string | null = null;
+  private gizmoStart = new Matrix4();
+  gizmoMode: GizmoMode = 'translate';
+  private labels: CSS2DRenderer;
+  private bodies = new Map<string, BodyObj>();
+  private geoCache = new Map<string, GeoEntry>();
+  private ghost: Group | null = null;
+  private dims = new Group();
+  private measureGroup = new Group();
+  private highlightGroup = new Group();
+  private world = new Group();
+  private ground: Mesh;
+  private sun: DirectionalLight;
+  private raycaster = new Raycaster();
+  private needsRender = true;
+  private hovered: string | null = null;
+  private pointerDown: { x: number; y: number; t: number } | null = null;
+  private tween: { from: [Vector3, Vector3, Vector3]; to: [Vector3, Vector3, Vector3]; t0: number; ms: number } | null = null;
+  private minorGrid!: LineSegments;
+  private majorGrid!: LineSegments;
+  private axesTriad: SVGSVGElement;
+  measuring = false;
+  private measurePts: Vector3[] = [];
+  onMeasure?: (text: string | null) => void;
+  onHover?: (id: string | null) => void;
+  snap = { move: 1, angle: 15 };
+  private cutterMat = new MeshStandardMaterial({ color: COLORS.cut, transparent: true, opacity: 0.28, depthWrite: false, roughness: 0.6 });
+
+  constructor(private container: HTMLElement, private store: Store, private engine: GeometryEngine) {
+    this.renderer = new WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: false });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.toneMapping = NeutralToneMapping;
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = PCFShadowMap;
+    this.renderer.domElement.className = 'viewport-canvas';
+    container.append(this.renderer.domElement);
+
+    this.labels = new CSS2DRenderer();
+    this.labels.domElement.className = 'viewport-labels';
+    container.append(this.labels.domElement);
+
+    for (const cam of [this.persp, this.ortho]) cam.up.set(0, 0, 1);
+    this.persp.position.set(160, -190, 140);
+
+    const pmrem = new PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.55;
+    this.scene.add(new HemisphereLight(0xffffff, 0x9aa3aa, 0.9));
+    this.scene.add(new AmbientLight(0xffffff, 0.15));
+    this.sun = new DirectionalLight(0xffffff, 1.6);
+    this.sun.position.set(120, -160, 300);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.bias = -0.0004;
+    this.sun.shadow.radius = 4;
+    this.scene.add(this.sun, this.sun.target);
+    const fill = new DirectionalLight(0xdfe6ff, 0.5);
+    fill.position.set(-200, 150, 80);
+    this.scene.add(fill);
+
+    this.ground = new Mesh(new PlaneGeometry(1, 1), new ShadowMaterial({ opacity: 0.14 }));
+    this.ground.receiveShadow = true;
+    this.scene.add(this.ground);
+
+    this.buildGrid(400);
+    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.12;
+    this.controls.screenSpacePanning = true;
+    this.controls.addEventListener('change', () => this.invalidate());
+
+    this.gizmo = new TransformControls(this.camera, this.renderer.domElement);
+    this.gizmo.setSize(0.85);
+    this.scene.add(this.gizmo.getHelper());
+    this.scene.add(this.gizmoProxy);
+    this.gizmo.addEventListener('dragging-changed', (e: any) => {
+      this.controls.enabled = !e.value;
+      if (e.value) this.gizmoStart.copy(this.gizmoProxy.matrixWorld);
+      else this.commitGizmo();
+    });
+    this.gizmo.addEventListener('objectChange', () => this.previewGizmo());
+    this.gizmo.addEventListener('change', () => this.invalidate());
+    this.applySnap();
+
+    this.axesTriad = this.buildTriad();
+    container.append(this.axesTriad);
+
+    const el = this.renderer.domElement;
+    el.addEventListener('pointerdown', (e) => { this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() }; });
+    el.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    el.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    el.addEventListener('pointerleave', () => this.setHover(null));
+    el.addEventListener('dblclick', () => this.fitSelection());
+
+    new ResizeObserver(() => this.resize()).observe(container);
+    this.resize();
+    this.setView('iso', false);
+    this.loop();
+  }
+
+  // ---------------------------------------------------------------- scene sync
+
+  private buildGrid(size: number) {
+    const make = (step: number, color: Color, opacity: number) => {
+      const pts: number[] = [];
+      for (let v = -size; v <= size + 1e-9; v += step) {
+        if (Math.abs(v) < 1e-9) continue; // axes drawn separately
+        pts.push(-size, v, 0, size, v, 0, v, -size, 0, v, size, 0);
+      }
+      const g = new BufferGeometry();
+      g.setAttribute('position', new Float32BufferAttribute(pts, 3));
+      const l = new LineSegments(g, new LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+      l.renderOrder = -2;
+      return l;
+    };
+    this.minorGrid = make(5, COLORS.gridMinor, 0.7);
+    this.majorGrid = make(50, COLORS.gridMajor, 0.9);
+    const axes = new BufferGeometry();
+    axes.setAttribute('position', new Float32BufferAttribute([-size, 0, 0, size, 0, 0, 0, -size, 0, 0, size, 0], 3));
+    axes.setAttribute('color', new Float32BufferAttribute([...COLORS.axisX.toArray(), ...COLORS.axisX.toArray(), ...COLORS.axisY.toArray(), ...COLORS.axisY.toArray()], 3));
+    const axisLines = new LineSegments(axes, new LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55, depthWrite: false }));
+    axisLines.renderOrder = -1;
+    this.scene.add(this.minorGrid, this.majorGrid, axisLines);
+  }
+
+  private geometryFor(key: string, solid: import('manifold-3d').Manifold): GeoEntry {
+    let e = this.geoCache.get(key);
+    if (!e) {
+      const geometry = toBufferGeometry(solid);
+      const edges = new EdgesGeometry(geometry, 24);
+      e = { geometry, edges, used: true };
+      this.geoCache.set(key, e);
+    }
+    e.used = true;
+    return e;
+  }
+
+  private bodyMaterial(n: DocNode): MeshStandardMaterial {
+    const m = getMaterial(n.material);
+    return new MeshStandardMaterial({
+      color: new Color(n.color ?? m.color),
+      metalness: m.metalness,
+      roughness: m.roughness,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+  }
+
+  /** Rebuilds what is drawn from an evaluation result. */
+  sync(result: EvalResult) {
+    const doc = this.store.doc;
+    for (const e of this.geoCache.values()) e.used = false;
+    const seen = new Set<string>();
+    for (const id of doc.order) {
+      const n = doc.nodes[id];
+      const solid = result.bodies.get(id);
+      if (!n || !solid) continue;
+      seen.add(id);
+      const key = result.keys.get(id)!;
+      const geo = this.geometryFor(key, solid);
+      const isCutter = n.kind === 'part' && n.shape === 'hole';
+      let b = this.bodies.get(id);
+      if (!b) {
+        const group = new Group();
+        const mesh = new Mesh(geo.geometry, isCutter ? this.cutterMat : this.bodyMaterial(n));
+        mesh.castShadow = !isCutter;
+        mesh.userData.id = id;
+        const edges = new LineSegments(geo.edges, new LineBasicMaterial({ color: isCutter ? COLORS.cut : COLORS.ink, transparent: true, opacity: 0.9 }));
+        group.add(mesh, edges);
+        this.world.add(group);
+        b = { group, mesh, edges, key, isCutter };
+        this.bodies.set(id, b);
+      } else {
+        b.mesh.geometry = geo.geometry;
+        b.edges.geometry = geo.edges;
+        b.key = key;
+        if (isCutter !== b.isCutter) {
+          b.isCutter = isCutter;
+          if (b.mesh.material !== this.cutterMat) (b.mesh.material as Material).dispose();
+          b.mesh.material = isCutter ? this.cutterMat : this.bodyMaterial(n);
+          b.mesh.castShadow = !isCutter;
+        } else if (!isCutter) {
+          const mat = b.mesh.material as MeshStandardMaterial;
+          const m = getMaterial(n.material);
+          mat.color.set(n.color ?? m.color);
+          mat.metalness = m.metalness;
+          mat.roughness = m.roughness;
+        }
+      }
+      b.group.visible = n.visible;
+      this.placeGroup(b.group, n);
+    }
+    for (const [id, b] of this.bodies) {
+      if (seen.has(id)) continue;
+      this.world.remove(b.group);
+      if (b.mesh.material !== this.cutterMat) (b.mesh.material as Material).dispose();
+      (b.edges.material as Material).dispose();
+      this.bodies.delete(id);
+    }
+    for (const [k, e] of this.geoCache) {
+      if (!e.used) {
+        e.geometry.dispose();
+        e.edges.dispose();
+        this.geoCache.delete(k);
+      }
+    }
+    this.updateGround();
+    this.refreshSelection();
+  }
+
+  private placeGroup(g: Object3D, n: DocNode) {
+    g.position.set(...n.position);
+    g.rotation.set(n.rotation[0] * MathUtils.DEG2RAD, n.rotation[1] * MathUtils.DEG2RAD, n.rotation[2] * MathUtils.DEG2RAD, 'XYZ');
+    g.updateMatrixWorld(true);
+  }
+
+  private updateGround() {
+    const box = this.sceneBounds();
+    const size = box.isEmpty() ? 200 : Math.max(200, box.getSize(new Vector3()).length() * 3);
+    const c = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
+    const z = box.isEmpty() ? 0 : Math.min(0, box.min.z);
+    this.ground.scale.set(size, size, 1);
+    this.ground.position.set(c.x, c.y, z - 0.02);
+    const s = this.sun.shadow.camera as OrthographicCamera;
+    const half = size / 3;
+    s.left = -half; s.right = half; s.top = half; s.bottom = -half;
+    s.near = 1; s.far = 4000;
+    this.sun.target.position.copy(c);
+    this.sun.position.copy(c).add(new Vector3(120, -160, 300).normalize().multiplyScalar(Math.max(400, size)));
+    s.updateProjectionMatrix();
+    this.invalidate();
+  }
+
+  /** Bounds of all visible bodies. */
+  sceneBounds(ids?: string[]): Box3 {
+    const box = new Box3();
+    for (const [id, b] of this.bodies) {
+      if (!b.group.visible || (ids && !ids.includes(id))) continue;
+      box.expandByObject(b.mesh, true);
+    }
+    return box;
+  }
+
+  // ---------------------------------------------------------------- selection
+
+  refreshSelection() {
+    const doc = this.store.doc;
+    const sel = this.store.selection;
+    for (const [id, b] of this.bodies) {
+      const selected = sel.includes(id);
+      const mat = b.edges.material as LineBasicMaterial;
+      mat.color.copy(b.isCutter ? COLORS.cut : selected ? COLORS.dykem : this.hovered === id ? COLORS.dykemSoft : COLORS.ink);
+      mat.opacity = selected || this.hovered === id ? 1 : 0.85;
+      if (!b.isCutter) {
+        const m = b.mesh.material as MeshStandardMaterial;
+        m.emissive.copy(selected ? COLORS.dykem : COLORS.ink);
+        m.emissiveIntensity = selected ? 0.16 : 0;
+      } else {
+        this.cutterMat.opacity = 0.28;
+      }
+    }
+    // ghost for a selected nested node
+    if (this.ghost) {
+      this.scene.remove(this.ghost);
+      this.ghost.traverse((o) => { if ((o as Mesh).material) ((o as Mesh).material as Material).dispose(); });
+      this.ghost.userData.dispose?.();
+      this.ghost = null;
+    }
+    const single = sel.length === 1 ? doc.nodes[sel[0]] : null;
+    if (single && single.parent) {
+      const solid = this.engine.localSolid(doc, single.id);
+      if (solid) {
+        const parent = getNode(doc, single.parent);
+        const isTool = parent.kind === 'combine' && parent.op === 'subtract' && parent.children[0] !== single.id;
+        const color = isTool ? COLORS.cut : COLORS.dykem;
+        const geometry = toBufferGeometry(solid);
+        const g = new Group();
+        const mesh = new Mesh(geometry, new MeshBasicMaterial({ color, transparent: true, opacity: 0.16, depthWrite: false }));
+        const edges = new LineSegments(new EdgesGeometry(geometry, 24), new LineBasicMaterial({ color, transparent: true, opacity: 0.95, depthTest: false }));
+        edges.renderOrder = 5;
+        g.add(mesh, edges);
+        g.matrixAutoUpdate = false;
+        g.matrix.copy(worldMatrix(doc, single.id));
+        g.matrixWorldNeedsUpdate = true;
+        g.userData.dispose = () => { geometry.dispose(); edges.geometry.dispose(); };
+        this.ghost = g;
+        this.scene.add(g);
+      }
+    }
+    this.applySimLook();
+    this.attachGizmo();
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  private attachGizmo() {
+    const doc = this.store.doc;
+    const sel = this.store.selection;
+    const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
+    if (!id || !this.gizmoMode || this.measuring || this.simMode) {
+      this.gizmo.detach();
+      this.gizmoTarget = null;
+      return;
+    }
+    const t = worldTransform(doc, id);
+    this.gizmoProxy.position.set(...t.position);
+    this.gizmoProxy.rotation.set(t.rotation[0] * MathUtils.DEG2RAD, t.rotation[1] * MathUtils.DEG2RAD, t.rotation[2] * MathUtils.DEG2RAD, 'XYZ');
+    this.gizmoProxy.updateMatrixWorld(true);
+    this.gizmoTarget = id;
+    this.gizmo.setMode(this.gizmoMode);
+    this.gizmo.setSpace(this.gizmoMode === 'rotate' ? 'local' : 'world');
+    this.gizmo.attach(this.gizmoProxy);
+  }
+
+  private previewGizmo() {
+    const id = this.gizmoTarget;
+    if (!id) return;
+    this.gizmoProxy.updateMatrixWorld(true);
+    const n = this.store.doc.nodes[id];
+    if (!n) return;
+    if (!n.parent) {
+      const b = this.bodies.get(id);
+      if (b) {
+        b.group.position.copy(this.gizmoProxy.position);
+        b.group.quaternion.copy(this.gizmoProxy.quaternion);
+        b.group.updateMatrixWorld(true);
+      }
+    } else if (this.ghost) {
+      this.ghost.matrix.copy(this.gizmoProxy.matrixWorld);
+      this.ghost.matrixWorldNeedsUpdate = true;
+    }
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  private commitGizmo() {
+    const id = this.gizmoTarget;
+    if (!id) return;
+    if (this.gizmoProxy.matrixWorld.equals(this.gizmoStart)) return;
+    const p = this.gizmoProxy.position;
+    const e = new Euler().setFromQuaternion(this.gizmoProxy.quaternion, 'XYZ');
+    const r = (v: number) => Number(v.toFixed(4));
+    const position: Vec3 = [r(p.x), r(p.y), r(p.z)];
+    const rotation: Vec3 = [r(e.x * MathUtils.RAD2DEG), r(e.y * MathUtils.RAD2DEG), r(e.z * MathUtils.RAD2DEG)];
+    this.store.apply(this.gizmoMode === 'rotate' ? 'Rotate' : 'Move', (d) => setWorldTransform(d, id, position, rotation));
+  }
+
+  setGizmoMode(mode: GizmoMode) {
+    this.gizmoMode = mode;
+    this.attachGizmo();
+    this.invalidate();
+  }
+
+  applySnap() {
+    this.gizmo.setTranslationSnap(this.snap.move > 0 ? this.snap.move : null);
+    this.gizmo.setRotationSnap(this.snap.angle > 0 ? this.snap.angle * MathUtils.DEG2RAD : null);
+  }
+
+  // ---------------------------------------------------------------- dimensions
+
+  private clearGroup(g: Group) {
+    for (const c of [...g.children]) {
+      g.remove(c);
+      if (c instanceof CSS2DObject) c.element.remove();
+      const anyC = c as any;
+      anyC.geometry?.dispose?.();
+      anyC.material?.dispose?.();
+    }
+  }
+
+  private updateDimensions() {
+    this.clearGroup(this.dims);
+    const sel = this.store.selection;
+    if (sel.length !== 1 || this.measuring || this.simMode) return;
+    let box = new Box3();
+    const b = this.bodies.get(sel[0]);
+    if (b && b.group.visible) box.expandByObject(b.mesh, true);
+    else if (this.ghost) box = new Box3().expandByObject(this.ghost.children[0], true);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new Vector3());
+    const off = Math.max(size.x, size.y, size.z) * 0.12 + 4;
+    const ext = off * 0.35;
+    const arrow = MathUtils.clamp(Math.max(size.x, size.y, size.z) * 0.035, 0.8, 4);
+    const pts: number[] = [];
+    const line = (a: Vector3, c: Vector3) => pts.push(a.x, a.y, a.z, c.x, c.y, c.z);
+    const dim = (a: Vector3, c: Vector3, perp: Vector3, extFrom: [Vector3, Vector3], value: number) => {
+      // extension lines
+      line(extFrom[0], a.clone().addScaledVector(perp, ext));
+      line(extFrom[1], c.clone().addScaledVector(perp, ext));
+      // dimension line + arrowheads
+      line(a, c);
+      const d = c.clone().sub(a).normalize();
+      for (const [p, s] of [[a, 1], [c, -1]] as [Vector3, number][]) {
+        line(p, p.clone().addScaledVector(d, arrow * s).addScaledVector(perp, arrow * 0.32));
+        line(p, p.clone().addScaledVector(d, arrow * s).addScaledVector(perp, -arrow * 0.32));
+      }
+      const el = document.createElement('div');
+      el.className = 'dim-label';
+      el.textContent = fmt(value, 2);
+      const label = new CSS2DObject(el);
+      label.position.copy(a).add(c).multiplyScalar(0.5);
+      this.dims.add(label);
+    };
+    const { min, max } = box;
+    const negY = new Vector3(0, -1, 0), posX = new Vector3(1, 0, 0);
+    // X along the front bottom edge
+    dim(new Vector3(min.x, min.y - off, min.z), new Vector3(max.x, min.y - off, min.z), negY,
+      [new Vector3(min.x, min.y, min.z), new Vector3(max.x, min.y, min.z)], size.x);
+    // Y along the right bottom edge
+    dim(new Vector3(max.x + off, min.y, min.z), new Vector3(max.x + off, max.y, min.z), posX,
+      [new Vector3(max.x, min.y, min.z), new Vector3(max.x, max.y, min.z)], size.y);
+    // Z up the front right corner
+    const diag = new Vector3(1, -1, 0).normalize();
+    dim(new Vector3(max.x, min.y, min.z).addScaledVector(diag, off), new Vector3(max.x, min.y, max.z).addScaledVector(diag, off), diag,
+      [new Vector3(max.x, min.y, min.z), new Vector3(max.x, min.y, max.z)], size.z);
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(pts, 3));
+    const lines = new LineSegments(g, new LineBasicMaterial({ color: COLORS.dykem, transparent: true, opacity: 0.9, depthTest: false }));
+    lines.renderOrder = 10;
+    this.dims.add(lines);
+  }
+
+  // ---------------------------------------------------------------- measure
+
+  setMeasuring(on: boolean) {
+    this.measuring = on;
+    this.measurePts = [];
+    this.clearGroup(this.measureGroup);
+    this.onMeasure?.(on ? 'Click a point on a part' : null);
+    this.renderer.domElement.style.cursor = on ? 'crosshair' : '';
+    this.attachGizmo();
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  private pickPoint(e: PointerEvent): Vector3 | null {
+    const hit = this.raycast(e)[0];
+    if (!hit) return null;
+    const p = hit.point.clone();
+    // snap to the nearest corner of the hit triangle when the pointer is close to it
+    const mesh = hit.object as Mesh;
+    const pos = (mesh.geometry as BufferGeometry).getAttribute('position');
+    if (hit.face) {
+      let best: Vector3 | null = null;
+      let bestD = 9; // px
+      for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
+        const v = new Vector3().fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+        const d = this.toScreen(v).distanceTo(new Vector2(e.offsetX, e.offsetY));
+        if (d < bestD) { bestD = d; best = v; }
+      }
+      if (best) return best;
+    }
+    return p;
+  }
+
+  private onMeasureClick(e: PointerEvent) {
+    const p = this.pickPoint(e);
+    if (!p) return;
+    if (this.measurePts.length >= 2) {
+      this.measurePts = [];
+      this.clearGroup(this.measureGroup);
+    }
+    this.measurePts.push(p);
+    const size = this.worldPerPixel(p) * 5;
+    const dot = new Mesh(new SphereGeometry(1, 16, 12), new MeshBasicMaterial({ color: COLORS.dykem, depthTest: false }));
+    dot.scale.setScalar(size);
+    dot.position.copy(p);
+    dot.renderOrder = 12;
+    this.measureGroup.add(dot);
+    if (this.measurePts.length === 2) {
+      const [a, b] = this.measurePts;
+      const g = new BufferGeometry().setFromPoints([a, b]);
+      const l = new LineSegments(g, new LineBasicMaterial({ color: COLORS.dykem, depthTest: false }));
+      l.renderOrder = 11;
+      this.measureGroup.add(l);
+      const d = b.clone().sub(a);
+      const el = document.createElement('div');
+      el.className = 'dim-label measure';
+      el.textContent = `${fmt(d.length(), 3)} mm`;
+      const label = new CSS2DObject(el);
+      label.position.copy(a).add(b).multiplyScalar(0.5);
+      this.measureGroup.add(label);
+      this.onMeasure?.(`Distance ${fmt(d.length(), 3)} mm   ΔX ${fmt(Math.abs(d.x), 3)}   ΔY ${fmt(Math.abs(d.y), 3)}   ΔZ ${fmt(Math.abs(d.z), 3)}`);
+    } else {
+      this.onMeasure?.(`Point at (${fmt(p.x)}, ${fmt(p.y)}, ${fmt(p.z)}). Click a second point.`);
+    }
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- interference highlight
+
+  showHighlights(solids: { geometry: BufferGeometry }[]) {
+    this.clearGroup(this.highlightGroup);
+    for (const s of solids) {
+      const m = new Mesh(s.geometry, new MeshBasicMaterial({ color: COLORS.cut, transparent: true, opacity: 0.65, depthTest: false }));
+      m.renderOrder = 8;
+      this.highlightGroup.add(m);
+    }
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- picking
+
+  private ndc(e: { offsetX: number; offsetY: number }): Vector2 {
+    const r = this.renderer.domElement;
+    return new Vector2((e.offsetX / r.clientWidth) * 2 - 1, -(e.offsetY / r.clientHeight) * 2 + 1);
+  }
+
+  private raycast(e: { offsetX: number; offsetY: number }) {
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    const meshes = [...this.bodies.entries()]
+      .filter(([id, b]) => b.group.visible && (!this.facePick || id === this.simBody))
+      .map(([id, b]) => (this.result?.id === id ? this.result.mesh : b.mesh));
+    return this.raycaster.intersectObjects(meshes, false);
+  }
+
+  private onPointerUp(e: PointerEvent) {
+    const down = this.pointerDown;
+    this.pointerDown = null;
+    if (!down || e.button !== 0) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return; // it was a drag
+    if ((this.gizmo as any).dragging || (this.gizmo as any).axis) return;
+    if (this.measuring) return this.onMeasureClick(e);
+    if (this.facePick) {
+      const face = this.faceUnder(e);
+      if (face && this.simBody) this.onFacePick?.(this.facePick, face);
+      return;
+    }
+    const hit = this.raycast(e)[0];
+    const id = hit ? (hit.object.userData.id as string) : null;
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      if (id) this.store.toggleSelect(id);
+    } else {
+      this.store.select(id ? [id] : []);
+    }
+  }
+
+  private lastMove = 0;
+  private onPointerMove(e: PointerEvent) {
+    if (this.pointerDown || (this.gizmo as any).dragging) return;
+    const now = performance.now();
+    if (now - this.lastMove < 40) return;
+    this.lastMove = now;
+    if (this.facePick) {
+      this.showHoverFace(this.faceUnder(e));
+      return;
+    }
+    const hit = this.raycast(e)[0];
+    this.setHover(hit ? (hit.object.userData.id as string) : null);
+  }
+
+  private setHover(id: string | null) {
+    if (this.hovered === id) return;
+    this.hovered = id;
+    if (!this.measuring) this.renderer.domElement.style.cursor = id ? 'pointer' : '';
+    this.onHover?.(id);
+    for (const [bid, b] of this.bodies) {
+      if (b.isCutter || this.store.selection.includes(bid)) continue;
+      const mat = b.edges.material as LineBasicMaterial;
+      mat.color.copy(bid === id ? COLORS.dykemSoft : COLORS.ink);
+    }
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- simulation
+
+  private simMode = false;
+  private simBody: string | null = null;
+  private simGroup = new Group();
+  private hoverFace: Mesh | null = null;
+  private faceCache = new Map<string, PlanarFace[]>();
+  private result: { id: string; mesh: Mesh; source: SimResult; scale: number } | null = null;
+  facePick: 'fixed' | 'load' | null = null;
+  onFacePick?: (kind: 'fixed' | 'load', face: PlanarFace) => void;
+
+  /** Flat faces of a top-level body in its local frame, cached by geometry. */
+  facesOf(id: string): PlanarFace[] {
+    const b = this.bodies.get(id);
+    const solid = this.engine.localSolid(this.store.doc, id);
+    if (!b || !solid) return [];
+    let faces = this.faceCache.get(b.key);
+    if (!faces) {
+      faces = planarFaces(solid);
+      if (this.faceCache.size > 8) this.faceCache.clear();
+      this.faceCache.set(b.key, faces);
+    }
+    return faces;
+  }
+
+  /** Simulation workspace: hides dimensions and the move gizmo and fades other bodies. */
+  setSimMode(on: boolean, body: string | null) {
+    this.simMode = on;
+    this.simBody = on ? body : null;
+    if (!on) this.setFacePick(null);
+    if (!this.simGroup.parent) this.scene.add(this.simGroup);
+    this.refreshSelection();
+  }
+
+  setFacePick(kind: 'fixed' | 'load' | null) {
+    this.facePick = kind;
+    this.showHoverFace(null);
+    this.renderer.domElement.style.cursor = kind ? 'crosshair' : '';
+    this.invalidate();
+  }
+
+  private applySimLook() {
+    for (const [id, b] of this.bodies) {
+      if (b.isCutter) continue;
+      const dim = this.simMode && this.simBody !== null && id !== this.simBody;
+      const m = b.mesh.material as MeshStandardMaterial;
+      if (m.transparent !== dim) {
+        m.transparent = dim;
+        m.depthWrite = !dim;
+        m.needsUpdate = true;
+      }
+      m.opacity = dim ? 0.18 : 1;
+      if (dim) (b.edges.material as LineBasicMaterial).opacity = 0.18;
+      b.mesh.castShadow = !dim;
+      if (this.simMode) m.emissiveIntensity = 0;
+    }
+  }
+
+  private faceUnder(e: { offsetX: number; offsetY: number }): PlanarFace | null {
+    if (!this.simBody) return null;
+    const hit = this.raycast(e)[0];
+    const b = this.bodies.get(this.simBody);
+    if (!hit || !hit.face || !b) return null;
+    const inv = b.group.matrixWorld.clone().invert();
+    const local = hit.point.clone().applyMatrix4(inv);
+    return faceAt(this.facesOf(this.simBody), local, hit.face.normal) ?? null;
+  }
+
+  private faceMesh(face: PlanarFace, color: Color, opacity: number): Mesh {
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(face.tris, 3));
+    const m = new Mesh(g, new MeshBasicMaterial({
+      color, transparent: true, opacity, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    }));
+    m.renderOrder = 3;
+    return m;
+  }
+
+  private showHoverFace(face: PlanarFace | null) {
+    if (this.hoverFace) {
+      this.hoverFace.removeFromParent();
+      this.hoverFace.geometry.dispose();
+      (this.hoverFace.material as Material).dispose();
+      this.hoverFace = null;
+    }
+    const b = this.simBody ? this.bodies.get(this.simBody) : null;
+    if (face && b && this.facePick) {
+      this.hoverFace = this.faceMesh(face, this.facePick === 'fixed' ? COLORS.fixed : COLORS.load, 0.35);
+      b.group.add(this.hoverFace);
+    }
+    this.invalidate();
+  }
+
+  /** Draws fixed faces and load arrows for the setup. */
+  showSimSetup(setup: SimSetup | null, opts: { tint: boolean } = { tint: true }) {
+    this.clearGroup(this.simGroup);
+    this.simGroup.matrixAutoUpdate = false;
+    if (!setup?.body || !this.simMode) return this.invalidate();
+    const b = this.bodies.get(setup.body);
+    if (!b) return this.invalidate();
+    b.group.updateMatrixWorld(true);
+    this.simGroup.matrix.copy(b.group.matrixWorld);
+    this.simGroup.matrixWorldNeedsUpdate = true;
+    const faces = this.facesOf(setup.body);
+    const size = new Box3().setFromObject(b.mesh).getSize(new Vector3()).length();
+    const toLocal = new Matrix4().extractRotation(b.group.matrixWorld).invert();
+    if (opts.tint) {
+      for (const ref of setup.fixed) {
+        const f = matchFace(faces, ref);
+        if (f) this.simGroup.add(this.faceMesh(f, COLORS.fixed, 0.55));
+      }
+    }
+    setup.loads.forEach((load, i) => {
+      const f = matchFace(faces, load.face);
+      if (!f) return;
+      if (opts.tint) this.simGroup.add(this.faceMesh(f, COLORS.load, 0.45));
+      const F = new Vector3(...load.force);
+      const mag = F.length();
+      if (mag === 0) return;
+      const dir = F.clone().applyMatrix4(toLocal).normalize();
+      const len = Math.max(8, size * 0.22);
+      const pushing = dir.dot(f.normal) < 0;
+      const tail = pushing ? f.centroid.clone().addScaledVector(dir, -len) : f.centroid.clone();
+      this.simGroup.add(this.arrow(tail, dir, len, COLORS.load));
+      const el = document.createElement('div');
+      el.className = 'sim-label';
+      el.textContent = `${setup.loads.length > 1 ? `Load ${i + 1}: ` : ''}${fmt(mag, 1)} N`;
+      const label = new CSS2DObject(el);
+      label.position.copy(pushing ? tail : tail.clone().addScaledVector(dir, len));
+      this.simGroup.add(label);
+    });
+    this.invalidate();
+  }
+
+  private arrow(from: Vector3, dir: Vector3, len: number, color: Color): Group {
+    const g = new Group();
+    const head = len * 0.28, r = len * 0.035;
+    const mat = new MeshBasicMaterial({ color, depthTest: false });
+    const shaft = new Mesh(new CylinderGeometry(r, r, len - head, 12), mat);
+    shaft.position.y = (len - head) / 2;
+    const tip = new Mesh(new ConeGeometry(r * 3, head, 20), mat.clone());
+    tip.position.y = len - head / 2;
+    for (const m of [shaft, tip]) m.renderOrder = 9;
+    g.add(shaft, tip);
+    g.quaternion.copy(new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), dir));
+    g.position.copy(from);
+    return g;
+  }
+
+  /** Paints the stress result onto its body, optionally with exaggerated deformation. */
+  showResults(r: SimResult | null, deformScale = 0) {
+    const cur = this.result;
+    if (r && cur && cur.source === r && cur.scale === deformScale && cur.mesh.parent === this.bodies.get(r.bodyId)?.group) return;
+    if (this.result) {
+      const old = this.bodies.get(this.result.id);
+      this.result.mesh.removeFromParent();
+      this.result.mesh.geometry.dispose();
+      (this.result.mesh.material as Material).dispose();
+      if (old) { old.mesh.visible = true; old.edges.visible = true; }
+      this.result = null;
+    }
+    const b = r ? this.bodies.get(r.bodyId) : null;
+    if (!r || !b) return this.invalidate();
+    const geo = subdivide(b.mesh.geometry as BufferGeometry, Math.min(...r.grid.h));
+    const pos = geo.getAttribute('position');
+    const { stress, displacement } = sampleField(r, pos.array as ArrayLike<number>);
+    const colors = new Float32Array(pos.count * 3);
+    const c: [number, number, number] = [0, 0, 0];
+    const lin = new Color();
+    for (let i = 0; i < pos.count; i++) {
+      colormap(stress[i] / r.scaleMax, c);
+      lin.setRGB(c[0], c[1], c[2], SRGBColorSpace);
+      colors[i * 3] = lin.r; colors[i * 3 + 1] = lin.g; colors[i * 3 + 2] = lin.b;
+      if (deformScale) pos.setXYZ(i, pos.getX(i) + displacement[i * 3] * deformScale, pos.getY(i) + displacement[i * 3 + 1] * deformScale, pos.getZ(i) + displacement[i * 3 + 2] * deformScale);
+    }
+    geo.setAttribute('color', new Float32BufferAttribute(colors, 3));
+    const mesh = new Mesh(geo, new MeshStandardMaterial({
+      vertexColors: true, roughness: 0.7, metalness: 0, envMapIntensity: 0.6,
+      polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    }));
+    mesh.castShadow = true;
+    mesh.userData.id = r.bodyId;
+    b.group.add(mesh);
+    b.mesh.visible = false;
+    b.edges.visible = deformScale === 0;
+    this.result = { id: r.bodyId, mesh, source: r, scale: deformScale };
+    this.invalidate();
+  }
+
+  /** Default deformation exaggeration: the largest displacement shows as 6% of the body size. */
+  autoDeformScale(r: SimResult): number {
+    const b = this.bodies.get(r.bodyId);
+    if (!b || r.maxDisplacement <= 0) return 0;
+    const size = new Box3().setFromObject(b.mesh).getSize(new Vector3()).length();
+    return (size * 0.06) / r.maxDisplacement;
+  }
+
+  // ---------------------------------------------------------------- camera
+
+  private toScreen(v: Vector3): Vector2 {
+    const p = v.clone().project(this.camera);
+    const r = this.renderer.domElement;
+    return new Vector2((p.x + 1) / 2 * r.clientWidth, (1 - p.y) / 2 * r.clientHeight);
+  }
+
+  private worldPerPixel(at: Vector3): number {
+    const h = this.renderer.domElement.clientHeight || 1;
+    if (this.camera instanceof OrthographicCamera) return (this.camera.top - this.camera.bottom) / this.camera.zoom / h;
+    const dist = this.camera.position.distanceTo(at);
+    return (2 * dist * Math.tan(MathUtils.degToRad(this.persp.fov / 2))) / h;
+  }
+
+  get isOrtho() { return this.camera === this.ortho; }
+
+  setProjection(ortho: boolean) {
+    if (ortho === this.isOrtho) return;
+    const target = this.controls.target.clone();
+    const from = this.camera;
+    const dir = from.position.clone().sub(target).normalize();
+    const visibleH = from === this.persp
+      ? 2 * from.position.distanceTo(target) * Math.tan(MathUtils.degToRad(this.persp.fov / 2))
+      : (this.ortho.top - this.ortho.bottom) / this.ortho.zoom;
+    if (ortho) {
+      this.ortho.position.copy(target).addScaledVector(dir, Math.max(2000, visibleH * 4));
+      this.ortho.zoom = (this.ortho.top - this.ortho.bottom) / visibleH;
+      this.ortho.up.copy(from.up);
+      this.camera = this.ortho;
+    } else {
+      const dist = visibleH / (2 * Math.tan(MathUtils.degToRad(this.persp.fov / 2)));
+      this.persp.position.copy(target).addScaledVector(dir, dist);
+      this.persp.up.copy(from.up);
+      this.camera = this.persp;
+    }
+    this.camera.updateProjectionMatrix();
+    this.controls.object = this.camera;
+    this.gizmo.camera = this.camera;
+    this.controls.update();
+    this.invalidate();
+  }
+
+  /** Returns camera position, target and up for viewing a box from a direction. */
+  private framing(dirName: ViewName | Vector3, box: Box3) {
+    const dir = (dirName instanceof Vector3 ? dirName.clone() : new Vector3(...VIEW_DIRS[dirName])).normalize();
+    const b = box.isEmpty() ? new Box3(new Vector3(-50, -50, 0), new Vector3(50, 50, 40)) : box;
+    const center = b.getCenter(new Vector3());
+    const radius = Math.max(b.getSize(new Vector3()).length() / 2, 5);
+    const aspect = this.renderer.domElement.clientWidth / Math.max(1, this.renderer.domElement.clientHeight);
+    const fov = MathUtils.degToRad(this.persp.fov);
+    const fitH = radius / Math.sin(fov / 2);
+    const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
+    const dist = Math.max(fitH, fitW) * 1.1;
+    const up = Math.abs(dir.z) > 0.99 ? new Vector3(0, 1, 0) : new Vector3(0, 0, 1);
+    return { position: center.clone().addScaledVector(dir, dist), target: center, up, radius, dist };
+  }
+
+  setView(name: ViewName, animate = true, box?: Box3) {
+    const f = this.framing(name, box ?? this.sceneBounds());
+    this.moveCamera(f.position, f.target, f.up, animate, f.radius);
+  }
+
+  fitAll() {
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    const f = this.framing(dir, this.sceneBounds());
+    this.moveCamera(f.position, f.target, this.camera.up.clone(), true, f.radius);
+  }
+
+  fitSelection() {
+    const sel = this.store.selection;
+    if (!sel.length) return this.fitAll();
+    const box = this.sceneBounds(sel);
+    if (box.isEmpty() && this.ghost) box.expandByObject(this.ghost.children[0], true);
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    const f = this.framing(dir, box);
+    this.moveCamera(f.position, f.target, this.camera.up.clone(), true, f.radius);
+  }
+
+  private moveCamera(position: Vector3, target: Vector3, up: Vector3, animate: boolean, radius: number) {
+    if (this.isOrtho) {
+      const dir = position.clone().sub(target).normalize();
+      const dist = position.distanceTo(target);
+      position = target.clone().addScaledVector(dir, Math.max(2000, dist * 4));
+      const visibleH = 2 * dist * Math.tan(MathUtils.degToRad(this.persp.fov / 2));
+      this.ortho.zoom = (this.ortho.top - this.ortho.bottom) / visibleH;
+      this.ortho.updateProjectionMatrix();
+    }
+    this.persp.near = Math.max(0.05, radius / 200);
+    this.persp.far = Math.max(5000, radius * 400);
+    this.persp.updateProjectionMatrix();
+    if (!animate || reducedMotion()) {
+      this.camera.position.copy(position);
+      this.camera.up.copy(up);
+      this.controls.target.copy(target);
+      this.controls.update();
+      this.invalidate();
+      return;
+    }
+    this.tween = {
+      from: [this.camera.position.clone(), this.controls.target.clone(), this.camera.up.clone()],
+      to: [position, target, up],
+      t0: performance.now(),
+      ms: 380,
+    };
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- capture for the assistant
+
+  /** Renders a view to a JPEG data URL without disturbing the user's camera. */
+  capture(opts: { view?: ViewName | 'current'; ids?: string[]; width?: number } = {}): string {
+    const width = opts.width ?? 1024;
+    const el = this.renderer.domElement;
+    const aspect = el.width / Math.max(1, el.height);
+    const height = Math.round(width / aspect);
+    const saved = { pos: this.camera.position.clone(), target: this.controls.target.clone(), up: this.camera.up.clone(), zoom: this.ortho.zoom };
+    const gizmoVisible = this.gizmo.getHelper().visible;
+    this.gizmo.getHelper().visible = false;
+    try {
+      if (opts.view && opts.view !== 'current') {
+        const box = opts.ids?.length ? this.sceneBounds(opts.ids) : this.sceneBounds();
+        const f = this.framing(opts.view, box);
+        if (this.isOrtho) {
+          const dir = f.position.clone().sub(f.target).normalize();
+          this.camera.position.copy(f.target).addScaledVector(dir, Math.max(2000, f.dist * 4));
+          this.ortho.zoom = (this.ortho.top - this.ortho.bottom) / (2 * f.dist * Math.tan(MathUtils.degToRad(this.persp.fov / 2)));
+          this.ortho.updateProjectionMatrix();
+        } else this.camera.position.copy(f.position);
+        this.camera.up.copy(f.up);
+        this.camera.lookAt(f.target);
+        this.camera.updateMatrixWorld();
+      }
+      this.renderer.render(this.scene, this.camera);
+      const out = document.createElement('canvas');
+      out.width = width;
+      out.height = height;
+      const ctx = out.getContext('2d')!;
+      const grad = ctx.createLinearGradient(0, 0, 0, height);
+      grad.addColorStop(0, '#dce3ee');
+      grad.addColorStop(1, '#f5f7fa');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(el, 0, 0, width, height);
+      return out.toDataURL('image/jpeg', 0.86);
+    } finally {
+      this.gizmo.getHelper().visible = gizmoVisible;
+      this.camera.position.copy(saved.pos);
+      this.camera.up.copy(saved.up);
+      this.ortho.zoom = saved.zoom;
+      this.ortho.updateProjectionMatrix();
+      this.controls.target.copy(saved.target);
+      this.camera.lookAt(saved.target);
+      this.controls.update();
+      this.invalidate();
+    }
+  }
+
+  // ---------------------------------------------------------------- axis triad
+
+  private buildTriad(): SVGSVGElement {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'axis-triad');
+    svg.setAttribute('viewBox', '-40 -40 80 80');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const [axis, color] of [['x', '#c2352b'], ['y', '#2f8a4a'], ['z', '#1f6fff']]) {
+      const l = document.createElementNS(ns, 'line');
+      l.setAttribute('x1', '0'); l.setAttribute('y1', '0');
+      l.setAttribute('stroke', color); l.setAttribute('stroke-width', '2.2');
+      l.setAttribute('stroke-linecap', 'round');
+      l.dataset.axis = axis;
+      const t = document.createElementNS(ns, 'text');
+      t.textContent = axis.toUpperCase();
+      t.setAttribute('fill', color);
+      t.dataset.axis = axis;
+      svg.append(l, t);
+    }
+    return svg;
+  }
+
+  private updateTriad() {
+    const inv = new Matrix4().extractRotation(this.camera.matrixWorldInverse);
+    for (const [axis, v] of [['x', new Vector3(1, 0, 0)], ['y', new Vector3(0, 1, 0)], ['z', new Vector3(0, 0, 1)]] as [string, Vector3][]) {
+      const s = v.clone().applyMatrix4(inv);
+      const line = this.axesTriad.querySelector(`line[data-axis="${axis}"]`)!;
+      const text = this.axesTriad.querySelector(`text[data-axis="${axis}"]`)!;
+      line.setAttribute('x2', String(s.x * 24));
+      line.setAttribute('y2', String(-s.y * 24));
+      text.setAttribute('x', String(s.x * 32 - 3.5));
+      text.setAttribute('y', String(-s.y * 32 + 4));
+    }
+  }
+
+  // ---------------------------------------------------------------- render loop
+
+  invalidate() {
+    this.needsRender = true;
+  }
+
+  private resize() {
+    const w = this.container.clientWidth, h = this.container.clientHeight;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h, false);
+    this.renderer.domElement.style.width = `${w}px`;
+    this.renderer.domElement.style.height = `${h}px`;
+    this.labels.setSize(w, h);
+    this.persp.aspect = w / h;
+    this.persp.updateProjectionMatrix();
+    const H = 500;
+    this.ortho.left = (-H * w) / h / 2;
+    this.ortho.right = (H * w) / h / 2;
+    this.ortho.top = H / 2;
+    this.ortho.bottom = -H / 2;
+    this.ortho.updateProjectionMatrix();
+    this.invalidate();
+  }
+
+  private loop = () => {
+    requestAnimationFrame(this.loop);
+    if (this.tween) {
+      const k = Math.min(1, (performance.now() - this.tween.t0) / this.tween.ms);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      const [p0, t0, u0] = this.tween.from;
+      const [p1, t1, u1] = this.tween.to;
+      this.camera.position.lerpVectors(p0, p1, e);
+      this.controls.target.lerpVectors(t0, t1, e);
+      this.camera.up.lerpVectors(u0, u1, e).normalize();
+      if (k >= 1) this.tween = null;
+      this.needsRender = true;
+    }
+    if (this.controls.update()) this.needsRender = true;
+    if (!this.needsRender) return;
+    this.needsRender = false;
+    // keep measure markers a constant size on screen
+    for (const c of this.measureGroup.children) {
+      if (c instanceof Mesh) c.scale.setScalar(this.worldPerPixel(c.position) * 5);
+    }
+    this.renderer.render(this.scene, this.camera);
+    this.labels.render(this.scene, this.camera);
+    this.updateTriad();
+  };
+}
+

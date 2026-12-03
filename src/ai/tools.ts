@@ -1,0 +1,492 @@
+import { z } from 'zod';
+import type Anthropic from '@anthropic-ai/sdk';
+import type { Store } from '../core/store';
+import type { GeometryEngine } from '../core/kernel';
+import type { Doc, PatternSpec, ShapeParams, Vec3 } from '../core/types';
+import { SHAPE_TYPES, isGroup } from '../core/types';
+import {
+  addPart, combine, createPattern, deleteNodes, duplicate, getNode, ungroup, updateNode, worldTransform, SHAPE_KEYS,
+} from '../core/doc';
+import { MATERIALS } from '../core/materials';
+import { clearance, findInterference, massProperties } from '../core/analysis';
+import { HOLE_SIZES } from '../core/holes';
+import { getMaterial } from '../core/materials';
+import { worldMatrix } from '../core/doc';
+import { describeFace, faceBySide, planarFaces, toFaceRef, type Side } from '../sim/faces';
+import { verdict, type SimResult } from '../sim/run';
+
+export interface ToolContext {
+  store: Store;
+  engine: GeometryEngine;
+  /** Returns a JPEG data URL of the scene from the given view. */
+  capture(view: string, ids?: string[]): string;
+  /** Selects and frames parts so the user can see them. */
+  focus(ids: string[]): void;
+  /** Runs the document's simulation setup and shows the result in the viewport. */
+  simulate(signal?: AbortSignal): Promise<SimResult>;
+}
+
+type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
+
+export interface ToolOutcome {
+  content: ToolResultContent;
+  isError: boolean;
+  /** One line for the chat transcript. */
+  summary: string;
+  /** Data URL of an image the assistant looked at, for the transcript. */
+  image?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
+// ---------------------------------------------------------------------------
+
+const num = (d: string) => z.number().describe(d);
+const vec3 = (d: string) => z.array(z.number()).length(3).describe(d);
+const vec2 = z.array(z.number()).length(2);
+
+const ParamsSchema = z.strictObject({
+  width: num('box: size along X; slot: width (also the end radius × 2)').optional(),
+  depth: num('box: size along Y; hole: length of the hole along its axis').optional(),
+  height: num('box, cylinder, tube, cone, slot, extrude: size along Z').optional(),
+  corner_radius: num('box: radius of the 4 vertical edges (plate corners). 0 for sharp').optional(),
+  edge_radius: num('box: radius applied to all 12 edges. 0 for sharp').optional(),
+  diameter: num('cylinder, sphere').optional(),
+  outer_diameter: num('tube').optional(),
+  inner_diameter: num('tube').optional(),
+  bottom_diameter: num('cone: diameter at -Z end (0 for a point)').optional(),
+  top_diameter: num('cone: diameter at +Z end (0 for a point)').optional(),
+  major_diameter: num('torus: diameter of the ring centreline').optional(),
+  minor_diameter: num('torus: diameter of the ring cross-section').optional(),
+  length: num('slot: overall end-to-end length along X').optional(),
+  size: z.enum(HOLE_SIZES as [string, ...string[]]).describe('hole: metric fastener size').optional(),
+  fit: z.enum(['close', 'normal', 'loose', 'tap']).describe('hole: ISO 273 clearance fit, or tap for a tap-drill hole').optional(),
+  head: z.enum(['none', 'counterbore', 'countersink']).describe('hole: recess at the +Z end').optional(),
+  module: num('gear: module in mm (pitch diameter = module × teeth)').optional(),
+  teeth: z.number().int().describe('gear: number of teeth').optional(),
+  thickness: num('gear: face width along Z').optional(),
+  pressure_angle: num('gear: pressure angle in degrees, usually 20').optional(),
+  bore_diameter: num('gear: centre bore, 0 for none').optional(),
+  points: z.array(vec2).describe('extrude: [x, y] outline in the part\'s XY plane. revolve: [radius, z] outline, radius ≥ 0').optional(),
+  holes: z.array(z.array(vec2)).describe('extrude: inner [x, y] outlines to leave open').optional(),
+  angle: num('revolve: sweep in degrees, default 360').optional(),
+});
+
+const FaceSel = z.object({
+  side: z.enum(['+x', '-x', '+y', '-y', '+z', '-z']).describe('World direction the face\'s outward normal points, e.g. -z for a bottom face, +x for the right-hand end'),
+  at: num('World coordinate of the face along that axis (z for ±z faces, and so on). Needed when several faces point the same way, e.g. a step or a pocket floor. Omit to take the outermost face.').optional(),
+});
+
+const MaterialEnum = z.enum(MATERIALS.map((m) => m.id) as [string, ...string[]]);
+
+export const schemas = {
+  get_design: z.object({}),
+  create_part: z.object({
+    shape: z.enum(SHAPE_TYPES as [string, ...string[]]),
+    params: ParamsSchema.describe('Dimensions in mm for this shape. Omitted values use defaults.'),
+    name: z.string().describe('Short, descriptive part name, e.g. "Base plate"').optional(),
+    position: vec3('World position of the part\'s local origin, in mm. Default [0, 0, 0].').optional(),
+    rotation: vec3('Rotation in degrees about X, Y, Z (XYZ Euler order). Default [0, 0, 0].').optional(),
+    material: MaterialEnum.describe('Material id').optional(),
+  }),
+  update_part: z.object({
+    id: z.string(),
+    name: z.string().optional(),
+    params: ParamsSchema.describe('Only the parameters to change').optional(),
+    position: vec3('New world position (mm)').optional(),
+    rotation: vec3('New world rotation (degrees, XYZ)').optional(),
+    material: MaterialEnum.optional(),
+    visible: z.boolean().optional(),
+    operation: z.enum(['union', 'subtract', 'intersect']).describe('Combined bodies only: change the operation').optional(),
+    pattern: z.strictObject({
+      count: z.number().int().optional(),
+      step: vec3('linear: offset between copies').optional(),
+      count2: z.number().int().optional(),
+      step2: vec3('linear: offset for the second direction').optional(),
+      axis: z.enum(['x', 'y', 'z']).optional(),
+      angle: z.number().optional(),
+      plane: z.enum(['xy', 'yz', 'xz']).optional(),
+    }).describe('Patterns only: settings to change').optional(),
+  }),
+  combine: z.object({
+    operation: z.enum(['union', 'subtract', 'intersect']),
+    target_id: z.string().describe('Body to keep (for subtract: the body that gets cut)'),
+    tool_ids: z.array(z.string()).min(1).describe('Bodies to join, cut away, or intersect with'),
+    name: z.string().optional(),
+  }),
+  create_pattern: z.object({
+    type: z.enum(['linear', 'circular', 'mirror']),
+    source_ids: z.array(z.string()).min(1),
+    count: z.number().int().describe('linear/circular: number of instances including the original').optional(),
+    step: vec3('linear: offset between neighbouring instances (mm)').optional(),
+    count2: z.number().int().describe('linear: instances in a second direction (grid)').optional(),
+    step2: vec3('linear: offset in the second direction (mm)').optional(),
+    axis: z.enum(['x', 'y', 'z']).describe('circular: axis direction').optional(),
+    angle: num('circular: total sweep in degrees. 360 spaces instances evenly around a full circle').optional(),
+    plane: z.enum(['xy', 'yz', 'xz']).describe('mirror: plane to mirror across').optional(),
+    origin: vec3('circular: point the axis passes through; mirror: point the plane passes through. Default [0,0,0].').optional(),
+    name: z.string().optional(),
+  }),
+  duplicate_part: z.object({
+    id: z.string(),
+    offset: vec3('Offset from the original in mm').optional(),
+    name: z.string().optional(),
+  }),
+  delete_parts: z.object({ ids: z.array(z.string()).min(1) }),
+  ungroup: z.object({ id: z.string() }),
+  get_properties: z.object({
+    ids: z.array(z.string()).describe('Parts to analyse. Omit for every top-level body.').optional(),
+  }),
+  check_fit: z.object({
+    ids: z.array(z.string()).describe('Top-level bodies to check against each other. Omit for all.').optional(),
+    max_gap: num('Report clearances smaller than this (mm). Default 5.').optional(),
+  }),
+  capture_view: z.object({
+    view: z.enum(['iso', 'top', 'bottom', 'front', 'back', 'left', 'right']).describe('front looks along +Y, top looks down -Z, right looks along -X'),
+    focus_ids: z.array(z.string()).describe('Frame only these bodies. Omit to frame everything.').optional(),
+  }),
+  select_parts: z.object({ ids: z.array(z.string()).describe('Parts to select and frame for the user. Empty to clear.') }),
+  setup_simulation: z.object({
+    body_id: z.string().describe('Top-level body to analyse'),
+    fixed_faces: z.array(FaceSel).min(1).describe('Flat faces held rigidly: bolted, clamped, welded or resting on a support'),
+    loads: z.array(FaceSel.extend({
+      force: vec3('Total force on the face in newtons along world X, Y, Z, e.g. [0, 0, -500] pushes down with 500 N (about 51 kg)'),
+    })).min(1).describe('Forces, each spread evenly over one flat face'),
+    resolution: z.enum(['coarse', 'medium', 'fine']).describe('Mesh density. medium (default) takes a few seconds; fine is slower and resolves thin walls and small features better').optional(),
+  }),
+  run_simulation: z.object({}),
+};
+
+export type ToolName = keyof typeof schemas;
+
+const DESCRIPTIONS: Record<ToolName, string> = {
+  get_design: 'Returns the full feature tree with every part\'s id, parameters, world position and rotation, material, and world bounding box. Call this when you need details that the model state in the latest message does not show, or after several changes to re-check positions.',
+  create_part: 'Adds a new solid part. Use it for every new feature, including cutting tools (holes, pockets, slots) that you will subtract afterwards. Returns the new id and its world bounding box. Shapes are centred on their local origin except extrude and revolve, whose outline coordinates are used as given.',
+  update_part: 'Changes an existing part, combined body or pattern: rename, edit dimensions, move or rotate (world coordinates, even for parts inside a group), change material, show or hide, switch a combined body\'s operation, or edit a pattern. Use this instead of deleting and re-creating, so the user keeps a clean history.',
+  combine: 'Joins, cuts or intersects bodies into one combined body. The inputs stay editable inside it. Use subtract to make holes, pockets and slots: target_id is the body being cut, tool_ids are the cutters. All bodies must be at the same level of the tree.',
+  create_pattern: 'Repeats bodies: linear (rows/grids), circular (bolt circles, spokes) or mirror (symmetric features). The result is one body that can be used as a tool in combine. Create the single source feature in its first position before patterning it.',
+  duplicate_part: 'Copies a part or group, optionally offset. Prefer create_pattern for regular arrays.',
+  delete_parts: 'Deletes parts and everything inside them. Only delete what the user asked for or what you created in this conversation and no longer need.',
+  ungroup: 'Dissolves a combined body (its inputs become separate bodies again) or turns a linear/circular pattern into separate copies.',
+  get_properties: 'Measures parts: volume (mm³), mass (g) from the material density, surface area, bounding box, overall size and centre of mass. Call after building something to report its mass and size, or when the user asks about weight, size or material.',
+  check_fit: 'Checks top-level bodies for overlaps (interference volume) and small clearances. Call it for assemblies of separate parts, before telling the user that parts fit together.',
+  capture_view: 'Renders the current design from a standard view and returns the image. Call it after building or changing geometry to check visually that it matches the intent, and whenever the user asks you to look at or review the design.',
+  select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
+  setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
+  run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
+};
+
+export function toolDefinitions(): Anthropic.Beta.BetaTool[] {
+  return (Object.keys(schemas) as ToolName[]).map((name) => {
+    const { $schema: _, ...input_schema } = z.toJSONSchema(schemas[name]) as Record<string, unknown>;
+    return {
+      name,
+      description: DESCRIPTIONS[name],
+      input_schema: input_schema as Anthropic.Beta.BetaTool['input_schema'],
+      eager_input_streaming: true,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Describing the design for the model
+// ---------------------------------------------------------------------------
+
+const r = (v: number, d = 3) => {
+  const x = Number(v.toFixed(d));
+  return Object.is(x, -0) ? 0 : x;
+};
+const rv = (v: number[]) => v.map((x) => r(x)) as Vec3;
+
+function worldBox(doc: Doc, engine: GeometryEngine, id: string) {
+  const m = engine.worldSolid(doc, id);
+  if (!m) return null;
+  try {
+    const b = m.boundingBox();
+    return { min: rv(b.min), max: rv(b.max), size: rv([b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]]) };
+  } finally {
+    m.delete();
+  }
+}
+
+function errorOf(doc: Doc, engine: GeometryEngine, id: string): string | undefined {
+  try {
+    const m = engine.localSolid(doc, id);
+    return m ? undefined : 'no geometry (the part failed to build or the result is empty)';
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+export function describeNode(doc: Doc, engine: GeometryEngine, id: string, withBox: boolean) {
+  const n = getNode(doc, id);
+  const t = worldTransform(doc, id);
+  const out: Record<string, unknown> = { id: n.id, name: n.name };
+  if (n.kind === 'part') {
+    out.shape = n.shape;
+    const params: Record<string, unknown> = {};
+    for (const k of SHAPE_KEYS[n.shape]) if (n.params[k] !== undefined) params[k] = n.params[k];
+    out.params = params;
+  } else if (n.kind === 'combine') {
+    out.combine = n.op;
+    out.target = n.children[0];
+    out.tools = n.children.slice(1);
+  } else {
+    out.pattern = n.pattern;
+    out.sources = n.children;
+  }
+  if (n.parent) out.inside = n.parent;
+  out.position = t.position;
+  if (t.rotation.some((v) => v !== 0)) out.rotation = t.rotation;
+  if (!n.parent) out.material = n.material;
+  if (!n.visible) out.hidden = true;
+  if (n.kind === 'part' && n.shape === 'hole' && !n.parent) out.note = 'cutting tool not yet subtracted from anything';
+  if (withBox) {
+    const box = worldBox(doc, engine, id);
+    if (box) out.bbox = box;
+    else out.error = errorOf(doc, engine, id) ?? 'no geometry';
+  }
+  return out;
+}
+
+export function describeDesign(doc: Doc, engine: GeometryEngine, opts: { boxes: 'all' | 'top' } = { boxes: 'all' }) {
+  const nodes: unknown[] = [];
+  const walk = (id: string) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    nodes.push(describeNode(doc, engine, id, opts.boxes === 'all' || !n.parent));
+    if (isGroup(n)) n.children.forEach(walk);
+  };
+  doc.order.forEach(walk);
+  return { name: doc.name, units: 'mm', up: 'Z', parts: nodes };
+}
+
+/** Compact snapshot attached to each user message. */
+export function modelState(doc: Doc, engine: GeometryEngine, selection: string[]): string {
+  const count = Object.keys(doc.nodes).length;
+  if (count === 0) return '<model_state>The design is empty.</model_state>';
+  const design = count > 120
+    ? { name: doc.name, note: `${count} parts; showing top-level bodies only. Call get_design for the rest.`, parts: doc.order.map((id) => describeNode(doc, engine, id, true)) }
+    : describeDesign(doc, engine, { boxes: 'top' });
+  const sel = selection.length ? `\nSelected by the user: ${selection.map((id) => `${id} (${doc.nodes[id]?.name})`).join(', ')}` : '';
+  const sim = doc.sim?.body && doc.nodes[doc.sim.body]
+    ? `\nSimulation setup: body ${doc.sim.body}, ${doc.sim.fixed.length} fixed face(s), loads ${JSON.stringify(doc.sim.loads.map((l) => l.force))} N, ${doc.sim.resolution} resolution`
+    : '';
+  return `<model_state>\n${JSON.stringify(design)}${sel}${sim}\n</model_state>`;
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+function ok(summary: string, data: unknown, image?: string): ToolOutcome {
+  return { content: JSON.stringify(data), isError: false, summary, image };
+}
+
+function fail(summary: string, message: string): ToolOutcome {
+  return { content: message, isError: true, summary };
+}
+
+function names(doc: Doc, ids: string[]) {
+  return ids.map((id) => doc.nodes[id]?.name ?? id).join(', ');
+}
+
+export async function executeTool(ctx: ToolContext, name: string, rawInput: unknown, signal?: AbortSignal): Promise<ToolOutcome> {
+  const schema = (schemas as Record<string, z.ZodType>)[name];
+  if (!schema) return fail(`Unknown tool ${name}`, `Unknown tool "${name}"`);
+  const parsed = schema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    return {
+      content: JSON.stringify({ INVALID_INPUT: z.prettifyError(parsed.error), received: rawInput }),
+      isError: true,
+      summary: `Rejected ${name}: invalid input`,
+    };
+  }
+  const input = parsed.data as any;
+  const { store, engine } = ctx;
+  try {
+    switch (name as ToolName) {
+      case 'get_design':
+        return ok('Read the design', describeDesign(store.doc, engine));
+
+      case 'create_part': {
+        const id = store.apply(`Add ${input.name ?? input.shape}`, (d) => addPart(d, {
+          shape: input.shape, params: input.params as ShapeParams, name: input.name,
+          position: input.position as Vec3, rotation: input.rotation as Vec3, material: input.material,
+        }));
+        const info = describeNode(store.doc, engine, id, true);
+        return ok(`Added ${store.doc.nodes[id].name}`, info);
+      }
+
+      case 'update_part': {
+        const before = getNode(store.doc, input.id).name;
+        store.apply(`Edit ${before}`, (d) => updateNode(d, input.id, {
+          name: input.name, params: input.params, position: input.position, rotation: input.rotation,
+          material: input.material, visible: input.visible, op: input.operation, pattern: input.pattern as Partial<PatternSpec>,
+        }));
+        return ok(`Changed ${store.doc.nodes[input.id].name}`, describeNode(store.doc, engine, input.id, true));
+      }
+
+      case 'combine': {
+        const doc = store.doc;
+        const verb = input.operation === 'union' ? 'Joined' : input.operation === 'subtract' ? 'Cut' : 'Intersected';
+        const id = store.apply(`${verb} ${getNode(doc, input.target_id).name}`, (d) => combine(d, input.operation, input.target_id, input.tool_ids, input.name));
+        const info = describeNode(store.doc, engine, id, true);
+        const local = engine.localSolid(store.doc, id);
+        if (local) info.volume_mm3 = r(local.volume(), 1);
+        const summary = input.operation === 'subtract'
+          ? `Cut ${names(store.doc, input.tool_ids)} from ${getNode(store.doc, input.target_id).name}`
+          : `${verb} ${names(store.doc, [input.target_id, ...input.tool_ids])}`;
+        return ok(summary, info);
+      }
+
+      case 'create_pattern': {
+        let spec: PatternSpec;
+        if (input.type === 'linear') {
+          if (!input.step) throw new Error('A linear pattern needs step: the [x, y, z] offset between copies');
+          spec = { type: 'linear', count: input.count ?? 2, step: input.step, count2: input.count2, step2: input.step2 };
+        } else if (input.type === 'circular') {
+          spec = { type: 'circular', count: input.count ?? 4, axis: input.axis ?? 'z', angle: input.angle ?? 360 };
+        } else {
+          spec = { type: 'mirror', plane: input.plane ?? 'yz' };
+        }
+        const id = store.apply(`Pattern ${names(store.doc, input.source_ids)}`, (d) => createPattern(d, input.source_ids, spec, input.origin, input.name));
+        return ok(`Made ${store.doc.nodes[id].name}`, describeNode(store.doc, engine, id, true));
+      }
+
+      case 'duplicate_part': {
+        const id = store.apply(`Duplicate ${getNode(store.doc, input.id).name}`, (d) => duplicate(d, input.id, input.offset, input.name));
+        return ok(`Copied ${getNode(store.doc, input.id).name}`, describeNode(store.doc, engine, id, true));
+      }
+
+      case 'delete_parts': {
+        const label = names(store.doc, input.ids);
+        for (const id of input.ids) getNode(store.doc, id);
+        store.apply(`Delete ${label}`, (d) => deleteNodes(d, input.ids));
+        return ok(`Deleted ${label}`, { deleted: input.ids });
+      }
+
+      case 'ungroup': {
+        const label = getNode(store.doc, input.id).name;
+        const ids = store.apply(`Ungroup ${label}`, (d) => ungroup(d, input.id));
+        return ok(`Ungrouped ${label}`, { released: ids.map((id) => describeNode(store.doc, engine, id, true)) });
+      }
+
+      case 'get_properties': {
+        const doc = store.doc;
+        const ids: string[] = input.ids ?? doc.order.filter((id) => doc.nodes[id].visible);
+        const out = ids.map((id) => {
+          const local = engine.localSolid(doc, id);
+          if (!local) return { id, name: getNode(doc, id).name, error: 'no geometry' };
+          const mp = massProperties(doc, id, local);
+          return {
+            id, name: getNode(doc, id).name, material: mp.materialName, density_g_cm3: mp.density,
+            volume_mm3: r(mp.volume, 1), mass_g: r(mp.mass, 2), surface_area_mm2: r(mp.area, 1),
+            size: mp.size, bbox_min: mp.bboxMin, bbox_max: mp.bboxMax, center_of_mass: mp.centerOfMass,
+          };
+        });
+        return ok(`Measured ${names(doc, ids)}`, out);
+      }
+
+      case 'check_fit': {
+        const doc = store.doc;
+        const ids: string[] = input.ids ?? doc.order.filter((id) => doc.nodes[id].visible && !(doc.nodes[id].kind === 'part' && (doc.nodes[id] as any).shape === 'hole'));
+        const overlaps = findInterference(doc, engine, ids).map((h) => ({ a: h.a, b: h.b, overlap_mm3: h.volume }));
+        const maxGap = input.max_gap ?? 5;
+        const gaps: { a: string; b: string; clearance_mm: number }[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          for (let j = i + 1; j < ids.length; j++) {
+            if (overlaps.some((o) => (o.a === ids[i] && o.b === ids[j]) || (o.a === ids[j] && o.b === ids[i]))) continue;
+            const g = clearance(doc, engine, ids[i], ids[j], maxGap);
+            if (g !== null) gaps.push({ a: ids[i], b: ids[j], clearance_mm: g });
+          }
+        }
+        const summary = overlaps.length ? `Found ${overlaps.length} overlap${overlaps.length > 1 ? 's' : ''}` : 'No overlaps found';
+        return ok(summary, { checked: ids, overlaps, small_clearances: gaps });
+      }
+
+      case 'capture_view': {
+        const url = ctx.capture(input.view, input.focus_ids);
+        const data = url.slice(url.indexOf(',') + 1);
+        return {
+          content: [
+            { type: 'text', text: `View: ${input.view}. X red, Y green, Z blue on the grid; minor grid lines every 5 mm, major every 50 mm. Holes not yet subtracted show as translucent red.` },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+          ],
+          isError: false,
+          summary: `Looked at the ${input.view} view`,
+          image: url,
+        };
+      }
+
+      case 'select_parts': {
+        for (const id of input.ids) getNode(store.doc, id);
+        ctx.focus(input.ids);
+        return ok(input.ids.length ? `Selected ${names(store.doc, input.ids)}` : 'Cleared the selection', { selected: input.ids });
+      }
+
+      case 'setup_simulation': {
+        const doc = store.doc;
+        const body = getNode(doc, input.body_id);
+        if (body.parent) throw new Error(`${body.id} is inside ${body.parent}. Simulate the top-level body ${body.parent} instead.`);
+        const solid = engine.localSolid(doc, body.id);
+        if (!solid) throw new Error(`${body.name} has no geometry`);
+        const faces = planarFaces(solid);
+        const W = worldMatrix(doc, body.id);
+        const pick = (f: { side: Side; at?: number }) => faceBySide(faces, W, f.side, f.at);
+        const fixed = (input.fixed_faces as { side: Side; at?: number }[]).map(pick);
+        const loads = (input.loads as { side: Side; at?: number; force: Vec3 }[]).map((l) => ({ face: pick(l), force: l.force }));
+        store.apply('Set up simulation', (d) => {
+          d.sim = {
+            body: body.id,
+            fixed: fixed.map(toFaceRef),
+            loads: loads.map((l) => ({ face: toFaceRef(l.face), force: l.force })),
+            resolution: input.resolution ?? d.sim?.resolution ?? 'medium',
+          };
+        });
+        const mat = getMaterial(body.material);
+        return ok(`Set up a stress test of ${body.name}`, {
+          body: body.id,
+          material: mat.name,
+          yield_strength_MPa: mat.yield,
+          fixed_faces: fixed.map((f) => describeFace(f, W)),
+          loads: loads.map((l) => ({ ...describeFace(l.face, W), force_N: l.force })),
+          resolution: store.doc.sim!.resolution,
+        });
+      }
+
+      case 'run_simulation': {
+        const res = await ctx.simulate(signal);
+        const v = verdict(res.safetyFactor);
+        return ok(`Stress test: safety factor ${fmtSf(res.safetyFactor)}`, {
+          body: res.bodyId,
+          material: res.materialName,
+          max_von_mises_MPa: r(res.maxStress, 2),
+          max_stress_near: res.maxStressAt,
+          max_displacement_mm: r(res.maxDisplacement, 4),
+          max_displacement_at: res.maxDisplacementAt,
+          yield_strength_MPa: res.yieldStrength,
+          safety_factor: Number.isFinite(res.safetyFactor) ? r(res.safetyFactor, 2) : null,
+          verdict: v.text,
+          elements: res.elements,
+          resolution: res.resolution,
+          warnings: res.warnings,
+          note: 'Linear elastic voxel estimate. Peak stresses at sharp inside corners and at the edges of fixed faces are mesh-dependent; treat them as indicative. The stress map is now shown in the viewport.',
+        });
+      }
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return fail(`${name.replace(/_/g, ' ')} failed: ${msg}`, msg);
+  }
+  return fail(`Unknown tool ${name}`, `Unknown tool "${name}"`);
+}
+
+function fmtSf(sf: number) {
+  return Number.isFinite(sf) ? sf.toFixed(2) : 'not loaded';
+}
+
+export function materialList(): string {
+  return MATERIALS.map((m) => `${m.id} (${m.name}, ${m.density} g/cm³)`).join('; ');
+}
+
