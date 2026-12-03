@@ -8,6 +8,7 @@ import { evalLength, evalNumber, fmt } from '../core/expr';
 import { massProperties } from '../core/analysis';
 import { componentOptions, getComponent } from '../core/components';
 import { describeHardware, suggestionsFor } from '../core/mount';
+import { CABLES, GAP, cableType, pathLength, routeIsStale } from '../core/route';
 import { h, svgIcon } from './dom';
 import { ICONS } from './icons';
 
@@ -175,12 +176,72 @@ export function createProperties(app: App) {
     return out;
   }
 
+  /** A cable laid by Route: where it runs, how tight it bends, and what to look at. */
+  function routeSection(n: DocNode): HTMLElement | null {
+    const doc = app.store.doc;
+    if (n.clip) {
+      const c = doc.nodes[n.clip.route];
+      return h('div', { class: 'comp-section' }, h('h3', {}, 'Cable clip'),
+        h('p', { class: 'muted small' }, `A nylon P-clip for ${n.clip.size}, added by Route${c ? ` to hold ${c.name}` : ''}. Screw it down with an M3 screw. Deleting the cable deletes its clips.`));
+    }
+    const t = n.route;
+    if (!t || n.kind !== 'part') return null;
+    const cable = cableType(t.cable);
+    const end = (e: typeof t.from) => `${doc.nodes[e.body]?.name ?? 'a deleted part'}${e.terminal ? ` (${e.terminal === '+' ? '+' : '−'})` : ''}`;
+    const length = pathLength(n.params.path ?? []) || t.length;
+    const tight = t.minBend > 0 && t.minBend < cable.bend - 0.05;
+    const row = (k: string, v: string, cls = '') => [h('dt', {}, k), h('dd', { class: cls }, v)];
+    const mm = (v: number) => `${fmt(v, v < 10 ? 1 : 0)} mm`;
+    const facts = h('dl', { class: 'facts' },
+      row('From', end(t.from)), row('To', end(t.to)),
+      row('Length', mm(length)),
+      row('Tightest bend', t.minBend > 0 ? `${mm(t.minBend)} radius` : 'straight', tight ? 'bad' : ''),
+      row('Bend limit', `${mm(cable.bend)} radius`),
+      row('Clips', t.clips.length ? String(t.clips.length) : 'none'),
+      ...(cable.kind === 'wire'
+        ? [row('Resistance', `${fmt(length / 1000 * cable.ohmsPerM! * 1000, 1)} mΩ`), row('Carries', `up to ${cable.amps} A`)]
+        : [row('Bore', mm(cable.bore!)), row('Pressure', `up to ${cable.bar} bar`)]),
+      row('Mass', `${fmt(length / 1000 * cable.gPerM, 2)} g`));
+    const sel = h('select', { id: `f${++fieldSeq}`, dataset: { key: 'cable' }, onchange: () => app.reroute(n.id, sel.value) },
+      CABLES.filter((c) => c.kind === cable.kind).map((c) => h('option', { value: c.id, selected: c.id === cable.id }, c.name)));
+    const out = h('div', { class: 'comp-section route-section' }, h('h3', {}, capital(cable.name)),
+      h('div', { class: 'field wide' }, h('label', { for: sel.id }, t.pair ? 'Cable (changes both wires)' : 'Cable'), sel),
+      facts);
+    const stale = routeIsStale(doc, n.id);
+    const notes = [...(stale ? ['One end has moved since it was routed. Route it again to follow it.'] : []), ...t.notes];
+    if (notes.length) {
+      out.append(h('ul', { class: 'dfm-issues' }, notes.map((x) => h('li', { class: 'dfm-issue warning' },
+        h('div', { class: 'dfm-title' }, h('span', { class: 'dfm-dot', 'aria-hidden': 'true' }), h('span', { class: 'sr-only' }, 'Warning: '), h('span', {}, x))))));
+    } else {
+      out.append(h('p', { class: 'make-summary ok', role: 'status' }, svgIcon(ICONS.check, 15),
+        `Keeps ${GAP.hot} mm from hot parts and ${GAP.moving} mm from moving ones, and bends no tighter than it should.`));
+    }
+    out.append(h('div', { class: 'btn-row' },
+      h('button', { class: `btn${stale ? ' primary' : ''}`, type: 'button', onclick: () => app.reroute(n.id) }, 'Route again')),
+    h('p', { class: 'muted small' }, 'Route again after moving parts. Deleting the cable deletes its clips too.'));
+    return out;
+  }
+
+  /** How close Route may run cables to a body. */
+  function keepClearField(n: DocNode): HTMLElement | null {
+    if (n.parent || n.route || n.clip || n.hardware || (n.kind === 'part' && n.shape === 'hole')) return null;
+    return selectField('keepClear', 'Cables keep', n.keepClear ?? 'auto', [
+      { value: 'auto', label: 'Automatic' },
+      { value: 'hot', label: `${GAP.hot} mm away (hot)` },
+      { value: 'moving', label: `${GAP.moving} mm away (moves)` },
+      { value: 'none', label: `${GAP.part} mm away` },
+    ], (v) => app.tryApply('Change cable clearance', (d) => {
+      const x = d.nodes[n.id];
+      if (v === 'auto') delete x.keepClear; else x.keepClear = v as 'hot';
+    }));
+  }
+
   /** How the body will be made, and what would stop it being made that way. */
   function makeSection(n: DocNode): HTMLElement | null {
     const doc = app.store.doc;
     const bodyId = topLevelOf(doc, n.id);
     const b = doc.nodes[bodyId];
-    if (!b || b.component || b.hardware || (b.kind === 'part' && b.shape === 'hole')) return null;
+    if (!b || b.component || b.hardware || b.route || b.clip || (b.kind === 'part' && b.shape === 'hole')) return null;
     const { process, up } = makeOf(doc, bodyId);
     const out = h('div', { class: 'comp-section make-section' },
       h('h3', {}, bodyId === n.id ? 'Manufacturing' : `Manufacturing: ${b.name}`));
@@ -234,7 +295,7 @@ export function createProperties(app: App) {
   }
 
   function info(n: DocNode): HTMLElement | null {
-    if (n.parent) return null;
+    if (n.parent || n.route) return null;
     const solid = app.evalResult?.bodies.get(n.id);
     if (!solid) return null;
     const mp = massProperties(app.store.doc, n.id, solid);
@@ -268,7 +329,7 @@ export function createProperties(app: App) {
       return;
     }
     const n = getNode(doc, sel[0]);
-    title.textContent = n.component && !n.parent ? 'Component' : n.hardware ? 'Fasteners'
+    title.textContent = n.component && !n.parent ? 'Component' : n.hardware ? 'Fasteners' : n.clip ? 'Cable clip'
       : n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : 'Pattern';
     const nameId = `f${++fieldSeq}`;
     const name = h('input', { id: nameId, type: 'text', value: n.name, dataset: { key: 'name' }, autocomplete: 'off' });
@@ -277,7 +338,9 @@ export function createProperties(app: App) {
     name.addEventListener('keydown', (e) => { if (e.key === 'Enter') name.blur(); });
     body.append(h('div', { class: 'field wide' }, h('label', { for: nameId }, 'Name'), name));
 
-    if (n.kind === 'part') body.append(h('div', { class: 'grid2' }, partFields(n)));
+    if (n.kind === 'part' && !n.route && !n.clip) body.append(h('div', { class: 'grid2' }, partFields(n)));
+    const routed = routeSection(n);
+    if (routed) body.append(routed);
     if (n.kind === 'combine' && !n.component && !n.hardware) {
       body.append(selectField('op', 'Operation', n.op, [
         { value: 'union', label: 'Join' }, { value: 'subtract', label: 'Cut' }, { value: 'intersect', label: 'Intersect' }],
@@ -307,11 +370,12 @@ export function createProperties(app: App) {
     if (comp) body.append(comp);
 
     const t = worldTransform(doc, n.id);
-    body.append(
+    // a cable follows its ends: it is moved by routing it again
+    if (!n.route) body.append(
       vecFields('pos', 'Position', t.position, 'mm', (v) => edit(n.id, 'Move', { position: v })),
       vecFields('rot', 'Rotation', t.rotation, '°', (v) => edit(n.id, 'Rotate', { rotation: v })));
 
-    if (!n.parent && !(n.kind === 'part' && n.shape === 'hole')) {
+    if (!n.parent && !n.route && !(n.kind === 'part' && n.shape === 'hole')) {
       const groups = [...new Set(MATERIALS.map((m) => m.group))];
       const id = `f${++fieldSeq}`;
       const sel2 = h('select', { id, dataset: { key: 'material' }, onchange: () => edit(n.id, 'Change material', { material: sel2.value }) },
@@ -320,6 +384,8 @@ export function createProperties(app: App) {
       body.append(h('div', { class: 'field wide' }, h('label', { for: id }, 'Material'), sel2,
         h('div', { class: 'hint' }, `${m.density} g/cm³, E ${m.E} GPa, yield ${m.yield} MPa`)));
     }
+    const keep = keepClearField(n);
+    if (keep) body.append(keep);
     const facts = info(n);
     if (facts) body.append(facts);
     const make = makeSection(n);

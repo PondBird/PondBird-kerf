@@ -13,7 +13,8 @@ import {
   applySuggestion, mountComponent, mountSpecFor, rebuildComponent, unmountComponent, type MountTarget,
 } from './core/mount';
 import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
-import { Viewport } from './viewport/viewport';
+import { cableEnd, cableType, componentIsElectric, DEFAULT_CABLE, rerouteCable, routeCable, routeSummary, type RouteReport, type RouteRequest } from './core/route';
+import { Viewport, type RoutePoint } from './viewport/viewport';
 import { createBackend } from '@backend';
 import type { AssistantBackend } from './ai/types';
 import { saveToViewer } from './claude';
@@ -72,6 +73,10 @@ export class App {
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
+  /** Picking the ends of a cable with Route. */
+  routing: { cable: string; first: RoutePoint | null; back: Mode | null } | null = null;
+  /** The cable type Route uses next. */
+  cable = storage.get('kerf.cable') ?? DEFAULT_CABLE;
   status = '';
   /** The manufacturing issue picked in the panel, marked more strongly on the model. */
   dfmFocus: { body: string; issue: string } | null = null;
@@ -184,6 +189,7 @@ export class App {
   setMode(mode: Mode) {
     if (this.mode === mode) return;
     this.cancelMount();
+    if (mode === 'simulate') this.cancelRoute();
     this.mode = mode;
     this.setFacePick(null);
     if (mode === 'simulate') {
@@ -539,6 +545,116 @@ export class App {
     const r = report as ReturnType<typeof rebuildComponent>;
     this.setStatus(r ? r.summary : `Changed to ${this.store.doc.nodes[id].name}.`);
     for (const w of r?.warnings ?? []) toast(w, 'info', 7000);
+  }
+
+  // ------------------------------------------------------------------ route
+
+  /** Starts Route: the next two clicks on bodies are the cable's ends. */
+  startRoute() {
+    if (this.routing) return;
+    // cables are picked on the parts where they stand, so Run steps back to Design until the cable is in
+    const back = this.mode === 'run' ? 'run' : null;
+    if (this.mode !== 'design') this.setMode('design');
+    this.cancelMount();
+    this.routing = { cable: this.cable, first: null, back };
+    this.viewport.setRoutePick((p) => this.routePick(p));
+    this.setStatus(this.routeHint());
+  }
+
+  cancelRoute() {
+    if (!this.routing) return;
+    const back = this.routing.back;
+    this.routing = null;
+    this.viewport.setRoutePick(null);
+    this.setStatus('');
+    if (back && this.mode === 'design') this.setMode(back);
+  }
+
+  /** What to click next while routing. */
+  routeHint(): string {
+    const r = this.routing;
+    if (!r) return '';
+    const c = cableType(r.cable);
+    if (!r.first) {
+      return c.kind === 'wire'
+        ? 'Route: click a battery, then the motor it powers (or any two parts). Esc stops.'
+        : `Route: click the port the ${c.name} starts from. Esc stops.`;
+    }
+    const n = this.store.doc.nodes[r.first.body]?.name ?? 'the first part';
+    return `Route from ${n}: now click where it ends. Esc stops.`;
+  }
+
+  setRouteCable(id: string) {
+    cableType(id);
+    this.cable = id;
+    storage.set('kerf.cable', id);
+    if (this.routing) {
+      this.routing.cable = id;
+      this.setStatus(this.routeHint());
+    } else this.emit();
+  }
+
+  private routePick(pick: RoutePoint) {
+    const r = this.routing;
+    if (!r) return;
+    // a part that turns cannot hold a cable: a wire goes to its motor, anything else picks again
+    let p = pick;
+    try {
+      const end = cableEnd(this.store.doc, this.engine, pick.body, r.cable);
+      if (end.body !== pick.body) {
+        p = { ...pick, body: end.body };
+        toast(end.note!, 'info');
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'info');
+      return;
+    }
+    if (!r.first) {
+      r.first = p;
+      this.viewport.setRouteMarker(p.point);
+      this.setStatus(this.routeHint());
+      return;
+    }
+    if (p.body === r.first.body) {
+      toast('Click a different part for the other end.', 'info');
+      return;
+    }
+    const a = r.first;
+    const cable = cableType(r.cable);
+    const doc = this.store.doc;
+    // wires snap to battery and motor terminals; anything else starts where it was clicked
+    const snaps = (id: string) => cable.kind === 'wire' && componentIsElectric(doc, id);
+    const req: RouteRequest = {
+      from: a.body, to: p.body, cable: cable.id,
+      ...(snaps(a.body) ? {} : { fromPoint: a.point, fromDir: a.normal }),
+      ...(snaps(p.body) ? {} : { toPoint: p.point, toDir: p.normal }),
+    };
+    this.cancelRoute();
+    this.setStatus(`Routing the ${cable.name}…`);
+    // let the status show before the search, which takes a moment
+    setTimeout(() => this.applyRoute(`Route ${cable.name}`, (d) => routeCable(d, this.engine, req)), 30);
+  }
+
+  /** Routes a cable again (after its ends moved), or with another cable type. */
+  reroute(id: string, cable?: string) {
+    const n = this.store.doc.nodes[id];
+    if (!n?.route) return;
+    this.setStatus(`Routing ${n.name} again…`);
+    setTimeout(() => this.applyRoute(cable ? `Change ${n.name} to ${cableType(cable).name}` : `Route ${n.name} again`, (d) => rerouteCable(d, this.engine, id, cable)), 30);
+  }
+
+  private applyRoute(label: string, fn: (d: Doc) => RouteReport) {
+    let report: RouteReport | undefined;
+    const ok = this.tryApply(label, (d) => { report = fn(d); return true; });
+    if (!ok || !report) {
+      this.setStatus('');
+      return;
+    }
+    // the first cable: its Properties describe the pair
+    this.store.select(report.routes.slice(0, 1).map((r) => r.id));
+    const notes = report.routes.some((r) => r.notes.length);
+    this.setStatus(routeSummary(this.store.doc, report) + (notes ? ' The notes are in Properties.' : ''));
+    for (const r of report.routes) for (const note of r.notes) toast(`${r.name}: ${note}`, 'info', 8000);
   }
 
   /** Applies a suggested gearbox, coupling or gear stage. */

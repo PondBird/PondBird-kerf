@@ -19,6 +19,8 @@ export const ICONS = {
   rotate: '<path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v4h-4"/>',
   motor: '<rect x="3" y="7" width="12" height="10" rx="2"/><path d="M15 10h2.5v4H15M17.5 12H21M6.5 7v10"/>',
   chip: '<rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 3v3M12 3v3M15 3v3M9 18v3M12 18v3M15 18v3M3 9h3M3 12h3M3 15h3M18 9h3M18 12h3M18 15h3"/>',
+  sweep: '<path d="M3 18c4 0 4-6 8-6s4-6 8-6"/><circle cx="3.5" cy="18" r="1.5"/><circle cx="20" cy="6" r="1.5"/>',
+  route: '<path d="M4 19h5a3 3 0 003-3V8a3 3 0 013-3h5"/><circle cx="4" cy="19" r="1.6"/><circle cx="20" cy="5" r="1.6"/><path d="M9 13h6M9 10.5h6"/>',
   battery: '<rect x="7" y="5" width="10" height="16" rx="1.5"/><path d="M10 3h4M12 9v4M10 11h4"/>',
   bearing: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><circle cx="12" cy="5.8" r="1.2"/><circle cx="17.4" cy="9" r="1.2"/><circle cx="17.4" cy="15" r="1.2"/><circle cx="12" cy="18.2" r="1.2"/><circle cx="6.6" cy="15" r="1.2"/><circle cx="6.6" cy="9" r="1.2"/>',
   screw: '<path d="M7 4h10v4H7zM10 8v12l2 1.5 2-1.5V8M10 11.5l4-1M10 14.5l4-1M10 17.5l4-1"/>',

@@ -94,6 +94,7 @@ export function findInterference(doc: Doc, engine: GeometryEngine, ids: string[]
     for (let i = 0; i < solids.length; i++) {
       for (let j = i + 1; j < solids.length; j++) {
         if (!boxesOverlap(boxes[i], boxes[j])) continue;
+        if (joinedByRoute(doc, solids[i].id, solids[j].id)) continue;
         const x = solids[i].m.intersect(solids[j].m);
         const v = x.volume();
         x.delete();
@@ -104,6 +105,15 @@ export function findInterference(doc: Doc, engine: GeometryEngine, ids: string[]
     for (const s of solids) s.m.delete();
   }
   return out;
+}
+
+/** A routed cable and a body at one of its ends are meant to touch (a wire soldered to a terminal). */
+function joinedByRoute(doc: Doc, a: string, b: string): boolean {
+  const ends = (id: string) => {
+    const t = doc.nodes[id]?.route;
+    return t ? [t.from.body, t.to.body] : [];
+  };
+  return ends(a).includes(b) || ends(b).includes(a);
 }
 
 /** Smallest gap between two bodies, up to searchLength (mm). Returns 0 when they touch or overlap. */

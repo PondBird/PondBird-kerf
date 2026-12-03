@@ -7,6 +7,7 @@ import type { Doc } from '../core/types';
 import type { GeometryEngine } from '../core/kernel';
 import { toBufferGeometry } from '../core/analysis';
 import { fmtAmps, withoutRotors, type Mechanism, type RunState } from '../core/mechanism';
+import { routedWires } from '../core/route';
 
 export interface RunHost {
   doc(): Doc;
@@ -296,8 +297,10 @@ export class RunView {
       if (st?.pack === null || st?.pack === undefined) continue;
       const p = m.packs[st.pack];
       used.add(p.index);
-      this.wire(p.plus, d.terminals[0], WIRE_RED, r);
-      this.wire(p.minus, d.terminals[1], WIRE_BLACK, r);
+      // wires that were routed are already in the design
+      const routed = routedWires(this.host.doc(), d.id, p.batteries);
+      if (!routed.plus) this.wire(p.plus, d.terminals[0], WIRE_RED, r);
+      if (!routed.minus) this.wire(p.minus, d.terminals[1], WIRE_BLACK, r);
     }
     for (const pi of used) {
       const ids = m.packs[pi].batteries;

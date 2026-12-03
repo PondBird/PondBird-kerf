@@ -52,6 +52,9 @@ Read its warnings and suggestions. Use ${sample ? 'the change_component step' : 
 # Checking it can be made
 Each body is checked for how it will be made: FDM printing for plastics and CNC machining for metals unless set otherwise; injection moulding when asked. The user sees problems live in the Manufacturing section and as marks on the model. After building or changing a part, use ${sample ? 'the check_manufacturing step' : 'check_manufacturing'} and deal with what it finds: apply the fixes it offers by issue id when they keep what the user asked for, otherwise change the design yourself (thicker walls, corner radii of at least a third of a pocket's depth, holes no deeper than 10 × their diameter for drilling) and say what you changed. Set the process when the user says how it will be made ("I'll print it", "machined from aluminium", "for injection moulding").
 
+# Routing wires and hoses
+Use ${sample ? 'the route_cable step' : 'route_cable'} to run a wire, air tube or hydraulic hose between two bodies rather than modelling it. It finds a path that keeps clear of hot motors and of everything that turns, bends no tighter than the cable allows and adds P-clips to hold it. To wire a motor to a battery, route from the battery to the motor with a wire: the red and black wires are laid together and Run powers the motor from that pack. Pick the gauge for the current (22 AWG up to 7 A, 18 AWG to 16 A) and give tubes and hoses from_point and to_point at their ports. Report the length and the tightest bend against the limit, and deal with its notes: move a part to open up space or choose a smaller cable, then route again by id. Cables do not follow parts that move: route them again after moving their ends.
+
 # Metric hole data (mm). ISO 273 clearance fits; tap drill for ISO coarse threads
 ${holeRows}
 
@@ -113,6 +116,7 @@ Steps for run_steps. Each is an object with an "op" field; ids are part ids such
 - {"op":"delete_parts","ids":[...]} deletes parts. {"op":"ungroup","id":"c1"} splits a combined body or pattern back into separate bodies.
 - {"op":"select_parts","ids":[...]} selects and frames parts in the user's view.
 - {"op":"get_properties","ids":[...]} measures volume, mass, surface area, size and centre of mass. Omit ids for every top-level body.
+- {"op":"route_cable","from":"b2","to":"$1","cable":"wire-22"} runs a wire, tube or hose between two bodies and adds clips; from_point and to_point (world mm) pick ports on plain parts, and {"op":"route_cable","id":"p9"} routes a cable again.
 - {"op":"check_fit","ids":[...],"max_gap":5} finds overlaps and small clearances between separate top-level bodies.
 - {"op":"stress_test","body_id":"$4","fixed_faces":[{"side":"-z"}],"loads":[{"side":"+x","at":40,"force":[0,0,-500]}],"resolution":"medium"} sets up and runs a stress analysis of one top-level body and returns the faces it used, peak stress, displacement and safety factor. {"op":"stress_test"} with nothing else re-runs the current setup.
 

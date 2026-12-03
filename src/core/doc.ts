@@ -12,7 +12,7 @@ import { HOLE_SIZES, holeGeometry } from './holes';
 
 export const SHAPE_LABEL: Record<ShapeType, string> = {
   box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
-  slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve',
+  slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
 };
 
 export function defaultParams(shape: ShapeType): ShapeParams {
@@ -28,6 +28,7 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'gear': return { module: 2, teeth: 20, thickness: 10, pressure_angle: 20, bore_diameter: 8 };
     case 'extrude': return { points: [[0, 0], [40, 0], [40, 6], [6, 6], [6, 30], [0, 30]], holes: [], height: 20 };
     case 'revolve': return { points: [[0, 0], [20, 0], [20, 5], [7, 5], [7, 25], [0, 25]], angle: 360 };
+    case 'sweep': return { path: [[0, 0, 0], [0, 0, 20]], diameter: 2 };
   }
 }
 
@@ -44,6 +45,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
   extrude: ['points', 'holes', 'height'],
   revolve: ['points', 'angle'],
+  sweep: ['diameter', 'path'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -148,6 +150,18 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.angle = a;
       break;
     }
+    case 'sweep': {
+      out.diameter = pos('diameter', p.diameter);
+      const path = p.path;
+      if (!Array.isArray(path) || path.length < 2) throw new Error('path must be a list of at least 2 [x, y, z] points');
+      out.path = path.map((q, i) => {
+        if (!Array.isArray(q) || q.length !== 3 || !q.every((c) => typeof c === 'number' && Number.isFinite(c))) {
+          throw new Error(`path[${i}] must be an [x, y, z] triple of numbers`);
+        }
+        return [q[0], q[1], q[2]] as Vec3;
+      });
+      break;
+    }
   }
   return out;
 }
@@ -178,7 +192,7 @@ export function newId(doc: Doc, kind: string): string {
   return `${prefix}${i}`;
 }
 
-function uniqueName(doc: Doc, base: string): string {
+export function uniqueName(doc: Doc, base: string): string {
   const names = new Set(Object.values(doc.nodes).map((n) => n.name));
   if (!names.has(base)) return base;
   let i = 2;
@@ -531,6 +545,8 @@ export function duplicate(doc: Doc, id: string, offset: Vec3 = [0, 0, 0], name?:
   const copy = getNode(doc, nid);
   copy.name = uniqueName(doc, name?.trim() || src.name);
   delete copy.mount; // the copy is not fastened to anything
+  delete copy.route; // nor connected, nor holding a cable
+  delete copy.clip;
 
   const w = worldTransform(doc, id);
   const siblings = siblingsOf(doc, src.parent);
@@ -589,6 +605,9 @@ export function ungroup(doc: Doc, id: string): string[] {
 
 export function deleteNodes(doc: Doc, ids: string[]): void {
   const all = new Set<string>();
+  // a cable's clips go with it
+  ids = [...ids];
+  for (const id of [...ids]) for (const c of doc.nodes[id]?.route?.clips ?? []) if (doc.nodes[c]) ids.push(c);
   for (const id of ids) {
     if (!doc.nodes[id]) continue;
     all.add(id);
@@ -604,6 +623,14 @@ export function deleteNodes(doc: Doc, ids: string[]): void {
   }
   doc.order = doc.order.filter((o) => !all.has(o));
   for (const id of all) delete doc.nodes[id];
+  for (const n of Object.values(doc.nodes)) {
+    if (!n.route) continue;
+    if (n.route.clips.some((c) => all.has(c))) n.route = { ...n.route, clips: n.route.clips.filter((c) => !all.has(c)) };
+    if (n.route.pair && all.has(n.route.pair)) {
+      const { pair: _gone, ...rest } = n.route;
+      n.route = rest;
+    }
+  }
   // remove groups that became empty
   const empty = Object.values(doc.nodes).filter((n) => isGroup(n) && n.children.length === 0).map((n) => n.id);
   if (empty.length) deleteNodes(doc, empty);

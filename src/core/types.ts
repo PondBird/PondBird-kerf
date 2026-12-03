@@ -15,8 +15,10 @@ export type ShapeType =
   | 'hole'
   | 'gear'
   | 'extrude'
-  | 'revolve';
+  | 'revolve'
+  | 'sweep';
 
+/** Shapes that can be added directly. A sweep is made by Route, along the path it finds. */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
 ];
@@ -50,6 +52,8 @@ export interface ShapeParams {
   points?: Vec2[];
   holes?: Vec2[][];
   angle?: number;
+  /** Sweep: the centre line, as points in the body's own frame. */
+  path?: Vec3[];
 }
 
 export type CombineOp = 'union' | 'subtract' | 'intersect';
@@ -80,6 +84,41 @@ interface NodeBase {
   hardware?: HardwareTag;
   /** How a top-level body will be made, for the manufacturing checks. Unset: chosen from its material. */
   make?: MakeSetting;
+  /** Set on a wire, tube or hose that Route made: where it runs and why. */
+  route?: RouteTag;
+  /** Set on a cable clip that Route added: the cable it holds. */
+  clip?: { route: string; size: string };
+  /**
+   * How far routed cables stay from this body. Unset: motors that warm up count
+   * as hot, and parts that turn in Run count as moving (their whole swept path).
+   */
+  keepClear?: 'hot' | 'moving' | 'none';
+}
+
+/** One end of a route: a point on a body, and the way the cable leaves it, in the body's own frame. */
+export interface RouteEnd {
+  body: string;
+  at: Vec3;
+  dir: Vec3;
+  /** A battery's or motor's wire terminal. */
+  terminal?: '+' | '-';
+}
+
+export interface RouteTag {
+  /** The cable type, from the route catalogue. */
+  cable: string;
+  from: RouteEnd;
+  to: RouteEnd;
+  /** Clip bodies that hold this cable. */
+  clips: string[];
+  /** The other wire of a pair routed together (battery to motor). */
+  pair?: string;
+  /** Measured along the centre line, mm. */
+  length: number;
+  /** Tightest bend radius on the route, mm. */
+  minBend: number;
+  /** Things to look at: tight bends, runs close to hot or moving parts, long unsupported spans. */
+  notes: string[];
 }
 
 /** A direction along one of a body's own axes. */

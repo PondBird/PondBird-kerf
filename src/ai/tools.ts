@@ -21,6 +21,7 @@ import { verdict, type SimResult } from '../sim/run';
 import { analyzeMechanism, solveMechanism } from '../core/mechanism';
 import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
+import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
 
 export interface ToolContext {
   store: Store;
@@ -193,6 +194,14 @@ export const schemas = {
     add: z.string().describe('Id of a suggestion to apply (from mount_component\'s or change_component\'s suggestions): a gearbox, a coupling or a gear stage').optional(),
     remove_mount: z.boolean().describe('Take the mount off: delete its screws, washers and nuts and the holes it cut. The component stays where it is.').optional(),
   }),
+  route_cable: z.object({
+    from: z.string().describe('Top-level body the cable starts at. With a wire, a battery uses its pack\'s + and − terminals and a motor, fan or servo its own terminals.').optional(),
+    to: z.string().describe('Top-level body it ends at').optional(),
+    cable: z.enum(CABLES.map((c) => c.id) as [string, ...string[]]).describe(`Cable type. Default ${DEFAULT_CABLE}. ${CABLES.map((c) => `${c.id}: ${describeCable(c)}`).join('; ')}`).optional(),
+    from_point: vec3('Where on the from body it leaves, world mm: a port or fitting on a plain part. Omit for a battery or motor terminal, or the side facing the other end.').optional(),
+    to_point: vec3('Where on the to body it arrives, world mm').optional(),
+    id: z.string().describe('A cable made by route_cable to route again after parts moved, or with another cable type; from and to are then not needed').optional(),
+  }),
   run_mechanism: z.object({
     drives: z.array(z.object({
       id: z.string().describe('Body id of a motor, stepper, servo or fan from the component catalogue'),
@@ -231,6 +240,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   mount_component: 'Fastens a library component (motor, servo, bearing, fan, board, extrusion) to a flat face of a plate the way it would really be fixed: places it square on the face, measures the plate thickness, cuts the clearance holes, openings, cut-outs and bearing pockets into the plate, picks stock screw lengths for the plate and the thread depth (counterboring when the plate is too thick), and adds the screws, washers, nuts and standoffs as bodies. Returns the plate\'s id afterwards (a plain plate becomes a cut body with a new id), the fasteners, what was cut, warnings (holes off the edge, a plate thinner than a bearing) and suggestions that fit it (gearboxes, couplings, gear stages) to apply with change_component. Prefer this to placing a component and cutting holes by hand.',
   check_manufacturing: 'Checks bodies for problems with the way each will be made: FDM 3D printing, CNC machining or injection moulding (plastics default to printing, everything else to machining; library components and fasteners are not checked). Finds walls thinner than the process allows (and, for moulding, too thick), holes deeper than a drill or a mould\'s core pin reaches, sharp inside corners a round milling cutter cannot make, faces a 3-axis mill or a mould cannot reach (undercuts, closed cavities), walls with no draft for moulding, overhangs that need support when printing, and parts too big for a printer. Returns per body a summary, the thinnest wall, machining setups or print support area, and issues with an id, severity, explanation and, where Kerf can make the change, a fix (shrink a cutting tool, move a hole, round corners, shorten a hole, turn the part for printing or the mould). Can set the process and direction first, and apply fixes by issue id. The same checks run live in the app.',
   change_component: 'Changes a library component where it is: new options (size, length, gearbox), applying a suggestion by id (a gearbox, a shaft coupling, or a gear stage with pinion, gear and axle), or removing its mount. Keeps its id, so Run settings still apply. Returns what changed and fresh suggestions.',
+  route_cable: 'Lays a flexible wire, air tube or hydraulic hose between two bodies the way it would really be run: it finds a path through the free space of the design that keeps 10 mm from hot parts (motors) and 5 mm from anything that turns (gears, shafts and the space they sweep), stays a little off every other part, hugs surfaces and runs beside other cables, and bends no tighter than the cable allows (hoses leave their fitting straight). It adds nylon P-clips on flat faces at the cable\'s support spacing. Battery to motor with a wire routes the red (+) and black (−) wires together, sharing clips, and sets Run to power that motor from the battery. Returns each cable\'s id, length, tightest bend radius against its limit, clip count, and notes on anything it could not avoid (a bend tighter than allowed, passing close to a hot or moving part, a long span with nowhere to clip). Cables move with nothing: after moving parts, route again by id.',
   run_simulation: 'Runs the stress analysis that setup_simulation defined and shows a colour stress map in the user\'s viewport. Returns peak von Mises stress, where it occurs, maximum displacement, the material\'s yield strength and the safety factor (yield / peak stress). Takes a few seconds to a minute.',
 };
 
@@ -620,6 +630,40 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           cut: rep.holes,
           ...(rep.warnings.length ? { warnings: rep.warnings } : {}),
           suggestions: suggestionsFor(store.doc, id).map(({ id: sid, title, detail }) => ({ id: sid, title, detail })),
+        });
+      }
+
+      case 'route_cable': {
+        let report: RouteReport | undefined;
+        if (input.id) {
+          const n = getNode(store.doc, input.id);
+          if (!n.route) throw new Error(`${n.name} was not made by route_cable. Give from and to to route a new cable.`);
+          if (input.cable) cableType(input.cable);
+          store.apply(input.cable ? `Change ${n.name} to ${cableType(input.cable).name}` : `Route ${n.name} again`, (d) => { report = rerouteCable(d, engine, input.id, input.cable); });
+        } else {
+          if (!input.from || !input.to) throw new Error('Give from and to (body ids), or the id of a cable to route again.');
+          const top = (id: string) => topLevelOf(store.doc, getNode(store.doc, id).id);
+          const cable = cableType(input.cable ?? DEFAULT_CABLE);
+          store.apply(`Route ${cable.name}`, (d) => {
+            report = routeCable(d, engine, {
+              from: top(input.from), to: top(input.to), cable: cable.id,
+              ...(input.from_point ? { fromPoint: input.from_point as Vec3 } : {}),
+              ...(input.to_point ? { toPoint: input.to_point as Vec3 } : {}),
+            });
+          });
+        }
+        const rep = report!;
+        const cable = cableType(store.doc.nodes[rep.routes[0]?.id]?.route?.cable ?? DEFAULT_CABLE);
+        return ok(routeSummary(store.doc, rep), {
+          id: rep.routes[0]?.id,
+          cable: describeCable(cable),
+          cables: rep.routes.map((x) => ({
+            id: x.id, name: x.name, from: x.from, to: x.to, length_mm: x.length,
+            tightest_bend_mm: x.minBend, bend_limit_mm: cable.bend, clips: x.clips,
+            ...(x.notes.length ? { notes: x.notes } : {}),
+          })),
+          clip_ids: rep.clips,
+          ...(rep.connected ? { run: `${store.doc.nodes[rep.connected.driver]?.name} is now powered by the pack of ${store.doc.nodes[rep.connected.battery]?.name}` } : {}),
         });
       }
 

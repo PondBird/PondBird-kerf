@@ -1,7 +1,7 @@
 import type { CrossSection, Manifold, ManifoldToplevel, Mat4, Vec2 as MVec2 } from 'manifold-3d';
 import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
-import type { Doc, DocNode, PartNode, Vec2 } from './types';
+import type { Doc, DocNode, PartNode, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
 
@@ -156,8 +156,107 @@ export function buildPart(node: PartNode): Manifold {
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Use [radius, z] points that trace a closed outline.');
         return cs.revolve(undefined, p.angle ?? 360);
       }
+      case 'sweep':
+        return sweepSolid(p.path!, p.diameter! / 2);
     }
   });
+}
+
+/**
+ * A round section of radius r swept along a path, with flat ends. The rings
+ * follow a rotation-minimising frame so the surface does not twist.
+ */
+export function sweepSolid(path: Vec3[], r: number): Manifold {
+  const { Manifold: M, Mesh } = kernel();
+  // drop repeated points
+  const P: Vec3[] = [];
+  for (const q of path) {
+    const last = P[P.length - 1];
+    if (!last || Math.hypot(q[0] - last[0], q[1] - last[1], q[2] - last[2]) > 1e-6) P.push(q);
+  }
+  if (P.length < 2) throw new Error('A sweep needs a path at least two different points long.');
+  const sides = r < 1.5 ? 10 : r < 5 ? 14 : 20;
+  const n = P.length;
+  const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit = (a: Vec3): Vec3 => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  // tangent at each point: the mean of the segments either side
+  const T: Vec3[] = P.map((_, i) => {
+    const a = i > 0 ? unit(sub(P[i], P[i - 1])) : null;
+    const b = i < n - 1 ? unit(sub(P[i + 1], P[i])) : null;
+    if (a && b) { const m = unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]]); return dot(m, m) > 0.5 ? m : b; }
+    return (a ?? b)!;
+  });
+  // rotation-minimising frames by double reflection (Wang et al. 2008)
+  const t0 = T[0];
+  const ref: Vec3 = Math.abs(t0[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  let u = unit(cross(cross(t0, ref), t0));
+  const U: Vec3[] = [u];
+  for (let i = 0; i < n - 1; i++) {
+    const v1 = sub(P[i + 1], P[i]);
+    const c1 = dot(v1, v1);
+    const uL = sub(u, v1.map((x) => (2 / c1) * dot(v1, u) * x) as Vec3);
+    const tL = sub(T[i], v1.map((x) => (2 / c1) * dot(v1, T[i]) * x) as Vec3);
+    const v2 = sub(T[i + 1], tL);
+    const c2 = dot(v2, v2);
+    u = c2 > 1e-12 ? unit(sub(uL, v2.map((x) => (2 / c2) * dot(v2, uL) * x) as Vec3)) : unit(uL);
+    U.push(u);
+  }
+  const verts = new Float32Array((n * sides + 2) * 3);
+  for (let i = 0; i < n; i++) {
+    const w = cross(T[i], U[i]);
+    // at a bend the ring sits on the bisecting plane, so stretch it to keep the tube round
+    let stretch = 1;
+    if (i > 0 && i < n - 1) {
+      const a = unit(sub(P[i], P[i - 1]));
+      stretch = 1 / Math.max(0.5, dot(a, T[i]));
+    }
+    for (let k = 0; k < sides; k++) {
+      const ang = (2 * Math.PI * k) / sides;
+      const cu = Math.cos(ang) * r, cw = Math.sin(ang) * r;
+      // only the part of the offset along the bend direction is stretched
+      const o: Vec3 = [U[i][0] * cu + w[0] * cw, U[i][1] * cu + w[1] * cw, U[i][2] * cu + w[2] * cw];
+      let q: Vec3 = o;
+      if (stretch !== 1) {
+        const a = unit(sub(P[i], P[i - 1])), b = unit(sub(P[i + 1], P[i]));
+        const bend = sub(b, a);
+        const bl = Math.hypot(bend[0], bend[1], bend[2]);
+        if (bl > 1e-9) {
+          const bd: Vec3 = [bend[0] / bl, bend[1] / bl, bend[2] / bl];
+          const along = dot(o, bd) * (stretch - 1);
+          q = [o[0] + bd[0] * along, o[1] + bd[1] * along, o[2] + bd[2] * along];
+        }
+      }
+      const vi = (i * sides + k) * 3;
+      verts[vi] = P[i][0] + q[0]; verts[vi + 1] = P[i][1] + q[1]; verts[vi + 2] = P[i][2] + q[2];
+    }
+  }
+  const c0 = n * sides, c1 = n * sides + 1;
+  verts.set(P[0], c0 * 3);
+  verts.set(P[n - 1], c1 * 3);
+  const tris: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    for (let k = 0; k < sides; k++) {
+      const a = i * sides + k, b = i * sides + ((k + 1) % sides);
+      const c = a + sides, d = b + sides;
+      tris.push(a, c, b, b, c, d);
+    }
+  }
+  for (let k = 0; k < sides; k++) {
+    const a = k, b = (k + 1) % sides;
+    tris.push(c0, a, b);
+    const e = (n - 1) * sides;
+    tris.push(c1, e + b, e + a);
+  }
+  // the winding above faces out when (U, W, T) is right-handed, which it is; check with the volume anyway
+  let m = new M(new Mesh({ numProp: 3, vertProperties: verts, triVerts: new Uint32Array(tris) }));
+  if (m.volume() < 0) {
+    m.delete();
+    for (let i = 0; i < tris.length; i += 3) { const x = tris[i + 1]; tris[i + 1] = tris[i + 2]; tris[i + 2] = x; }
+    m = new M(new Mesh({ numProp: 3, vertProperties: verts, triVerts: new Uint32Array(tris) }));
+  }
+  return m;
 }
 
 // ---------------------------------------------------------------------------

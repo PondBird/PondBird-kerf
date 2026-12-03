@@ -23,6 +23,13 @@ import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
+
+/** A point clicked on a body while routing a cable, with the face's outward normal (world space). */
+export interface RoutePoint {
+  body: string;
+  point: Vec3;
+  normal: Vec3;
+}
 import type { Mechanism, RunState } from '../core/mechanism';
 import { mountFrame, type MountTarget } from '../core/mount';
 import type { MountSpec } from '../core/components';
@@ -397,7 +404,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick || this.routePick) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -625,6 +632,18 @@ export class Viewport {
     if (this.mountPick) {
       const t = this.mountTargetAt(e);
       if (t) this.mountPick.onPick(t.target);
+      return;
+    }
+    if (this.routePick) {
+      const hit = this.raycast(e).find((x) => {
+        const id = x.object.userData.id as string | undefined;
+        return id && this.bodies.has(id) && !this.bodies.get(id)!.isCutter;
+      });
+      if (hit?.face) {
+        const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize();
+        const r = (x: number) => Number(x.toFixed(3));
+        this.routePick.onPick({ body: hit.object.userData.id as string, point: [r(hit.point.x), r(hit.point.y), r(hit.point.z)], normal: [r(n.x), r(n.y), r(n.z)] });
+      }
       return;
     }
     if (this.measuring) return this.onMeasureClick(e);
@@ -885,6 +904,48 @@ export class Viewport {
     const label = new CSS2DObject(el);
     label.position.copy(end).addScaledVector(d.normal, tick * 5);
     this.ppGroup.add(line, label);
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- route picking
+
+  private routePick: { onPick: (p: RoutePoint) => void; marker: Mesh | null } | null = null;
+
+  get routing(): boolean {
+    return !!this.routePick;
+  }
+
+  /** Picking the two ends of a cable: each click on a body calls `onPick`. Pass null to stop. */
+  setRoutePick(onPick: ((p: RoutePoint) => void) | null) {
+    this.setRouteMarker(null);
+    this.routePick = null;
+    if (onPick) {
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+      this.routePick = { onPick, marker: null };
+    }
+    this.renderer.domElement.style.cursor = onPick ? 'crosshair' : '';
+    this.attachGizmo();
+    this.invalidate();
+  }
+
+  /** Marks where the cable starts while the other end is picked. */
+  setRouteMarker(p: Vec3 | null) {
+    const rp = this.routePick;
+    if (rp?.marker) {
+      rp.marker.removeFromParent();
+      rp.marker.geometry.dispose();
+      (rp.marker.material as Material).dispose();
+      rp.marker = null;
+    }
+    if (rp && p) {
+      const size = Math.max(1, 6 * this.worldPerPixel(new Vector3(...p)));
+      const dot = new Mesh(new SphereGeometry(size, 16, 12), new MeshBasicMaterial({ color: COLORS.dykem, depthTest: false, transparent: true, opacity: 0.9 }));
+      dot.position.set(...p);
+      dot.renderOrder = 5;
+      this.scene.add(dot);
+      rp.marker = dot;
+    }
     this.invalidate();
   }
 

@@ -33,6 +33,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Mount on a face: drop a motor, servo, bearing, fan, board or extrusion onto a plate and Kerf squares it on the face, measures the plate, cuts the clearance holes, shaft openings, servo cut-outs and bearing pockets, and adds stock-length screws with washers, nuts or standoffs (counterbored when the plate is thicker than the screws allow). It warns about holes off the edge and suggests parts that fit: planetary gearheads for steppers, shaft couplings for the shaft size, and gear stages for DC motors. Change a component's size or gearbox and it mounts again with screws to suit; Remove mount puts the plate back as it was.
 - Manufacturing checks as you model, for FDM 3D printing, CNC machining or injection moulding (plastics default to printing, metals to machining). Kerf casts rays through each body's mesh to find walls thinner than the process allows (and sections too thick to mould), holes deeper than 10 × their diameter for a drill (3 × for a blind moulded hole), sharp inside corners a round cutter cannot make (it asks for a radius of a third of the pocket's depth), faces a 3-axis mill cannot reach and the setups it needs, undercuts and walls without draft for moulding, overhangs steeper than 45° that need support, and parts bigger than a 256 mm printer. Problems are marked on the model and listed in Properties, and most come with a one-click fix: shrink the cutting tool or move the hole to thicken a wall, round the pocket's corners, shorten a blind hole, turn the part over for printing, or open the mould along another axis.
 - Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
+- Wire, tube and hose routing: click a battery and a motor, or two ports, and Kerf lays the cable through the free space with an A* search on a clearance field, keeping 10 mm from hot motors and 5 mm from the space turning parts sweep, hugging surfaces and running beside other cables. The path is filleted and relaxed so it never bends tighter than the cable allows (from 4 mm for 26 AWG wire to 130 mm for 3/8" hydraulic hose), and nylon P-clips go on flat faces at the cable's support spacing. Battery-to-motor wiring lays the red and black wires as a pair with shared clips and powers the motor in Run. Properties shows the length, tightest bend against the limit, resistance or pressure rating, and anything it could not avoid.
 - Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 16 engineering materials.
 - Undo and redo, autosave, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
 - A start screen with templates, a Help panel (press `?`) and step-by-step hints in the status bar.
@@ -48,7 +49,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Solved in a Web Worker so the app stays responsive.
 
 **Assistant**
-- Claude works directly on the model through 19 tools: create and edit parts, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
+- Claude works directly on the model through 20 tools: create and edit parts, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
@@ -76,6 +77,7 @@ Limits to keep in mind:
 | R, F while mounting | Turn the component 90°, or put it on the far side of the plate |
 | F | Fit selection (or everything) |
 | Esc | Cancel a push/pull drag, stop push/pull, picking or measuring, clear selection |
+| W | Route a wire, tube or hose |
 | Space | Pause or play the motion (Run tab) |
 | ? | Help |
 
@@ -84,7 +86,7 @@ Limits to keep in mind:
 ```
 src/core       document model, geometry kernel wrapper, analysis, export, undo store,
                push/pull, component library, mounting and fasteners, manufacturing checks (with a
-               ray-casting BVH), mechanism and motor models (Run tab)
+               ray-casting BVH), mechanism and motor models (Run tab), cable routing
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,

@@ -245,6 +245,57 @@ export class TriangleBVH {
     return Math.sqrt(best);
   }
 
+  /** The nearest point of the surface to p, within maxDist, with its triangle. */
+  closest(p: Vec3, maxDist = Infinity): { dist: number; point: Vec3; tri: number } | null {
+    if (!this.count) return null;
+    let best = maxDist * maxDist, bestTri = -1;
+    const stack = [0];
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (this.boxDist2(node, p) >= best) continue;
+      const l = this.left[node];
+      if (l < 0) {
+        for (let i = this.start[node]; i < this.end[node]; i++) {
+          const d2 = this.triDist2(this.order[i], p);
+          if (d2 < best) { best = d2; bestTri = this.order[i]; }
+        }
+        continue;
+      }
+      const r = this.right[node];
+      if (this.boxDist2(l, p) < this.boxDist2(r, p)) stack.push(r, l);
+      else stack.push(l, r);
+    }
+    if (bestTri < 0) return null;
+    return { dist: Math.sqrt(best), point: this.triClosest(bestTri, p), tri: bestTri };
+  }
+
+  /** The point of triangle t nearest to p (the same cases as triDist2). */
+  private triClosest(t: number, p: Vec3): Vec3 {
+    const T = this.tri, i = t * 9;
+    const a: Vec3 = [T[i], T[i + 1], T[i + 2]], b: Vec3 = [T[i + 3], T[i + 4], T[i + 5]], c: Vec3 = [T[i + 6], T[i + 7], T[i + 8]];
+    const sub = (u: Vec3, v: Vec3): Vec3 => [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    const dot = (u: Vec3, v: Vec3) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    const at = (s: number, u: Vec3, w: number, v: Vec3): Vec3 => [a[0] + s * u[0] + w * v[0], a[1] + s * u[1] + w * v[1], a[2] + s * u[2] + w * v[2]];
+    const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+    const d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return a;
+    const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return b;
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return at(d1 / (d1 - d3), ab, 0, ac);
+    const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return c;
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return at(0, ab, d2 / (d2 - d6), ac);
+    const va = d3 * d6 - d5 * d4;
+    if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+      const w = (d4 - d3) / (d4 - d3 + (d5 - d6));
+      return [b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])];
+    }
+    const denom = 1 / (va + vb + vc);
+    return at(vb * denom, ab, vc * denom, ac);
+  }
+
   private boxDist2(node: number, p: Vec3): number {
     const b = this.box, o = node * 6;
     let d = 0;

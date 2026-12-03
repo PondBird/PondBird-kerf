@@ -87,7 +87,7 @@ const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2
 
 /** How a body is made when nobody has said: bought parts are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
-  if (n.component || n.hardware) return 'none';
+  if (n.component || n.hardware || n.route || n.clip) return 'none';
   return getMaterial(n.material).group === 'Plastic' ? 'print' : 'cnc';
 }
 

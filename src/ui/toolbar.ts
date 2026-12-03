@@ -52,6 +52,9 @@ export function createToolbar(app: App) {
     update();
   };
   const measuring = () => app.viewport.measuring;
+  const routeTitle = 'Route a wire, air tube or hose: click where it starts and where it ends (W)';
+  const toggleRoute = () => (app.routing ? app.cancelRoute() : app.startRoute());
+  const routeBtns = [tool('route', 'Route', routeTitle, toggleRoute), tool('route', 'Wire up', 'Route the wires from a battery to a motor: click the battery, then the motor (W)', toggleRoute)];
   const combineBtns = {
     union: tool('union', 'Join', 'Join the selected bodies into one', () => app.combineSelected('union')),
     subtract: tool('subtract', 'Cut', 'Cut the other selected bodies away from the first one', () => app.combineSelected('subtract')),
@@ -71,7 +74,8 @@ export function createToolbar(app: App) {
       shapeBtn('slot', 'slot', 'Slot'),
       shapeBtn('gear', 'gear', 'Involute spur gear'),
       more,
-      tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
+      tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app)),
+      routeBtns[0]),
     group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, pattern),
     group('Edit', pushPull, move, rotate, editBtns.duplicate, editBtns.ungroup, editBtns.del),
     group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
@@ -96,7 +100,7 @@ export function createToolbar(app: App) {
   const restartBtn = tool('restore', 'Restart', 'Put every moving part back where it starts', () => app.viewport.restartRun());
   const run = h('div', { class: 'tool-set' },
     group('Motion', playBtn, restartBtn),
-    group('Add', tool('motor', 'Components', 'Motors, servos, fans and batteries', () => openLibrary(app))),
+    group('Add', tool('motor', 'Components', 'Motors, servos, fans and batteries', () => openLibrary(app)), routeBtns[1]),
   );
 
   el.append(design, sim, run);
@@ -121,6 +125,7 @@ export function createToolbar(app: App) {
     move.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'translate'));
     rotate.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'rotate'));
     measure.setAttribute('aria-pressed', String(!!app.viewport && measuring()));
+    for (const b of routeBtns) b.setAttribute('aria-pressed', String(!!app.routing));
 
     const s = app.store.doc.sim;
     const hasBody = !!s?.body;

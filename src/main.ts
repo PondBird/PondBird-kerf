@@ -20,6 +20,7 @@ import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
 import { h, isTyping, menuButton, svgIcon } from './ui/dom';
 import type { ViewName } from './viewport/viewport';
+import { CABLES, cableType } from './core/route';
 
 async function start() {
   const root = document.getElementById('app')!;
@@ -109,7 +110,16 @@ async function start() {
       h('button', { class: 'btn primary', type: 'button', onclick: () => app.addShape('box') }, svgIcon(ICONS.box, 16), 'Add a box'),
       h('button', { class: 'btn', type: 'button', onclick: () => openStart(app) }, svgIcon(ICONS.template, 16), 'Browse templates'),
       h('button', { class: 'btn', type: 'button', onclick: () => setAssistant(true) }, svgIcon(ICONS.sparkle, 16), 'Ask the assistant')));
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, legend.el, h('footer', { class: 'statusbar' }, status, dfmBtn, selInfo));
+  // the cable Route lays next, shown while the ends are being picked
+  const KIND_LABEL = { wire: 'Wires', tube: 'Air tubes', hose: 'Hydraulic hoses' } as const;
+  const cableSelect = h('select', { 'aria-label': 'Cable', onchange: () => app.setRouteCable(cableSelect.value) },
+    (Object.keys(KIND_LABEL) as (keyof typeof KIND_LABEL)[]).map((k) => h('optgroup', { label: KIND_LABEL[k] },
+      CABLES.filter((c) => c.kind === k).map((c) => h('option', { value: c.id }, c.name)))));
+  const routeInfo = h('span', { class: 'route-info' });
+  const routeBar = h('div', { class: 'route-bar', role: 'group', 'aria-label': 'Route', hidden: true },
+    svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
+    h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, legend.el, h('footer', { class: 'statusbar' }, status, dfmBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -153,6 +163,12 @@ async function start() {
     else { tree.render(); props.render(); }
     legend.render();
     orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
+    routeBar.hidden = !app.routing;
+    if (app.routing) {
+      const c = cableType(app.routing.cable);
+      if (cableSelect.value !== c.id) cableSelect.value = c.id;
+      routeInfo.textContent = `bends to ${c.bend} mm${c.amps ? `, ${c.amps} A` : c.bar ? `, ${c.bar} bar` : ''}`;
+    }
     const sel = app.store.selection;
     emptyCard.hidden = isSim || isRun || doc.order.length > 0;
     status.textContent = app.status || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
@@ -204,7 +220,8 @@ async function start() {
         if (app.mode === 'design') app.deleteSelected();
         break;
       case 'Escape':
-        if (app.mounting) app.cancelMount();
+        if (app.routing) app.cancelRoute();
+        else if (app.mounting) app.cancelMount();
         else if (app.facePick) app.setFacePick(null);
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
         else if (app.viewport.pushPull) app.viewport.setPushPull(false);
@@ -226,6 +243,10 @@ async function start() {
       }
       case 'p': case 'P':
         if (app.mode === 'design') { app.viewport.setPushPull(!app.viewport.pushPull); render(); }
+        break;
+      case 'w': case 'W':
+        if (app.mode === 'simulate') break;
+        if (app.routing) app.cancelRoute(); else app.startRoute();
         break;
       case 'm': case 'M':
         if (app.mode === 'design') { app.viewport.setMeasuring(!app.viewport.measuring); render(); }
