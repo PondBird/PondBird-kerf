@@ -177,14 +177,25 @@ async function start() {
         break;
       case 'Escape':
         if (app.facePick) app.setFacePick(null);
+        else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
+        else if (app.viewport.pushPull) app.viewport.setPushPull(false);
         else if (app.viewport.measuring) app.viewport.setMeasuring(false);
         else app.store.select([]);
+        render();
         break;
       case 'g': case 'G':
-        if (app.mode === 'design') { app.viewport.setMeasuring(false); app.viewport.setGizmoMode(app.viewport.gizmoMode === 'translate' ? null : 'translate'); render(); }
+      case 'r': case 'R': {
+        if (app.mode !== 'design') break;
+        const mode = e.key.toLowerCase() === 'g' ? 'translate' : 'rotate';
+        const was = app.viewport.pushPull || app.viewport.measuring;
+        app.viewport.setMeasuring(false);
+        app.viewport.setPushPull(false);
+        app.viewport.setGizmoMode(app.viewport.gizmoMode === mode && !was ? null : mode);
+        render();
         break;
-      case 'r': case 'R':
-        if (app.mode === 'design') { app.viewport.setMeasuring(false); app.viewport.setGizmoMode(app.viewport.gizmoMode === 'rotate' ? null : 'rotate'); render(); }
+      }
+      case 'p': case 'P':
+        if (app.mode === 'design') { app.viewport.setPushPull(!app.viewport.pushPull); render(); }
         break;
       case 'm': case 'M':
         if (app.mode === 'design') { app.viewport.setMeasuring(!app.viewport.measuring); render(); }

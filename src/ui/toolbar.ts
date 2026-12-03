@@ -3,6 +3,7 @@ import type { ShapeType, SimResolution } from '../core/types';
 import { SHAPE_LABEL } from '../core/doc';
 import { ICONS } from './icons';
 import { h, menuButton, svgIcon } from './dom';
+import { openLibrary } from './library';
 
 type IconName = keyof typeof ICONS;
 
@@ -36,12 +37,18 @@ export function createToolbar(app: App) {
     { label: 'Circular pattern', hint: 'bolt circles', action: () => app.patternSelected('circular') },
     { label: 'Mirror', hint: 'across YZ', action: () => app.patternSelected('mirror') },
   ]);
+  const pushPull = tool('pushpull', 'Push/pull', 'Drag a flat face to make a part longer or shorter, or to extrude it (P)', () => {
+    app.viewport.setPushPull(!app.viewport.pushPull);
+    update();
+  });
   const move = tool('move', 'Move', 'Move the selected part (G)', () => setGizmo('translate'));
   const rotate = tool('rotate', 'Rotate', 'Rotate the selected part (R)', () => setGizmo('rotate'));
   const measure = tool('measure', 'Measure', 'Measure between two points (M)', () => app.viewport.setMeasuring(!measuring()));
   const setGizmo = (mode: 'translate' | 'rotate') => {
     app.viewport.setMeasuring(false);
-    app.viewport.setGizmoMode(app.viewport.gizmoMode === mode ? null : mode);
+    const was = app.viewport.pushPull;
+    app.viewport.setPushPull(false);
+    app.viewport.setGizmoMode(app.viewport.gizmoMode === mode && !was ? null : mode);
     update();
   };
   const measuring = () => app.viewport.measuring;
@@ -63,10 +70,11 @@ export function createToolbar(app: App) {
       shapeBtn('hole', 'hole', 'Standard metric hole: select a body first to place it through that body'),
       shapeBtn('slot', 'slot', 'Slot'),
       shapeBtn('gear', 'gear', 'Involute spur gear'),
-      more),
+      more,
+      tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
     group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, pattern),
-    group('Edit', editBtns.duplicate, editBtns.ungroup, editBtns.del),
-    group('Inspect', move, rotate, measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
+    group('Edit', pushPull, move, rotate, editBtns.duplicate, editBtns.ungroup, editBtns.del),
+    group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
   );
 
   // ---- simulate mode
@@ -96,8 +104,10 @@ export function createToolbar(app: App) {
     editBtns.del.disabled = sel.length === 0;
     const one = sel.length === 1 ? app.store.doc.nodes[sel[0]] : null;
     editBtns.ungroup.disabled = !one || one.kind === 'part';
-    move.setAttribute('aria-pressed', String(app.viewport?.gizmoMode === 'translate'));
-    rotate.setAttribute('aria-pressed', String(app.viewport?.gizmoMode === 'rotate'));
+    const plain = !!app.viewport && !app.viewport.pushPull && !measuring();
+    pushPull.setAttribute('aria-pressed', String(!!app.viewport?.pushPull));
+    move.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'translate'));
+    rotate.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'rotate'));
     measure.setAttribute('aria-pressed', String(!!app.viewport && measuring()));
 
     const s = app.store.doc.sim;

@@ -6,6 +6,7 @@ import {
 } from './core/doc';
 import type { CombineOp, Doc, PatternSpec, ShapeType, SimResolution, Vec3 } from './core/types';
 import { findInterference, toBufferGeometry } from './core/analysis';
+import { dropAt, insertComponent } from './core/components';
 import { download, fileBase, to3MF, toGLB, toOBJ, toSTL, zipStore, type ExportBody } from './core/export';
 import { Viewport } from './viewport/viewport';
 import { createBackend } from '@backend';
@@ -84,7 +85,7 @@ export class App {
     this.viewport.applySnap();
     this.viewport.onFacePick = (kind, face) => (kind === 'fixed' ? this.addFixed(face) : this.addLoad(face));
     this.store.subscribe((e) => {
-      if (e.doc && !this.facePick && !this.viewport.measuring) this.status = '';
+      if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
       if (e.doc) this.evaluate();
       if (e.doc || e.selection) this.refreshSimView();
       if (e.doc) this.scheduleSave();
@@ -225,6 +226,36 @@ export class App {
     if (shape === 'hole' && selectAfter.length === 2) {
       this.setStatus(`Hole placed through ${doc.nodes[target!]?.name}. Move it into place, then choose Cut.`);
     }
+  }
+
+  /**
+   * Adds a ready-made component: on top of the selected body, or beside the
+   * design, standing on the ground.
+   */
+  addComponent(id: string, options: Record<string, string> = {}) {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((s) => doc.order.includes(s));
+    const targetBox = sel.length === 1 ? this.worldBox(sel[0]) : null;
+    const scene = this.viewport.sceneBounds();
+    const nid = this.tryApply('Add component', (d) => {
+      const top = insertComponent(d, id, options);
+      const m = this.engine.worldSolid(d, top);
+      if (!m) return top;
+      const b = m.boundingBox();
+      m.delete();
+      if (targetBox) {
+        const c = targetBox.getCenter(new Vector3());
+        dropAt(d, top, b, c.x, c.y, targetBox.max.z);
+      } else {
+        const half = (b.max[0] - b.min[0]) / 2;
+        dropAt(d, top, b, scene.isEmpty() ? 0 : scene.max.x + 10 + half, 0, 0);
+      }
+      return top;
+    });
+    if (!nid) return;
+    this.store.select([nid]);
+    this.viewport.fitAll();
+    this.setStatus(`Added ${this.store.doc.nodes[nid].name}. Its parts are listed under it in Parts: select one to change its size.`);
   }
 
   worldBox(id: string): Box3 | null {

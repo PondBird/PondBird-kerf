@@ -1,5 +1,6 @@
 import { HOLE_TABLE } from '../core/holes';
 import { materialList } from './tools';
+import { componentCatalog } from '../core/components';
 
 const holeRows = HOLE_TABLE.map((h) =>
   `${h.size}: close ${h.close}, normal ${h.normal}, loose ${h.loose}, tap drill ${h.tap}, counterbore Ø${h.cboreDiameter}×${h.cboreDepth} deep, countersink Ø${h.csinkDiameter}`,
@@ -32,6 +33,10 @@ ${sample ? SAMPLE_TOOLS : ''}# Coordinate system and units
 - gear: module, teeth, thickness, pressure_angle (default 20), bore_diameter. Involute spur gear centred on Z; pitch diameter = module × teeth, tip diameter = module × (teeth + 2). Gears mesh when they share a module and their centre distance is module × (teeth1 + teeth2) / 2.
 - extrude: points, holes, height — any prismatic profile (L-brackets, gussets, custom plates)
 - revolve: points, angle — turned parts (shafts, flanges, bushings, pulleys)
+
+# Ready-made components
+Insert these with ${sample ? 'the add_component step' : 'add_component'} instead of modelling them from primitives. Each is one combined body at its datasheet size; position and rotation place its origin (given for each one below). Use them to design around: a motor mount needs the motor's pilot diameter and screw pattern, an enclosure needs the board's size, holes and ports. Do not stress test a component itself.
+${componentCatalog()}
 
 # Metric hole data (mm). ISO 273 clearance fits; tap drill for ISO coarse threads
 ${holeRows}
@@ -86,6 +91,7 @@ You have two tools. Work in as few rounds as you can: you get only a handful of 
 
 Steps for run_steps. Each is an object with an "op" field; ids are part ids such as "p3":
 - {"op":"create_part","shape":"box","params":{...},"name":"Base plate","position":[x,y,z],"rotation":[rx,ry,rz],"material":"aluminum_6061"} adds a part. Shapes and params are listed below; position, rotation and material are optional.
+- {"op":"add_component","component":"nema-17","options":{"length":"40"},"position":[x,y,z],"rotation":[rx,ry,rz],"name":"..."} inserts a ready-made component from the catalogue below; options, position, rotation and name are optional.
 - {"op":"update_part","id":"p3", ...} changes name, params (only those to change), position, rotation, material, visible, operation (union | subtract | intersect, for combined bodies) or pattern (count, step, count2, step2, axis, angle, plane, for patterns).
 - {"op":"combine","operation":"subtract","target_id":"$1","tool_ids":["$2","$3"],"name":"Plate with holes"} joins, cuts or intersects bodies at the same level of the tree into one combined body; for subtract, target_id is the body that is cut.
 - {"op":"create_pattern","type":"linear"|"circular"|"mirror","source_ids":[...],"count":4,"step":[x,y,z],"count2":2,"step2":[x,y,z],"axis":"z","angle":360,"plane":"yz","origin":[x,y,z],"name":"..."} repeats bodies. count includes the original; linear needs step; circular uses axis, angle and origin; mirror uses plane and origin.

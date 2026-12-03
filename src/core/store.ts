@@ -76,6 +76,24 @@ export class Store {
     this.emit({ doc: false, selection: false });
   }
 
+  /** Ends the batch and puts the document back as it was when the batch began. */
+  cancelBatch() {
+    if (!this.batch) return;
+    if (--this.batch.depth > 0) return;
+    const b = this.batch;
+    this.batch = null;
+    if (b.changed) {
+      this.doc = b.start;
+      this.pruneSelection();
+      this.emit({ doc: true, selection: false, label: `Cancel ${b.label}` });
+    } else {
+      this.emit({ doc: false, selection: false });
+    }
+  }
+
+  /** True while a batch is open (for example, while the assistant is replying). */
+  get inBatch() { return !!this.batch; }
+
   get canUndo() { return this.undoStack.length > 0 && !this.batch; }
   get canRedo() { return this.redoStack.length > 0 && !this.batch; }
   get undoLabel() { return this.undoStack.at(-1)?.label; }

@@ -13,6 +13,7 @@ import { HOLE_SIZES } from '../core/holes';
 import { getMaterial } from '../core/materials';
 import { worldMatrix } from '../core/doc';
 import { describeFace, faceBySide, planarFaces, toFaceRef, type Side } from '../sim/faces';
+import { COMPONENTS, getComponent, insertComponent } from '../core/components';
 import { verdict, type SimResult } from '../sim/run';
 
 export interface ToolContext {
@@ -89,6 +90,13 @@ export const schemas = {
     rotation: vec3('Rotation in degrees about X, Y, Z (XYZ Euler order). Default [0, 0, 0].').optional(),
     material: MaterialEnum.describe('Material id').optional(),
   }),
+  add_component: z.object({
+    component: z.enum(COMPONENTS.map((c) => c.id) as [string, ...string[]]).describe('Component id from the catalogue'),
+    options: z.record(z.string(), z.union([z.string(), z.number()])).describe('Option values, e.g. {"length": "40"} or {"size": "M3", "length": "12"}. Omitted options use the defaults.').optional(),
+    position: vec3('World position of the component\'s origin (see the catalogue). Default [0, 0, 0].').optional(),
+    rotation: vec3('Rotation in degrees about X, Y, Z (XYZ Euler order), about the component\'s origin. Default [0, 0, 0].').optional(),
+    name: z.string().optional(),
+  }),
   update_part: z.object({
     id: z.string(),
     name: z.string().optional(),
@@ -162,6 +170,7 @@ export type ToolName = keyof typeof schemas;
 const DESCRIPTIONS: Record<ToolName, string> = {
   get_design: 'Returns the full feature tree with every part\'s id, parameters, world position and rotation, material, and world bounding box. Call this when you need details that the model state in the latest message does not show, or after several changes to re-check positions.',
   create_part: 'Adds a new solid part. Use it for every new feature, including cutting tools (holes, pockets, slots) that you will subtract afterwards. Returns the new id and its world bounding box. Shapes are centred on their local origin except extrude and revolve, whose outline coordinates are used as given.',
+  add_component: 'Inserts a ready-made component (DC motor, stepper, servo, bearing, screw, nut, washer, T-slot extrusion, Arduino, Raspberry Pi, fan, battery) at its datasheet size, as one combined body whose parts stay editable. The catalogue in your instructions lists the ids, options and where each component\'s origin is. Returns the new body\'s id and world bounding box.',
   update_part: 'Changes an existing part, combined body or pattern: rename, edit dimensions, move or rotate (world coordinates, even for parts inside a group), change material, show or hide, switch a combined body\'s operation, or edit a pattern. Use this instead of deleting and re-creating, so the user keeps a clean history.',
   combine: 'Joins, cuts or intersects bodies into one combined body. The inputs stay editable inside it. Use subtract to make holes, pockets and slots: target_id is the body being cut, tool_ids are the cutters. All bodies must be at the same level of the tree.',
   create_pattern: 'Repeats bodies: linear (rows/grids), circular (bolt circles, spokes) or mirror (symmetric features). The result is one body that can be used as a tool in combine. Create the single source feature in its first position before patterning it.',
@@ -316,6 +325,14 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         }));
         const info = describeNode(store.doc, engine, id, true);
         return ok(`Added ${store.doc.nodes[id].name}`, info);
+      }
+
+      case 'add_component': {
+        const label = getComponent(input.component)?.name ?? input.component;
+        const id = store.apply(`Add ${label}`, (d) => insertComponent(d, input.component, input.options ?? {}, {
+          position: input.position as Vec3, rotation: input.rotation as Vec3, name: input.name,
+        }));
+        return ok(`Added ${store.doc.nodes[id].name}`, describeNode(store.doc, engine, id, true));
       }
 
       case 'update_part': {

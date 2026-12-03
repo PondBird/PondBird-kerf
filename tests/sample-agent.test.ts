@@ -119,6 +119,23 @@ describe('assistant inside Claude', () => {
     expect(store.doc.order).toHaveLength(0);
   });
 
+  it('inserts a component from the catalogue and builds a mount around it', async () => {
+    const { results } = fakeClaude([[
+      { op: 'add_component', component: 'nema-17', options: { length: 48 }, position: [0, 0, 60], rotation: [90, 0, 0] },
+      { op: 'create_part', shape: 'box', name: 'Mount plate', params: { width: 60, depth: 5, height: 60 }, position: [0, 2.5, 60] },
+      { op: 'check_fit', ids: ['$1', '$2'] },
+    ]]);
+    const { store, events, assistant } = setup();
+    await assistant.send('Add a NEMA 17 and a plate', events, new AbortController().signal);
+    const out = JSON.parse(results[0]);
+    const motor = out.steps[0];
+    expect(store.doc.nodes[motor.id].name).toBe('NEMA 17 stepper, 48 mm');
+    // shaft along -Y after turning +Z by 90° about X; body behind it toward +Y
+    expect(motor.result.bbox.min[1]).toBeCloseTo(-24, 0);
+    expect(motor.result.bbox.max[1]).toBeCloseTo(48, 0);
+    expect(events.rows[0]).toMatch(/^add_component: Added NEMA 17 stepper/);
+  });
+
   it('sets up and runs a stress test as one step', async () => {
     const { results } = fakeClaude([[...PLATE, {
       op: 'stress_test', body_id: '$4', fixed_faces: [{ side: '-z' }], loads: [{ side: '+z', force: [0, 0, -300] }], resolution: 'coarse',

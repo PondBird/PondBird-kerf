@@ -13,7 +13,9 @@ import type { Store } from '../core/store';
 import type { EvalResult, GeometryEngine } from '../core/kernel';
 import type { DocNode, Vec3 } from '../core/types';
 import { getMaterial } from '../core/materials';
-import { worldMatrix, worldTransform, setWorldTransform, getNode } from '../core/doc';
+import { worldMatrix, worldTransform, setWorldTransform, getNode, topLevelOf } from '../core/doc';
+import { applyPushPull, findPushPull, pushPullLabel, resetDoc, type PushPull } from '../core/pushpull';
+import type { Doc } from '../core/types';
 import { toBufferGeometry } from '../core/analysis';
 import { fmt } from '../core/expr';
 import type { SimSetup } from '../core/types';
@@ -56,6 +58,8 @@ interface BodyObj {
 }
 
 interface GeoEntry { geometry: BufferGeometry; edges: BufferGeometry; used: boolean }
+
+const PUSH_PULL_HINT = 'Drag a flat face. The end faces of boxes, cylinders, gears and holes change that part\'s size; other faces grow an extrusion. Hold Alt to always extrude, Shift for 0.1 mm steps.';
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
@@ -164,7 +168,14 @@ export class Viewport {
     el.addEventListener('pointerup', (e) => this.onPointerUp(e));
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
     el.addEventListener('pointerleave', () => this.setHover(null));
-    el.addEventListener('dblclick', () => this.fitSelection());
+    el.addEventListener('dblclick', () => { if (!this.pushPull) this.fitSelection(); });
+    // push/pull listens on the container in the capture phase, so a drag on a face
+    // starts before the orbit controls see the pointer
+    container.addEventListener('pointerdown', (e) => this.onPushPullDown(e), true);
+    container.addEventListener('pointermove', (e) => this.onPushPullMove(e), true);
+    container.addEventListener('pointerup', (e) => this.onPushPullUp(e), true);
+    container.addEventListener('pointercancel', (e) => { if (this.ppDrag?.pointerId === e.pointerId) this.cancelPushPull(); }, true);
+    this.scene.add(this.ppGroup);
 
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
@@ -372,7 +383,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.simMode) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -446,7 +457,7 @@ export class Viewport {
   private updateDimensions() {
     this.clearGroup(this.dims);
     const sel = this.store.selection;
-    if (sel.length !== 1 || this.measuring || this.simMode) return;
+    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode) return;
     let box = new Box3();
     const b = this.bodies.get(sel[0]);
     if (b && b.group.visible) box.expandByObject(b.mesh, true);
@@ -498,6 +509,7 @@ export class Viewport {
   // ---------------------------------------------------------------- measure
 
   setMeasuring(on: boolean) {
+    if (on && this.pushPull) this.setPushPull(false);
     this.measuring = on;
     this.measurePts = [];
     this.clearGroup(this.measureGroup);
@@ -620,6 +632,12 @@ export class Viewport {
       this.showHoverFace(this.faceUnder(e));
       return;
     }
+    if (this.pushPull) {
+      const under = this.pushPullTarget(e);
+      this.showPushPullFace(under);
+      this.renderer.domElement.style.cursor = under ? 'grab' : '';
+      return;
+    }
     const hit = this.raycast(e)[0];
     this.setHover(hit ? (hit.object.userData.id as string) : null);
   }
@@ -627,13 +645,221 @@ export class Viewport {
   private setHover(id: string | null) {
     if (this.hovered === id) return;
     this.hovered = id;
-    if (!this.measuring) this.renderer.domElement.style.cursor = id ? 'pointer' : '';
+    if (!this.measuring && !this.pushPull) this.renderer.domElement.style.cursor = id ? 'pointer' : '';
     this.onHover?.(id);
     for (const [bid, b] of this.bodies) {
       if (b.isCutter || this.store.selection.includes(bid)) continue;
       const mat = b.edges.material as LineBasicMaterial;
       mat.color.copy(bid === id ? COLORS.dykemSoft : COLORS.ink);
     }
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- push/pull
+
+  pushPull = false;
+  private ppGroup = new Group();
+  private ppFace: { id: string; face: PlanarFace; mesh: Mesh } | null = null;
+  private ppDrag: {
+    pp: PushPull; label: string; start: Doc; pointerId: number;
+    origin: Vector3; normal: Vector3; t0: number | null; y0: number;
+    x: number; y: number; fine: boolean; applied: number; frame: number;
+  } | null = null;
+
+  /** Push/pull mode: drag a flat face to resize the part it belongs to, or extrude it. */
+  setPushPull(on: boolean) {
+    if (on && this.measuring) this.setMeasuring(false);
+    this.cancelPushPull();
+    this.pushPull = on;
+    this.showPushPullFace(null);
+    this.renderer.domElement.style.cursor = '';
+    this.onMeasure?.(on ? PUSH_PULL_HINT : null);
+    this.attachGizmo();
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  /** Stops a push/pull drag and puts the design back. Returns false when no drag was under way. */
+  cancelPushPull(): boolean {
+    const d = this.ppDrag;
+    if (!d) return false;
+    this.ppDrag = null;
+    if (d.frame) cancelAnimationFrame(d.frame);
+    if (this.renderer.domElement.hasPointerCapture(d.pointerId)) this.renderer.domElement.releasePointerCapture(d.pointerId);
+    this.controls.enabled = true;
+    this.clearGroup(this.ppGroup);
+    this.store.cancelBatch();
+    this.onMeasure?.(PUSH_PULL_HINT);
+    this.updateDimensions();
+    this.invalidate();
+    return true;
+  }
+
+  /** The flat face under the pointer, in its top-level body. */
+  private pushPullTarget(e: { offsetX: number; offsetY: number }): { id: string; face: PlanarFace; point: Vector3 } | null {
+    const hit = this.raycast(e)[0];
+    if (!hit || !hit.face) return null;
+    const id = hit.object.userData.id as string;
+    const b = this.bodies.get(id);
+    if (!b) return null;
+    const local = hit.point.clone().applyMatrix4(b.group.matrixWorld.clone().invert());
+    const face = faceAt(this.facesOf(id), local, hit.face.normal);
+    return face ? { id, face, point: hit.point.clone() } : null;
+  }
+
+  private showPushPullFace(t: { id: string; face: PlanarFace } | null) {
+    if (this.ppFace && t && this.ppFace.id === t.id && this.ppFace.face === t.face) return;
+    if (this.ppFace) {
+      this.ppFace.mesh.removeFromParent();
+      this.ppFace.mesh.geometry.dispose();
+      (this.ppFace.mesh.material as Material).dispose();
+      this.ppFace = null;
+    }
+    const b = t ? this.bodies.get(t.id) : null;
+    if (t && b) {
+      const mesh = this.faceMesh(t.face, COLORS.dykem, 0.32);
+      b.group.add(mesh);
+      this.ppFace = { id: t.id, face: t.face, mesh };
+    }
+    this.invalidate();
+  }
+
+  /** Where the pointer's ray passes closest to the line through `origin` along `normal`, as a distance along it. */
+  private axisParam(e: { offsetX: number; offsetY: number }, origin: Vector3, normal: Vector3): number | null {
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    const { origin: c, direction: dir } = this.raycaster.ray;
+    const b = normal.dot(dir);
+    const denom = 1 - b * b;
+    if (denom < 0.02) return null; // looking straight down the line
+    const w = origin.clone().sub(c);
+    return (b * dir.dot(w) - normal.dot(w)) / denom;
+  }
+
+  private onPushPullDown(e: PointerEvent) {
+    if (!this.pushPull || this.simMode || this.ppDrag || e.button !== 0 || e.target !== this.renderer.domElement) return;
+    const t = this.pushPullTarget(e);
+    if (!t) return; // empty space: orbit as usual
+    e.stopPropagation();
+    e.preventDefault();
+    if (this.store.inBatch) {
+      this.onMeasure?.('Wait for the assistant to finish its reply before changing the design.');
+      return;
+    }
+    const doc = this.store.doc;
+    const pp = findPushPull(doc, this.engine, t.id, t.face, t.point, { extrude: e.altKey || e.ctrlKey || e.metaKey });
+    if (!pp) {
+      this.onMeasure?.('That face cannot be pushed or pulled. Try a flat face.');
+      return;
+    }
+    const b = this.bodies.get(t.id)!;
+    const normal = t.face.normal.clone().transformDirection(b.group.matrixWorld);
+    this.controls.enabled = false;
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    this.renderer.domElement.style.cursor = 'grabbing';
+    const label = pp.kind === 'resize' ? `Resize ${pp.partName}` : 'Extrude face';
+    this.store.beginBatch(label);
+    this.ppDrag = {
+      pp, label, start: doc, pointerId: e.pointerId, origin: t.point, normal,
+      t0: this.axisParam(e, t.point, normal), y0: e.offsetY,
+      x: e.offsetX, y: e.offsetY, fine: e.shiftKey, applied: 0, frame: 0,
+    };
+    this.showPushPullFace(null);
+    this.drawPushPull();
+  }
+
+  private onPushPullMove(e: PointerEvent) {
+    const d = this.ppDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    e.stopPropagation();
+    d.x = e.offsetX;
+    d.y = e.offsetY;
+    d.fine = e.shiftKey;
+    if (!d.frame) d.frame = requestAnimationFrame(() => { d.frame = 0; this.stepPushPull(); });
+  }
+
+  private onPushPullUp(e: PointerEvent) {
+    const d = this.ppDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    e.stopPropagation();
+    if (d.frame) cancelAnimationFrame(d.frame);
+    d.x = e.offsetX;
+    d.y = e.offsetY;
+    this.stepPushPull();
+    if (d.applied === 0) { this.cancelPushPull(); return; }
+    this.ppDrag = null;
+    if (this.renderer.domElement.hasPointerCapture(d.pointerId)) this.renderer.domElement.releasePointerCapture(d.pointerId);
+    this.controls.enabled = true;
+    this.renderer.domElement.style.cursor = '';
+    this.clearGroup(this.ppGroup);
+    this.store.endBatch();
+    const doc = this.store.doc;
+    if (doc.nodes[d.pp.bodyId]) this.store.select([topLevelOf(doc, d.pp.bodyId)]);
+    this.onMeasure?.(`${pushPullLabel(d.pp, d.applied, true)}. Ctrl+Z undoes it. Press Esc to stop push/pull.`);
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  /** Distance the face has been dragged, snapped. */
+  private pushPullDistance(d: NonNullable<typeof this.ppDrag>): number | null {
+    let raw: number | null;
+    if (d.t0 !== null) {
+      const t = this.axisParam({ offsetX: d.x, offsetY: d.y }, d.origin, d.normal);
+      raw = t === null ? null : t - d.t0;
+    } else {
+      // looking straight along the face's normal: dragging up pulls the face toward the camera
+      const toCam = this.camera.position.clone().sub(d.origin).dot(d.normal) >= 0 ? 1 : -1;
+      raw = (d.y0 - d.y) * this.worldPerPixel(d.origin) * toCam;
+    }
+    if (raw === null || !Number.isFinite(raw)) return null;
+    const step = d.fine || !(this.snap.move > 0) ? 0.1 : this.snap.move;
+    const r = (v: number) => Number(v.toFixed(4));
+    if (d.pp.kind === 'resize') {
+      // snap the resulting size, not the distance, so a 46.5 mm part steps to 47, 48...
+      const size = Math.round((d.pp.start + d.pp.sign * raw) / step) * step;
+      return r((size - d.pp.start) * d.pp.sign);
+    }
+    return r(Math.round(raw / step) * step);
+  }
+
+  private stepPushPull() {
+    const d = this.ppDrag;
+    if (!d) return;
+    const dist = this.pushPullDistance(d);
+    if (dist === null || dist === d.applied) return;
+    try {
+      this.store.apply(d.label, (doc) => {
+        resetDoc(doc, d.start);
+        if (dist !== 0) applyPushPull(doc, d.pp, dist);
+      });
+      d.applied = dist;
+    } catch {
+      // a size the shape cannot take (a slot narrower than it is long, a hole shallower than its counterbore): keep the last one
+    }
+    this.onMeasure?.(pushPullLabel(d.pp, d.applied));
+    this.drawPushPull();
+  }
+
+  /** A line from where the face started to where it is now, with the size. */
+  private drawPushPull() {
+    const d = this.ppDrag;
+    this.clearGroup(this.ppGroup);
+    if (!d) return;
+    const end = d.origin.clone().addScaledVector(d.normal, d.applied);
+    const tick = this.worldPerPixel(d.origin) * 4;
+    const pts = [d.origin, end];
+    if (d.applied !== 0) {
+      const side = new Vector3().crossVectors(d.normal, this.camera.up).normalize();
+      if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+      pts.push(end.clone().addScaledVector(side, -tick), end.clone().addScaledVector(side, tick));
+    }
+    const line = new LineSegments(new BufferGeometry().setFromPoints(pts), new LineBasicMaterial({ color: COLORS.dykem, depthTest: false }));
+    line.renderOrder = 11;
+    const el = document.createElement('div');
+    el.className = 'dim-label measure';
+    el.textContent = pushPullLabel(d.pp, d.applied);
+    const label = new CSS2DObject(el);
+    label.position.copy(end).addScaledVector(d.normal, tick * 5);
+    this.ppGroup.add(line, label);
     this.invalidate();
   }
 
@@ -664,6 +890,7 @@ export class Viewport {
 
   /** Simulation workspace: hides dimensions and the move gizmo and fades other bodies. */
   setSimMode(on: boolean, body: string | null) {
+    if (on && this.pushPull) this.setPushPull(false);
     this.simMode = on;
     this.simBody = on ? body : null;
     if (!on) this.setFacePick(null);

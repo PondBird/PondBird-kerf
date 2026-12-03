@@ -10,6 +10,7 @@ const MOUSE: [string, string][] = [
   ['Select a part', 'Click it in the view or in the Parts list'],
   ['Select several', 'Shift-click'],
   ['Zoom to a part', 'Double-click it'],
+  ['Resize or extrude a face', 'Press P, then drag the face'],
 ];
 
 const KEYS: [string, string][] = [
@@ -21,14 +22,17 @@ const KEYS: [string, string][] = [
   ['Delete', 'Delete the selection'],
   ['G', 'Move the selected part'],
   ['R', 'Rotate the selected part'],
+  ['P', 'Push/pull: drag a flat face to resize or extrude it'],
   ['M', 'Measure between two points'],
   ['F', 'Fit the selection, or everything'],
-  ['Esc', 'Stop picking or measuring, then clear the selection'],
+  ['Esc', 'Stop push/pull, picking or measuring, then clear the selection'],
   ['?', 'Open this help'],
 ];
 
 const TIPS: [string, string][] = [
   ['Cutting', 'Select the body you want to keep first, then shift-click the parts to cut away, and choose Cut. Holes and slots stay editable inside the result.'],
+  ['Push/pull', 'Press P, then drag a flat face. The ends of boxes, cylinders, slots, gears and holes change that part\'s size and the opposite face stays put. Any other flat face grows a new extrusion, or cuts a pocket if you push it in. Hold Alt to always extrude, Shift for 0.1 mm steps.'],
+  ['Components', 'Components in the toolbar adds motors, steppers, servos, bearings, screws, nuts, T-slot extrusion, boards, fans and batteries at their datasheet sizes. With a body selected, the component goes on top of it. Its parts stay editable in the Parts list.'],
   ['Exact positions', 'Every number field takes sums and units: 25.4*2, 1in, 40 + 2*3. Sizes are in millimetres.'],
   ['Patterns', 'Pattern repeats the selection in a row, a grid, a circle (bolt circles) or a mirror image.'],
   ['Stress tests', 'Fix the faces that are bolted or resting on something, push on the face that carries the load, and run. Red is the highest stress. A safety factor under 1.5 means the part is close to yielding.'],

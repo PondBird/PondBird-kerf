@@ -23,8 +23,18 @@ export function kernel(): ManifoldToplevel {
   return wasm;
 }
 
+/**
+ * Column-major matrix for manifold. Entries within rounding error of 0 or ±1 are made
+ * exact, so a 90° turn is exactly 90° and faces meant to be flush really are flush
+ * (otherwise a cut can leave a sliver a few femtometres thick).
+ */
 export function toMat4(m: Matrix4): Mat4 {
-  return Array.from(m.elements) as unknown as Mat4;
+  return Array.from(m.elements, (v, i) => {
+    if (i >= 12) return v; // translation
+    if (Math.abs(v) < 1e-12) return 0;
+    if (Math.abs(Math.abs(v) - 1) < 1e-12) return Math.sign(v);
+    return v;
+  }) as unknown as Mat4;
 }
 
 /** Runs fn with a scratch list; everything pushed to it is deleted afterwards. */

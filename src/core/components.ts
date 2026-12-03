@@ -1,0 +1,549 @@
+/**
+ * Ready-made components: motors, bearings, fasteners, frame profiles, boards,
+ * fans and batteries, at the sizes in their usual datasheets. Each one is built
+ * from ordinary parts joined into one body, so its pieces stay editable in the
+ * Parts list (a longer shaft, a different extrusion length...).
+ *
+ * Every component is built in its own frame (see `origin`) and then placed.
+ * Internal details (windings, threads, chips) are left out: the outside shape is
+ * what matters for mounts, clearances and enclosures.
+ */
+import { Matrix4, Vector3 } from 'three';
+import type { Doc, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
+import { addPart, combine, composeMatrix, createPattern, decompose, descendants, getNode, worldMatrix } from './doc';
+
+export type ComponentCategory = 'Motors' | 'Bearings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
+export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Bearings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
+
+export interface ComponentOption {
+  key: string;
+  label: string;
+  values: string[];
+  default: string;
+}
+
+export interface ComponentDef {
+  id: string;
+  name: string;
+  category: ComponentCategory;
+  /** Key sizes, one or two sentences. */
+  summary: string;
+  /** Where the component's origin is and which way it faces. */
+  origin: string;
+  options?: ComponentOption[];
+  /** Builds the component at its own origin and returns the id of its top-level body. */
+  build(doc: Doc, o: Record<string, string>): string;
+}
+
+// ---------------------------------------------------------------------------
+// Building helpers
+// ---------------------------------------------------------------------------
+
+interface PartSpec {
+  name: string;
+  params: ShapeParams;
+  at?: Vec3;
+  rot?: Vec3;
+  material?: string;
+}
+
+const part = (doc: Doc, shape: ShapeType, s: PartSpec) =>
+  addPart(doc, { shape, name: s.name, params: s.params, position: s.at ?? [0, 0, 0], rotation: s.rot ?? [0, 0, 0], material: s.material });
+
+type Look = { material: string; color: string };
+
+/** Names the finished component and gives it its colour and material, inside and out. */
+function finish(doc: Doc, id: string, name: string, look: Look): string {
+  const n = getNode(doc, id);
+  n.name = name;
+  n.color = look.color;
+  for (const c of [id, ...descendants(doc, id)]) getNode(doc, c).material = look.material;
+  return id;
+}
+
+/** Joins parts into one body (or returns the single part). */
+const join = (doc: Doc, name: string, ids: string[]) => (ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0]);
+
+/** Joins parts into the finished component. */
+const body = (doc: Doc, name: string, ids: string[], look: Look) => finish(doc, join(doc, name, ids), name, look);
+
+/** Cuts `tools` out of `target`, keeping the result's name. */
+function cut(doc: Doc, target: string, tools: string[], name: string): string {
+  return combine(doc, 'subtract', target, tools, name);
+}
+
+/** A cylinder standing on z0, `h` tall. */
+const cyl = (doc: Doc, name: string, d: number, z0: number, h: number, x = 0, y = 0) =>
+  part(doc, 'cylinder', { name, params: { diameter: d, height: h }, at: [x, y, z0 + h / 2] });
+
+/** A box spanning [x0, x1] × [y0, y1] × [z0, z1]. */
+const block = (doc: Doc, name: string, x0: number, x1: number, y0: number, y1: number, z0: number, z1: number) =>
+  part(doc, 'box', { name, params: { width: x1 - x0, depth: y1 - y0, height: z1 - z0 }, at: [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2] });
+
+/** A round shaft from z0 to z1 with a D-flat over its last `flatLength` mm, `across` mm across the flat. */
+function dShaft(doc: Doc, d: number, z0: number, z1: number, across: number, flatLength: number): string {
+  const shaft = cyl(doc, 'Round shaft', d, z0, z1 - z0);
+  const depth = d - across;
+  const flat = block(doc, 'Shaft flat', -d, d, d / 2 - depth, d, z1 - flatLength, z1 + 0.5);
+  return cut(doc, shaft, [flat], 'Shaft');
+}
+
+/** Holes on the mounting face (z = 0), pointing into the body. */
+function faceHoles(doc: Doc, size: string, fit: 'tap' | 'normal', depth: number, points: Vec2[], name: string): string {
+  const ids = points.map(([x, y], i) => part(doc, 'hole', {
+    name: `${size} hole ${i + 1}`, params: { size, fit, depth: depth + 0.5 }, at: [x, y, -(depth + 0.5) / 2 + 0.5],
+  }));
+  return ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0];
+}
+
+function hexagon(acrossFlats: number): Vec2[] {
+  const R = acrossFlats / Math.sqrt(3);
+  return Array.from({ length: 6 }, (_, i) => {
+    const a = (Math.PI / 3) * i + Math.PI / 6;
+    return [round(R * Math.cos(a)), round(R * Math.sin(a))] as Vec2;
+  });
+}
+
+const round = (v: number) => {
+  const x = Number(v.toFixed(4));
+  return Object.is(x, -0) ? 0 : x;
+};
+
+
+const STEEL = { material: 'steel_1018', color: '#a9b0b7' };
+
+// ---------------------------------------------------------------------------
+// Motors
+// ---------------------------------------------------------------------------
+
+const MOTOR_ORIGIN = 'centre of the mounting face, shaft along +Z, body toward -Z';
+
+function canMotor(doc: Doc, s: {
+  name: string; can: number; length: number; flats?: number; boss: [number, number]; shaft: [number, number];
+  rearBoss?: [number, number]; holes?: { size: string; depth: number; spacing: number };
+}): string {
+  const ids: string[] = [];
+  const canPart = cyl(doc, 'Round can', s.can, -s.length, s.length);
+  if (s.flats) {
+    const keep = block(doc, 'Can flats', -s.can, s.can, -s.flats / 2, s.flats / 2, -s.length - 1, 1);
+    ids.push(combine(doc, 'intersect', canPart, [keep], 'Can'));
+  } else {
+    ids.push(canPart);
+  }
+  ids.push(cyl(doc, 'Front bearing boss', s.boss[0], 0, s.boss[1]));
+  ids.push(cyl(doc, 'Shaft', s.shaft[0], -2, s.boss[1] + s.shaft[1] + 2));
+  if (s.rearBoss) ids.push(cyl(doc, 'Rear bearing boss', s.rearBoss[0], -s.length - s.rearBoss[1], s.rearBoss[1]));
+  let id = join(doc, 'Motor body', ids);
+  if (s.holes) {
+    const h = s.holes.spacing / 2;
+    const holes = faceHoles(doc, s.holes.size, 'tap', s.holes.depth, [[-h, 0], [h, 0]], `${s.holes.size} mounting holes`);
+    id = cut(doc, id, [holes], s.name);
+  }
+  return finish(doc, id, s.name, STEEL);
+}
+
+const NEMA = {
+  '17': { side: 42.3, corner: 4, pilot: [22, 2], shaft: 5, flat: 4.5, shaftLength: 24, holeSize: 'M3', fit: 'tap' as const, holeDepth: 4.5, pitch: 31, lengths: ['34', '40', '48', '60'], length: '40' },
+  '23': { side: 56.4, corner: 5, pilot: [38.1, 1.6], shaft: 6.35, flat: 5.8, shaftLength: 20.6, holeSize: 'M5', fit: 'normal' as const, holeDepth: 5, pitch: 47.14, lengths: ['41', '56', '76'], length: '56' },
+};
+
+function stepper(frame: '17' | '23'): ComponentDef {
+  const f = NEMA[frame];
+  return {
+    id: `nema-${frame}`,
+    name: `NEMA ${frame} stepper motor`,
+    category: 'Motors',
+    summary: frame === '17'
+      ? '42.3 mm square, Ø22 mm pilot, Ø5 mm D-shaft 24 mm long, 4 × M3 tapped holes on a 31 mm square. About 280 g with a 40 mm body.'
+      : '56.4 mm square, Ø38.1 mm pilot, Ø6.35 mm shaft 20.6 mm long, 4 × Ø5.5 holes on a 47.14 mm square. About 700 g with a 56 mm body.',
+    origin: MOTOR_ORIGIN,
+    options: [{ key: 'length', label: 'Body length (mm)', values: f.lengths, default: f.length }],
+    build(doc, o) {
+      const L = Number(o.length);
+      const bodyPart = part(doc, 'box', { name: 'Body', params: { width: f.side, depth: f.side, height: L, corner_radius: f.corner }, at: [0, 0, -L / 2] });
+      const pilot = cyl(doc, 'Pilot boss', f.pilot[0], 0, f.pilot[1]);
+      const shaft = dShaft(doc, f.shaft, -2, f.shaftLength, f.flat, 15);
+      const name = `NEMA ${frame} stepper, ${L} mm`;
+      const motor = join(doc, 'Motor body', [bodyPart, pilot, shaft]);
+      const p = f.pitch / 2;
+      const holes = faceHoles(doc, f.holeSize, f.fit, f.holeDepth, [[-p, -p], [p, -p], [p, p], [-p, p]], `${f.holeSize} mounting holes`);
+      return finish(doc, cut(doc, motor, [holes], name), name, { material: 'steel_1018', color: '#3b4046' });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The catalogue
+// ---------------------------------------------------------------------------
+
+const BEARINGS: Record<string, [number, number, number]> = {
+  '623': [3, 10, 4], '625': [5, 16, 5], '688': [8, 16, 5], '608': [8, 22, 7],
+  '6000': [10, 26, 8], '6001': [12, 28, 8], '6200': [10, 30, 9], '6201': [12, 32, 10], '6202': [15, 35, 11], '6203': [17, 40, 12],
+};
+
+const METRIC = ['M2', 'M2.5', 'M3', 'M4', 'M5', 'M6', 'M8'];
+/** ISO 4762 socket head: head diameter, head height, hex key size. */
+const SHCS: Record<string, [number, number, number]> = {
+  M2: [3.8, 2, 1.5], 'M2.5': [4.5, 2.5, 2], M3: [5.5, 3, 2.5], M4: [7, 4, 3], M5: [8.5, 5, 4], M6: [10, 6, 5], M8: [13, 8, 6],
+};
+/** ISO 4032 hex nut: across flats, height. */
+const NUTS: Record<string, [number, number]> = {
+  M2: [4, 1.6], 'M2.5': [5, 2], M3: [5.5, 2.4], M4: [7, 3.2], M5: [8, 4.7], M6: [10, 5.2], M8: [13, 6.8],
+};
+/** ISO 7089 washer: inside, outside, thickness. */
+const WASHERS: Record<string, [number, number, number]> = {
+  M2: [2.2, 5, 0.3], 'M2.5': [2.7, 6, 0.5], M3: [3.2, 7, 0.5], M4: [4.3, 9, 0.8], M5: [5.3, 10, 1], M6: [6.4, 12, 1.6], M8: [8.4, 16, 1.6],
+};
+const nominal = (size: string) => Number(size.slice(1));
+
+/** Fan frame size: thickness, hole spacing, screw size. */
+const FANS: Record<string, [number, number, string]> = {
+  '30': [10, 24, 'M3'], '40': [10, 32, 'M3'], '50': [10, 40, 'M3'], '60': [15, 50, 'M3'], '80': [25, 71.5, 'M4'], '120': [25, 105, 'M4'],
+};
+
+/** Outline of a 20 × 20 mm T-slot profile with four 6.2 mm slots. */
+function tSlot2020(): Vec2[] {
+  // the top slot, traced right to left: opening through the lip, then the wider cavity narrowing toward the core
+  const top: Vec2[] = [[3.1, 10], [3.1, 8.2], [5.6, 8.2], [3.1, 3.9], [-3.1, 3.9], [-5.6, 8.2], [-3.1, 8.2], [-3.1, 10]];
+  const out: Vec2[] = [];
+  for (let k = 0; k < 4; k++) {
+    // rotate by k × 90°: top, left, bottom, right in turn (counter-clockwise)
+    const rot = ([x, y]: Vec2): Vec2 => {
+      let p: Vec2 = [x, y];
+      for (let i = 0; i < k; i++) p = [-p[1], p[0]];
+      return p;
+    };
+    out.push(rot([10, 10]), ...top.map(rot));
+  }
+  return out;
+}
+
+function circle(d: number, n = 32): Vec2[] {
+  return Array.from({ length: n }, (_, i) => [round((d / 2) * Math.cos((2 * Math.PI * i) / n)), round((d / 2) * Math.sin((2 * Math.PI * i) / n))] as Vec2);
+}
+
+export const COMPONENTS: ComponentDef[] = [
+  {
+    id: 'dc-motor-130',
+    name: 'DC motor, 130 size',
+    category: 'Motors',
+    summary: 'Small hobby motor for 3 to 6 V. 20 × 15 mm can with flat sides, 25 mm long, Ø2 mm shaft. About 18 g.',
+    origin: MOTOR_ORIGIN,
+    build: (doc) => canMotor(doc, { name: 'DC motor 130', can: 20.1, flats: 15.1, length: 25, boss: [6, 1.5], shaft: [2, 8], rearBoss: [6, 1.5] }),
+  },
+  {
+    id: 'n20-gear-motor',
+    name: 'N20 micro gear motor',
+    category: 'Motors',
+    summary: '6 or 12 V gear motor. 12 × 10 mm, 24 mm long without the shaft, Ø3 mm D-shaft 10 mm long, 2 × M1.6 holes 9 mm apart on the gearbox face. About 10 g.',
+    origin: MOTOR_ORIGIN,
+    build(doc) {
+      const gearbox = block(doc, 'Gearbox', -6, 6, -5, 5, -9, 0);
+      const canPart = cyl(doc, 'Round can', 12, -24, 15);
+      const flats = block(doc, 'Can flats', -7, 7, -5, 5, -25, -8);
+      const can = combine(doc, 'intersect', canPart, [flats], 'Can');
+      const shaft = dShaft(doc, 3, -1, 10, 2.5, 8);
+      const motor = join(doc, 'Motor body', [gearbox, can, shaft]);
+      const holes = [-4.5, 4.5].map((x, i) => cyl(doc, `M1.6 tapped hole ${i + 1}`, 1.25, -2.5, 3, x, 0));
+      const pair = combine(doc, 'union', holes[0], [holes[1]], 'M1.6 mounting holes');
+      return finish(doc, cut(doc, motor, [pair], 'N20 gear motor'), 'N20 gear motor', { material: 'steel_1018', color: '#b8bfc6' });
+    },
+  },
+  {
+    id: 'dc-motor-540',
+    name: 'DC motor, 540 size',
+    category: 'Motors',
+    summary: 'RC car motor for 7.2 V. Ø36 × 50 mm can, Ø3.17 mm shaft, 2 × M3 tapped holes 25 mm apart. About 160 g.',
+    origin: MOTOR_ORIGIN,
+    build: (doc) => canMotor(doc, { name: 'DC motor 540', can: 35.8, length: 50, boss: [12, 2], shaft: [3.17, 12], rearBoss: [10, 2], holes: { size: 'M3', depth: 4, spacing: 25 } }),
+  },
+  {
+    id: 'dc-motor-775',
+    name: 'DC motor, 775 size',
+    category: 'Motors',
+    summary: '12 to 24 V high-torque motor. Ø42 × 66.7 mm can, Ø5 mm shaft 17 mm long, 2 × M4 tapped holes 29 mm apart. About 350 g.',
+    origin: MOTOR_ORIGIN,
+    build: (doc) => canMotor(doc, { name: 'DC motor 775', can: 42, length: 66.7, boss: [17.5, 4.5], shaft: [5, 17], rearBoss: [12, 3], holes: { size: 'M4', depth: 6, spacing: 29 } }),
+  },
+  stepper('17'),
+  stepper('23'),
+  {
+    id: 'sg90-servo',
+    name: 'SG90 micro servo',
+    category: 'Motors',
+    summary: '9 g hobby servo. 22.8 × 12.2 × 22.7 mm case, tabs 32.3 mm across with Ø2 mm holes 27.8 mm apart, output spline 5.5 mm in from the +X end.',
+    origin: 'centre of the bottom of the case, output shaft along +Z near the +X end',
+    build(doc) {
+      const caseId = block(doc, 'Case', -11.4, 11.4, -6.1, 6.1, 0, 22.7);
+      const tabs = block(doc, 'Mounting tabs', -16.15, 16.15, -6.1, 6.1, 15.9, 18.4);
+      const tower = cyl(doc, 'Gear housing', 11.8, 22.7, 4, 5.5, 0);
+      const bump = cyl(doc, 'Gear housing bump', 6, 22.7, 4, -0.5, 0);
+      const spline = cyl(doc, 'Output spline', 4.8, 26.7, 3.2, 5.5, 0);
+      const servo = join(doc, 'Servo body', [caseId, tabs, tower, bump, spline]);
+      const holes = [-13.9, 13.9].map((x, i) => cyl(doc, `Tab hole ${i + 1}`, 2, 15, 4, x, 0));
+      const pair = combine(doc, 'union', holes[0], [holes[1]], 'Tab holes');
+      return finish(doc, cut(doc, servo, [pair], 'SG90 servo'), 'SG90 servo', { material: 'abs', color: '#2f63c9' });
+    },
+  },
+  {
+    id: 'ball-bearing',
+    name: 'Ball bearing',
+    category: 'Bearings',
+    summary: 'Sealed deep-groove ball bearing: 623, 625, 688, 608 (skateboard), 6000, 6001, 6200 to 6203. Bore × outside diameter × width.',
+    origin: 'centre, axis along Z',
+    options: [{ key: 'size', label: 'Size', values: Object.keys(BEARINGS), default: '608' }],
+    build(doc, o) {
+      const [d, D, B] = BEARINGS[o.size];
+      const name = `${o.size} bearing (${d} × ${D} × ${B})`;
+      const ring = part(doc, 'tube', { name: 'Rings', params: { outer_diameter: D, inner_diameter: d, height: B } });
+      const wall = (D - d) / 2;
+      const seal = (z: number, i: number) => part(doc, 'tube', {
+        name: `Seal recess ${i}`, params: { outer_diameter: D - 0.4 * wall, inner_diameter: d + 0.44 * wall, height: 0.6 }, at: [0, 0, z],
+      });
+      return finish(doc, cut(doc, ring, [seal(B / 2, 1), seal(-B / 2, 2)], name), name, { material: 'steel_4140', color: '#b4bcc4' });
+    },
+  },
+  {
+    id: 'socket-head-screw',
+    name: 'Socket head cap screw',
+    category: 'Fasteners',
+    summary: 'ISO 4762 screw with a hex socket, M2 to M8. The thread is not modelled.',
+    origin: 'centre of the underside of the head, shank along -Z, head toward +Z',
+    options: [
+      { key: 'size', label: 'Size', values: METRIC, default: 'M3' },
+      { key: 'length', label: 'Length (mm)', values: ['4', '6', '8', '10', '12', '16', '20', '25', '30', '35', '40', '50'], default: '10' },
+    ],
+    build(doc, o) {
+      const [dk, k, s] = SHCS[o.size];
+      const L = Number(o.length);
+      const name = `${o.size} × ${L} socket head screw`;
+      const head = cyl(doc, 'Head blank', dk, 0, k);
+      const t = 0.55 * k;
+      const socket = part(doc, 'extrude', { name: 'Hex socket', params: { points: hexagon(s), height: t + 0.1 }, at: [0, 0, k - t / 2 + 0.05] });
+      const headCut = cut(doc, head, [socket], 'Head');
+      const shank = cyl(doc, 'Shank', nominal(o.size), -L, L + 0.5);
+      return body(doc, name, [headCut, shank], { material: 'steel_4140', color: '#33373c' });
+    },
+  },
+  {
+    id: 'hex-nut',
+    name: 'Hex nut',
+    category: 'Fasteners',
+    summary: 'ISO 4032 hex nut, M2 to M8, flats parallel to X.',
+    origin: 'centre, axis along Z',
+    options: [{ key: 'size', label: 'Size', values: METRIC, default: 'M3' }],
+    build(doc, o) {
+      const [s, m] = NUTS[o.size];
+      const nut = part(doc, 'extrude', { name: 'Hexagon', params: { points: hexagon(s), height: m } });
+      const bore = cyl(doc, 'Bore', nominal(o.size), -m, 2 * m);
+      return finish(doc, cut(doc, nut, [bore], `${o.size} hex nut`), `${o.size} hex nut`, STEEL);
+    },
+  },
+  {
+    id: 'washer',
+    name: 'Flat washer',
+    category: 'Fasteners',
+    summary: 'ISO 7089 plain washer, M2 to M8.',
+    origin: 'centre, axis along Z',
+    options: [{ key: 'size', label: 'Size', values: METRIC, default: 'M3' }],
+    build(doc, o) {
+      const [d1, d2, h] = WASHERS[o.size];
+      const w = part(doc, 'tube', { name: `${o.size} washer`, params: { outer_diameter: d2, inner_diameter: d1, height: h } });
+      return body(doc, `${o.size} washer`, [w], STEEL);
+    },
+  },
+  {
+    id: 't-slot-2020',
+    name: '2020 aluminium extrusion',
+    category: 'Frame',
+    summary: '20 × 20 mm T-slot profile with 6.2 mm slots and a Ø4.2 mm centre bore (tap M5 for end screws). Drag an end with push/pull to change the length.',
+    origin: 'centre of one end, length along +Z',
+    options: [{ key: 'length', label: 'Length (mm)', values: ['50', '100', '150', '200', '250', '300', '400', '500', '600', '1000'], default: '200' }],
+    build(doc, o) {
+      const L = Number(o.length);
+      const p = part(doc, 'extrude', { name: 'Profile', params: { points: tSlot2020(), holes: [circle(4.2, 24)], height: L }, at: [0, 0, L / 2] });
+      return body(doc, `2020 extrusion, ${L} mm`, [p], { material: 'aluminum_6061', color: '#c3c9cf' });
+    },
+  },
+  {
+    id: 'arduino-uno',
+    name: 'Arduino Uno R3',
+    category: 'Electronics',
+    summary: '68.6 × 53.3 mm board with its 4 mounting holes (Ø3.2 mm), USB-B and power jacks at the -X edge, headers and the processor socket. About 25 g.',
+    origin: 'centre of the underside of the board, parts on top (+Z), USB and power jacks at the -X edge',
+    build(doc) {
+      // drawn from the board's lower-left corner, then shifted so the origin is the centre
+      const ox = -34.3, oy = -26.65;
+      const at = (x0: number, x1: number, y0: number, y1: number, z0: number, z1: number, name: string) =>
+        block(doc, name, ox + x0, ox + x1, oy + y0, oy + y1, z0, z1);
+      const pcb = at(0, 68.6, 0, 53.3, 0, 1.6, 'PCB');
+      const holes = ([[13.97, 2.54], [15.24, 50.8], [66.04, 7.62], [66.04, 35.56]] as Vec2[])
+        .map(([x, y], i) => cyl(doc, `Mounting hole ${i + 1}`, 3.2, -1, 3.6, ox + x, oy + y));
+      const board = cut(doc, pcb, [combine(doc, 'union', holes[0], holes.slice(1), 'Mounting holes')], 'Board');
+      const parts = [
+        board,
+        at(-6.2, 9.8, 32.1, 44.1, 1.6, 12.5, 'USB-B jack'),
+        at(-1.8, 11.9, 3.1, 12.1, 1.6, 12.6, 'Power jack'),
+        at(17.5, 43, 49.5, 52.1, 1.6, 10.1, 'Digital header 8-13'),
+        at(44.5, 64.8, 49.5, 52.1, 1.6, 10.1, 'Digital header 0-7'),
+        at(27.9, 48.3, 1.3, 3.8, 1.6, 10.1, 'Power header'),
+        at(50.8, 66, 1.3, 3.8, 1.6, 10.1, 'Analog header'),
+        at(27.9, 63.5, 16.6, 26.6, 1.6, 5.6, 'Processor socket'),
+      ];
+      return body(doc, 'Arduino Uno', parts, { material: 'pla', color: '#1f7a8c' });
+    },
+  },
+  {
+    id: 'raspberry-pi-4',
+    name: 'Raspberry Pi 4 Model B',
+    category: 'Electronics',
+    summary: '85 × 56 mm board, 4 × Ø2.7 mm holes on a 58 × 49 mm rectangle (M2.5 screws), GPIO header, and the USB, Ethernet, HDMI, USB-C and audio ports as blocks for enclosure cut-outs. About 46 g.',
+    origin: 'centre of the underside of the board, parts on top (+Z), USB and Ethernet at the +X edge',
+    build(doc) {
+      const ox = -42.5, oy = -28;
+      const at = (x0: number, x1: number, y0: number, y1: number, z0: number, z1: number, name: string) =>
+        block(doc, name, ox + x0, ox + x1, oy + y0, oy + y1, z0, z1);
+      const pcb = part(doc, 'box', { name: 'PCB', params: { width: 85, depth: 56, height: 1.4, corner_radius: 3 }, at: [0, 0, 0.7] });
+      const holes = ([[3.5, 3.5], [61.5, 3.5], [61.5, 52.5], [3.5, 52.5]] as Vec2[])
+        .map(([x, y], i) => cyl(doc, `Mounting hole ${i + 1}`, 2.7, -1, 3.4, ox + x, oy + y));
+      const board = cut(doc, pcb, [combine(doc, 'union', holes[0], holes.slice(1), 'Mounting holes')], 'Board');
+      const parts = [
+        board,
+        at(7.1, 57.9, 50, 55.1, 1.4, 9.9, 'GPIO header'),
+        at(66, 87.3, 37.75, 53.75, 1.4, 14.9, 'Ethernet jack'),
+        at(69.6, 87.1, 19.65, 34.35, 1.4, 17.4, 'USB 2.0 ports'),
+        at(69.6, 87.1, 1.65, 16.35, 1.4, 17.4, 'USB 3.0 ports'),
+        at(6.7, 15.7, -1.75, 5.75, 1.4, 4.6, 'USB-C power'),
+        at(22.25, 29.75, -1.5, 5, 1.4, 4.4, 'Micro HDMI 0'),
+        at(35.75, 43.25, -1.5, 5, 1.4, 4.4, 'Micro HDMI 1'),
+        at(50, 57, -2.5, 12, 1.4, 7.4, 'Audio jack'),
+        at(21.5, 36.5, 24.5, 39.5, 1.4, 3.8, 'Processor'),
+      ];
+      return body(doc, 'Raspberry Pi 4', parts, { material: 'pla', color: '#2e8b57' });
+    },
+  },
+  {
+    id: 'cooling-fan',
+    name: 'Cooling fan',
+    category: 'Electronics',
+    summary: 'Axial fan, 30 to 120 mm: frame, hub, blades and the 4 mounting holes at the standard spacing (24, 32, 40, 50, 71.5 or 105 mm).',
+    origin: 'centre of the bottom face, axis along Z',
+    options: [{ key: 'size', label: 'Frame size (mm)', values: Object.keys(FANS), default: '40' }],
+    build(doc, o) {
+      const S = Number(o.size);
+      const [T, pitch, screw] = FANS[o.size];
+      const name = `${S} mm fan`;
+      const frameBox = part(doc, 'box', { name: 'Frame blank', params: { width: S, depth: S, height: T, corner_radius: S * 0.04 }, at: [0, 0, T / 2] });
+      const opening = cyl(doc, 'Air opening', S * 0.94, -1, T + 2);
+      const p = pitch / 2;
+      const hole = part(doc, 'hole', { name: `${screw} hole`, params: { size: screw, fit: 'normal', depth: T + 2 }, at: [-p, -p, T / 2] });
+      const holes = createPattern(doc, [hole], { type: 'linear', count: 2, step: [pitch, 0, 0], count2: 2, step2: [0, pitch, 0] }, undefined, 'Mounting holes');
+      const frame = cut(doc, frameBox, [opening, holes], 'Frame');
+      const hubD = S * 0.42;
+      const hub = cyl(doc, 'Hub', hubD, T * 0.05, T * 0.9);
+      const strut = block(doc, 'Strut', 0, S * 0.49, -0.6 - S * 0.006, 0.6 + S * 0.006, 0, Math.min(2, T * 0.15));
+      const struts = createPattern(doc, [strut], { type: 'circular', count: 4, axis: 'z', angle: 360 }, [0, 0, 0], 'Struts');
+      // a blade is a thin plate leaning 35° about its own radial line
+      const r0 = hubD / 2 - 0.5, r1 = S * 0.455;
+      const blade = part(doc, 'box', {
+        name: 'Blade', params: { width: r1 - r0, depth: S * 0.16, height: Math.max(0.8, S * 0.012) },
+        at: [(r0 + r1) / 2, 0, T / 2], rot: [35, 0, 0],
+      });
+      const blades = createPattern(doc, [blade], { type: 'circular', count: 7, axis: 'z', angle: 360 }, [0, 0, 0], 'Blades');
+      return body(doc, name, [frame, hub, struts, blades], { material: 'abs', color: '#2d3136' });
+    },
+  },
+  {
+    id: 'battery',
+    name: 'Battery',
+    category: 'Power',
+    summary: 'AA, AAA, 18650 lithium cell, 9 V block or CR2032 coin cell, at its standard size.',
+    origin: 'centre of the negative (bottom) end, positive end toward +Z',
+    options: [{ key: 'type', label: 'Type', values: ['AA', 'AAA', '18650', '9V', 'CR2032'], default: 'AA' }],
+    build(doc, o) {
+      const look = (color: string) => ({ material: 'aluminum_6061', color });
+      switch (o.type) {
+        case '9V': {
+          const box = part(doc, 'box', { name: 'Case', params: { width: 26.5, depth: 17.5, height: 46.4, corner_radius: 1.5 }, at: [0, 0, 23.2] });
+          const plus = cyl(doc, 'Positive snap', 6, 46.4, 2.1, -6.35, 0);
+          const minus = cyl(doc, 'Negative snap', 8, 46.4, 2.1, 6.35, 0);
+          return body(doc, '9 V battery', [box, plus, minus], look('#2b2d31'));
+        }
+        case 'CR2032':
+          return body(doc, 'CR2032 coin cell', [cyl(doc, 'Cell', 20, 0, 3.2)], look('#c0c6cc'));
+        default: {
+          const [d, h, nd, nh, color] = o.type === 'AA' ? [14.5, 49.5, 5.5, 1, '#3a3f45'] as const
+            : o.type === 'AAA' ? [10.5, 43.6, 3.8, 0.9, '#3a3f45'] as const
+              : [18.5, 64.5, 8, 0.7, '#2f7dd1'] as const;
+          const cell = cyl(doc, 'Cell', d, 0, h);
+          const nub = cyl(doc, 'Positive terminal', nd, h, nh);
+          const label = o.type === '18650' ? '18650 cell' : `${o.type} battery`;
+          return body(doc, label, [cell, nub], look(color));
+        }
+      }
+    },
+  },
+];
+
+const byId = new Map(COMPONENTS.map((c) => [c.id, c]));
+
+export function getComponent(id: string): ComponentDef | undefined {
+  return byId.get(id);
+}
+
+/** Options filled with defaults, after checking the values given. */
+export function componentOptions(def: ComponentDef, given: Record<string, unknown> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(given)) {
+    if (!def.options?.some((o) => o.key === key)) {
+      const known = def.options?.map((o) => o.key).join(', ');
+      throw new Error(`${def.name} has no option "${key}"${known ? `. Its options are: ${known}` : '; it has no options'}`);
+    }
+  }
+  for (const o of def.options ?? []) {
+    const v = given[o.key];
+    if (v === undefined || v === null || v === '') { out[o.key] = o.default; continue; }
+    const want = String(v).toLowerCase().replace(/\s+/g, '');
+    const match = o.values.find((x) => x.toLowerCase() === want);
+    if (!match) throw new Error(`${def.name}: ${o.key} must be one of ${o.values.join(', ')}`);
+    out[o.key] = match;
+  }
+  return out;
+}
+
+/**
+ * Adds a component to the design. `position` and `rotation` place its origin
+ * (see the component's `origin`) in world coordinates. Returns the id of its
+ * top-level body.
+ */
+export function insertComponent(
+  doc: Doc, id: string, options: Record<string, unknown> = {},
+  place: { position?: Vec3; rotation?: Vec3; name?: string } = {},
+): string {
+  const def = byId.get(id);
+  if (!def) throw new Error(`Unknown component "${id}". Use one of: ${COMPONENTS.map((c) => c.id).join(', ')}`);
+  const top = def.build(doc, componentOptions(def, options));
+  const n = getNode(doc, top);
+  if (place.name?.trim()) n.name = place.name.trim();
+  const T = composeMatrix(place.position ?? [0, 0, 0], place.rotation ?? [0, 0, 0]);
+  const t = decompose(T.multiply(worldMatrix(doc, top)));
+  n.position = t.position;
+  n.rotation = t.rotation;
+  return top;
+}
+
+/** Moves a top-level body so its lowest point is at z and its centre over (x, y). */
+export function dropAt(doc: Doc, id: string, box: { min: number[]; max: number[] }, x: number, y: number, z: number): void {
+  const n = getNode(doc, id);
+  const shift = new Vector3(x - (box.min[0] + box.max[0]) / 2, y - (box.min[1] + box.max[1]) / 2, z - box.min[2]);
+  const t = decompose(new Matrix4().makeTranslation(shift.x, shift.y, shift.z).multiply(worldMatrix(doc, id)));
+  n.position = t.position;
+}
+
+/** The catalogue as text for the assistant. */
+export function componentCatalog(): string {
+  return COMPONENTS.map((c) => {
+    const opts = c.options?.map((o) => `${o.key}: ${o.values.join('|')} (default ${o.default})`).join('; ');
+    return `- ${c.id}: ${c.name}. ${c.summary} Origin: ${c.origin}.${opts ? ` Options: ${opts}.` : ''}`;
+  }).join('\n');
+}
