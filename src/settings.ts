@@ -1,4 +1,5 @@
 import type { Effort } from './ai/agent';
+import { storage } from './storage';
 
 export interface Settings {
   apiKey: string;
@@ -20,7 +21,7 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export function loadSettings(): Settings {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = storage.get(KEY);
     if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
   } catch {
     /* ignore corrupt settings */
@@ -28,6 +29,7 @@ export function loadSettings(): Settings {
   return { ...DEFAULT_SETTINGS };
 }
 
-export function saveSettings(s: Settings) {
-  localStorage.setItem(KEY, JSON.stringify(s));
+/** Returns false if the browser would not store the settings. */
+export function saveSettings(s: Settings): boolean {
+  return storage.set(KEY, JSON.stringify(s));
 }

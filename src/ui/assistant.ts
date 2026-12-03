@@ -3,6 +3,8 @@ import { AssistantError, MODELS } from '../ai/agent';
 import type { ToolOutcome } from '../ai/tools';
 import { ICONS } from './icons';
 import { h, svgIcon, toast } from './dom';
+import { CONSOLE_BILLING_URL } from '../ai/keycheck';
+import { extLink, keySetup } from './keysetup';
 
 const TOOL_LABEL: Record<string, string> = {
   get_design: 'Reading the design',
@@ -100,23 +102,14 @@ export function createAssistant(app: App, openSettings: () => void) {
   }
 
   function keyCard(): HTMLElement {
-    const id = 'key-inline';
-    const keyInput = h('input', { id, type: 'password', autocomplete: 'off', placeholder: 'sk-ant-…', spellcheck: false });
-    const save = () => {
-      const v = keyInput.value.trim();
-      if (!v) return;
-      app.saveSettings({ ...app.settings, apiKey: v });
-      toast('API key saved in this browser.');
-      log.replaceChildren();
-      renderEmpty();
-    };
-    keyInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
     return h('div', { class: 'key-card' },
-      h('h3', {}, 'Connect Claude'),
-      h('p', {}, 'Paste an Anthropic API key to use the assistant. It is stored only in this browser and sent only to api.anthropic.com.'),
-      h('label', { for: id, class: 'visually-hidden' }, 'Anthropic API key'),
-      h('div', { class: 'key-row' }, keyInput, h('button', { class: 'btn primary', type: 'button', onclick: save }, 'Save key')),
-      h('p', { class: 'muted small' }, 'Create a key in the Claude Console under Settings, API keys.'));
+      h('h3', {}, 'Set up the assistant'),
+      h('p', {}, 'The assistant is Claude, working directly on your design. It runs on your own Anthropic API key, and setup takes about two minutes.'),
+      keySetup(app, () => {
+        log.replaceChildren();
+        renderEmpty();
+        input.focus();
+      }));
   }
 
   function renderEmpty() {
@@ -170,12 +163,19 @@ export function createAssistant(app: App, openSettings: () => void) {
       if (textEl) textEl.replaceChildren(markdown(textBuf));
       scroll();
     };
+    // Text is drawn once per frame; draw what is waiting before starting a new block,
+    // or the end of a sentence written just before a tool call would be lost.
+    const endText = () => {
+      if (pending) { cancelAnimationFrame(pending); flushText(); }
+      textEl = null;
+      textBuf = '';
+    };
 
     running = new AbortController();
     setRunning(true);
     try {
       await app.assistant.send(text, {
-        onStep: () => { textEl = null; textBuf = ''; noteEl = null; },
+        onStep: () => { endText(); noteEl = null; },
         onText: (d) => {
           if (!textEl) {
             textEl = h('div', { class: 'md' });
@@ -195,8 +195,7 @@ export function createAssistant(app: App, openSettings: () => void) {
           scroll();
         },
         onToolStart: (id, name) => {
-          textEl = null;
-          textBuf = '';
+          endText();
           const row = h('div', { class: 'tool-call running' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), h('span', { class: 'tool-text' }, TOOL_LABEL[name] ?? name));
           tools.set(id, row);
           turn.insertBefore(row, thinking);
@@ -218,7 +217,8 @@ export function createAssistant(app: App, openSettings: () => void) {
     } catch (e) {
       const err = e instanceof AssistantError ? e : new AssistantError(e instanceof Error ? e.message : String(e), 'other');
       turn.insertBefore(h('div', { class: 'error-note', role: 'alert' }, err.message,
-        err.kind === 'auth' ? h('button', { class: 'btn small', type: 'button', onclick: openSettings }, 'Open settings') : null), thinking);
+        err.kind === 'auth' ? h('button', { class: 'btn small', type: 'button', onclick: openSettings }, 'Open settings') : null,
+        err.kind === 'billing' ? extLink(CONSOLE_BILLING_URL, 'Open Billing', 'btn small ext-btn') : null), thinking);
     } finally {
       if (pending) cancelAnimationFrame(pending);
       flushText();

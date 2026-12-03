@@ -5,15 +5,18 @@ import './styles.css';
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import { initKernel } from './core/kernel';
 import { App } from './app';
-import { exampleDoc } from './examples';
 import { createToolbar } from './ui/toolbar';
 import { createTree } from './ui/tree';
 import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
 import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
+import { openStart } from './ui/start';
+import { openHelp } from './ui/help';
+import { storage } from './storage';
+import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
-import { h, isTyping, menuButton, svgIcon, toast } from './ui/dom';
+import { h, isTyping, menuButton, svgIcon } from './ui/dom';
 import type { ViewName } from './viewport/viewport';
 
 async function start() {
@@ -35,10 +38,9 @@ async function start() {
   docName.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') docName.blur(); });
   const fileBtn = h('button', { class: 'top-btn', type: 'button' }, 'File', svgIcon(ICONS.chevron, 14));
   menuButton(fileBtn, () => [
-    { label: 'New design', action: () => app.newDesign() },
-    { label: 'Open…', hint: 'Ctrl+O', action: () => app.open() },
-    { label: 'Save', hint: 'Ctrl+S', action: () => app.save() },
-    { label: 'Open example design', action: () => app.openExample() },
+    { label: 'New design or template…', action: () => openStart(app) },
+    { label: 'Open file…', hint: 'Ctrl+O', action: () => app.open() },
+    { label: 'Save to file', hint: 'Ctrl+S', action: () => app.save() },
     'sep',
     { label: 'Export STL', hint: 'printing', action: () => app.exportAs('stl') },
     { label: 'Export 3MF', hint: 'printing', action: () => app.exportAs('3mf') },
@@ -52,14 +54,15 @@ async function start() {
     onclick: () => app.setMode(m),
   }, svgIcon(ICONS[m === 'design' ? 'box' : 'stress'], 16), m === 'design' ? 'Design' : 'Simulate'));
   const assistantToggle = h('button', { class: 'top-btn accent', type: 'button', 'aria-controls': 'assistant' }, svgIcon(ICONS.sparkle, 16), 'Assistant');
-  const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: 'Settings' }, svgIcon(ICONS.settings, 18));
+  const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: 'Settings and API key' }, svgIcon(ICONS.settings, 18));
+  const helpBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Help', title: 'Help (?)', onclick: () => openHelp(app) }, svgIcon(ICONS.help, 18));
 
   const topbar = h('header', { class: 'topbar' },
-    h('div', { class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf'),
+    h('a', { class: 'brand', href: '../', title: 'Kerf home page' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf'),
     h('div', { class: 'doc' }, docName, fileBtn),
     h('div', { class: 'top-history' }, undoBtn, redoBtn),
     h('nav', { class: 'mode-tabs', role: 'tablist', 'aria-label': 'Workspace' }, modeTabs),
-    h('div', { class: 'top-right' }, assistantToggle, settingsBtn));
+    h('div', { class: 'top-right' }, assistantToggle, helpBtn, settingsBtn));
 
   // ---------------------------------------------------------------- panels
   const toolbar = createToolbar(app);
@@ -82,17 +85,24 @@ async function start() {
     viewBtn('iso', 'Iso'), viewBtn('top', 'Top'), viewBtn('front', 'Front'), viewBtn('right', 'Right'),
     h('button', { class: 'view-btn', type: 'button', title: 'Fit all (F)', 'aria-label': 'Fit all', onclick: () => app.viewport.fitAll() }, svgIcon(ICONS.fit, 15)),
     orthoBtn);
-  const stage = h('main', { class: 'stage' }, viewportEl, views, legend.el, h('footer', { class: 'statusbar' }, status, selInfo));
+  const emptyCard = h('div', { class: 'stage-empty', hidden: true },
+    h('h2', {}, 'Your design is empty'),
+    h('p', {}, 'Add a first shape, start from a template, or describe what you need to the assistant.'),
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn primary', type: 'button', onclick: () => app.addShape('box') }, svgIcon(ICONS.box, 16), 'Add a box'),
+      h('button', { class: 'btn', type: 'button', onclick: () => openStart(app) }, svgIcon(ICONS.template, 16), 'Browse templates'),
+      h('button', { class: 'btn', type: 'button', onclick: () => setAssistant(true) }, svgIcon(ICONS.sparkle, 16), 'Ask the assistant')));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, legend.el, h('footer', { class: 'statusbar' }, status, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
   app.mount(viewportEl);
   app.viewport.onMeasure = (text) => app.setStatus(text ?? '');
 
-  let assistantOpen = localStorage.getItem('kerf.assistant') !== 'closed';
+  let assistantOpen = storage.get('kerf.assistant') !== 'closed';
   const setAssistant = (open: boolean) => {
     assistantOpen = open;
-    localStorage.setItem('kerf.assistant', open ? 'open' : 'closed');
+    storage.set('kerf.assistant', open ? 'open' : 'closed');
     work.classList.toggle('no-assistant', !open);
     assistantToggle.setAttribute('aria-expanded', String(open));
     if (open) assistant.focus();
@@ -123,13 +133,24 @@ async function start() {
     else { tree.render(); props.render(); }
     legend.render();
     orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
-    status.textContent = app.status || (isSim
-      ? (app.sim.result
-        ? 'Colours show von Mises stress. Blue is low, red is the peak. Turn on Deformed to see how the part bends.'
-        : 'Pick the fixed faces and the loaded face, then run the simulation.')
-      : 'Drag to orbit, right-drag to pan, scroll to zoom. Shift-click to select several parts.');
     const sel = app.store.selection;
+    emptyCard.hidden = isSim || doc.order.length > 0;
+    status.textContent = app.status || (isSim ? simHint() : designHint(sel.length, doc.order.length));
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
+  }
+  function simHint() {
+    const sim = app.store.doc.sim;
+    if (app.sim.result) return 'Colours show von Mises stress: blue is low, red is the peak. Turn on Deformed to see how the part bends.';
+    if (!sim?.body) return 'Step 1: choose the body to test in the panel on the left.';
+    if (!sim.fixed.length) return 'Step 3: choose Pick fixed faces, then click the faces that are bolted, clamped or resting on something.';
+    if (!sim.loads.length) return 'Step 4: choose Pick a loaded face, then click the face the force pushes on. Set the force in newtons.';
+    return 'Ready. Choose Run simulation.';
+  }
+  function designHint(selected: number, bodies: number) {
+    if (!bodies) return 'Add a shape from the toolbar to begin. Drag to orbit, right-drag to pan, scroll to zoom.';
+    if (selected === 1) return 'Edit sizes and position on the left. G moves, R rotates, Ctrl+D duplicates. Shift-click another part to combine them.';
+    if (selected > 1) return 'Join merges the selected bodies. Cut keeps the first one you selected and removes the others from it.';
+    return 'Click a part to select it. Drag to orbit, right-drag to pan, scroll to zoom. Press ? for help.';
   }
   const schedule = () => { if (!frame) frame = requestAnimationFrame(render); };
   app.onChange(schedule);
@@ -164,6 +185,9 @@ async function start() {
       case 'm': case 'M':
         if (app.mode === 'design') { app.viewport.setMeasuring(!app.viewport.measuring); render(); }
         break;
+      case '?':
+        openHelp(app);
+        break;
       case 'f': case 'F':
         if (app.store.selection.length) app.viewport.fitSelection(); else app.viewport.fitAll();
         break;
@@ -173,10 +197,16 @@ async function start() {
   });
 
   window.addEventListener('beforeunload', () => app.cancelSim());
-  if (!app.store.doc.order.length && !localStorage.getItem('kerf.seen')) {
-    localStorage.setItem('kerf.seen', '1');
-    app.loadDoc(exampleDoc());
-    toast('Opened an example design to start with. File, New design gives you a blank one.');
+  // Links from the home page can name a template: app/?template=shelf-bracket.
+  // Otherwise a first visit gets the welcome screen and later visits reopen the autosaved design.
+  const wanted = TEMPLATES.find((t) => t.id === new URLSearchParams(location.search).get('template'));
+  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  if (wanted) {
+    storage.set('kerf.seen', '1');
+    app.startDesign(wanted.build());
+  } else if (!app.store.doc.order.length && !storage.get('kerf.seen')) {
+    storage.set('kerf.seen', '1');
+    openStart(app, { firstVisit: true });
   }
   (window as unknown as { kerf: App }).kerf = app;
 }

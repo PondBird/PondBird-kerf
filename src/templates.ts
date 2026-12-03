@@ -1,0 +1,96 @@
+import { addPart, combine, createDoc, createPattern } from './core/doc';
+import type { Doc } from './core/types';
+
+/**
+ * NEMA 17 stepper motor mount: a base plate with adjustment slots, an upright
+ * with the motor pilot bore and screw pattern, and two gussets. The stress test
+ * fixes the underside and pulls the motor face forward like a tensioned belt.
+ */
+export function exampleDoc(): Doc {
+  const doc = createDoc('NEMA 17 motor mount');
+  const material = 'aluminum_6061';
+  const base = addPart(doc, { shape: 'box', name: 'Base plate', params: { width: 80, depth: 60, height: 6, corner_radius: 4 }, position: [0, 0, 3], material });
+  const upright = addPart(doc, { shape: 'box', name: 'Upright', params: { width: 60, depth: 6, height: 60 }, position: [0, 27, 36], material });
+  const gusset = (x: number, name: string) => addPart(doc, {
+    shape: 'extrude', name, params: { points: [[0, 0], [22, 0], [0, 22]], height: 6 }, position: [x, 24, 6], rotation: [90, -90, 0], material,
+  });
+  const g1 = gusset(-27, 'Left gusset');
+  const g2 = gusset(27, 'Right gusset');
+  const body = combine(doc, 'union', base, [upright, g1, g2], 'Bracket');
+
+  const bore = addPart(doc, { shape: 'cylinder', name: 'Pilot bore', params: { diameter: 23, height: 8 }, position: [0, 27, 36], rotation: [90, 0, 0] });
+  const screw = addPart(doc, { shape: 'hole', name: 'M3 motor screw', params: { size: 'M3', fit: 'normal', depth: 8 }, position: [-15.5, 27, 20.5], rotation: [90, 0, 0] });
+  const screws = createPattern(doc, [screw], { type: 'linear', count: 2, step: [31, 0, 0], count2: 2, step2: [0, 0, 31] }, undefined, 'Motor screw pattern');
+  const slot = addPart(doc, { shape: 'slot', name: 'Mounting slot', params: { length: 16, width: 5.5, height: 8 }, position: [28, -12, 3], rotation: [0, 0, 90] });
+  const slots = createPattern(doc, [slot], { type: 'mirror', plane: 'yz' }, [0, 0, 0], 'Mounting slots');
+  combine(doc, 'subtract', body, [bore, screws, slots], 'Motor mount');
+
+  const mount = doc.order[0];
+  doc.sim = {
+    body: mount,
+    // body frame origin is at world z = 3, so the underside (world z = 0) is local z = -3
+    fixed: [{ normal: [0, 0, -1], offset: 3 }],
+    // the motor face of the upright at world y = 24
+    loads: [{ face: { normal: [0, -1, 0], offset: -24 }, force: [0, -200, 0] }],
+    resolution: 'medium',
+  };
+  return doc;
+}
+
+/**
+ * Wall shelf bracket: a plate screwed to the wall, an arm the shelf rests on and a
+ * gusset between them. The stress test fixes the wall face and puts 150 N (about
+ * 15 kg) on the arm.
+ */
+export function shelfBracketDoc(): Doc {
+  const doc = createDoc('Wall shelf bracket');
+  const material = 'aluminum_6061';
+  // the wall is the plane y = 0; the plate stands against it and rises above the arm
+  const plate = addPart(doc, { shape: 'box', name: 'Wall plate', params: { width: 40, depth: 5, height: 90 }, position: [0, 2.5, 45], material });
+  // the arm starts inside the plate so its rounded back corners are buried
+  const arm = addPart(doc, { shape: 'box', name: 'Shelf arm', params: { width: 40, depth: 103, height: 5, corner_radius: 3 }, position: [0, 53.5, 72.5], material });
+  const gusset = addPart(doc, {
+    shape: 'extrude', name: 'Gusset', params: { points: [[0, 0], [60, 0], [0, 60]], height: 5 }, position: [0, 5, 70], rotation: [-90, -90, 0], material,
+  });
+  const body = combine(doc, 'union', plate, [arm, gusset], 'Bracket');
+
+  const wallScrew = addPart(doc, { shape: 'hole', name: 'Wall screw', params: { size: 'M5', fit: 'normal', head: 'countersink', depth: 7 }, position: [-12, 2.5, 30], rotation: [90, 0, 0] });
+  const wallScrews = createPattern(doc, [wallScrew], { type: 'mirror', plane: 'yz' }, [0, 0, 0], 'Wall screws');
+  const shelfScrew = addPart(doc, { shape: 'hole', name: 'Shelf screw', params: { size: 'M4', fit: 'normal', depth: 7 }, position: [-12, 80, 72.5] });
+  const shelfScrews = createPattern(doc, [shelfScrew], { type: 'mirror', plane: 'yz' }, [0, 0, 0], 'Shelf screws');
+  combine(doc, 'subtract', body, [wallScrews, shelfScrews], 'Shelf bracket');
+
+  doc.sim = {
+    body: doc.order[0],
+    // the body frame is the wall plate's, centred at world (0, 2.5, 45)
+    fixed: [{ normal: [0, -1, 0], offset: 2.5 }], // back face, against the wall (world y = 0)
+    loads: [{ face: { normal: [0, 0, 1], offset: 30 }, force: [0, 0, -150] }], // top of the arm (world z = 75)
+    resolution: 'medium',
+  };
+  return doc;
+}
+
+/** A 2:1 reduction: module 1.5 spur gears with 20 and 40 teeth, meshed at their centre distance. */
+export function gearPairDoc(): Doc {
+  const doc = createDoc('Spur gear pair 2:1');
+  const m = 1.5, z1 = 20, z2 = 40;
+  const centre = (m * (z1 + z2)) / 2; // 45 mm
+  addPart(doc, { shape: 'gear', name: 'Pinion (20 teeth)', params: { module: m, teeth: z1, thickness: 10, bore_diameter: 8 }, position: [0, 0, 5], material: 'steel_1018' });
+  // teeth sit at multiples of 360/z from +X; turning the wheel half a tooth puts a gap opposite the pinion's tooth
+  addPart(doc, { shape: 'gear', name: 'Wheel (40 teeth)', params: { module: m, teeth: z2, thickness: 10, bore_diameter: 12 }, position: [centre, 0, 5], rotation: [0, 0, 180 / z2], material: 'steel_1018' });
+  return doc;
+}
+
+export interface Template {
+  id: string;
+  name: string;
+  summary: string;
+  icon: 'box' | 'gear' | 'stress';
+  build: () => Doc;
+}
+
+export const TEMPLATES: Template[] = [
+  { id: 'motor-mount', name: 'NEMA 17 motor mount', summary: 'Bracket with bore, screw pattern and slots. Stress test ready to run.', icon: 'stress', build: exampleDoc },
+  { id: 'shelf-bracket', name: 'Wall shelf bracket', summary: 'L-bracket with a gusset and countersunk holes. Stress test ready to run.', icon: 'stress', build: shelfBracketDoc },
+  { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
+];

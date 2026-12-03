@@ -1,0 +1,55 @@
+import type { App } from '../app';
+import { ICONS } from './icons';
+import { h, svgIcon } from './dom';
+import { openStart, quickGuide } from './start';
+
+const MOUSE: [string, string][] = [
+  ['Orbit', 'Drag with the left mouse button, or one finger'],
+  ['Pan', 'Drag with the right mouse button, or two fingers'],
+  ['Zoom', 'Scroll, or pinch'],
+  ['Select a part', 'Click it in the view or in the Parts list'],
+  ['Select several', 'Shift-click'],
+  ['Zoom to a part', 'Double-click it'],
+];
+
+const KEYS: [string, string][] = [
+  ['Ctrl+Z', 'Undo'],
+  ['Ctrl+Shift+Z or Ctrl+Y', 'Redo'],
+  ['Ctrl+S', 'Save to file'],
+  ['Ctrl+O', 'Open a file'],
+  ['Ctrl+D', 'Duplicate'],
+  ['Delete', 'Delete the selection'],
+  ['G', 'Move the selected part'],
+  ['R', 'Rotate the selected part'],
+  ['M', 'Measure between two points'],
+  ['F', 'Fit the selection, or everything'],
+  ['Esc', 'Stop picking or measuring, then clear the selection'],
+  ['?', 'Open this help'],
+];
+
+const TIPS: [string, string][] = [
+  ['Cutting', 'Select the body you want to keep first, then shift-click the parts to cut away, and choose Cut. Holes and slots stay editable inside the result.'],
+  ['Exact positions', 'Every number field takes sums and units: 25.4*2, 1in, 40 + 2*3. Sizes are in millimetres.'],
+  ['Patterns', 'Pattern repeats the selection in a row, a grid, a circle (bolt circles) or a mirror image.'],
+  ['Stress tests', 'Fix the faces that are bolted or resting on something, push on the face that carries the load, and run. Red is the highest stress. A safety factor under 1.5 means the part is close to yielding.'],
+  ['Assistant', 'Be specific about sizes, material and loads. Each reply is one undo step, so you can always step back.'],
+];
+
+export function openHelp(app: App) {
+  const table = (rows: [string, string][], cls: string) =>
+    h('table', { class: `help-table ${cls}` }, h('tbody', {}, rows.map(([a, b]) => h('tr', {}, h('th', { scope: 'row' }, a), h('td', {}, b)))));
+  const dlg = h('dialog', { class: 'dialog help', 'aria-labelledby': 'help-title', onclose: () => dlg.remove() },
+    h('div', { class: 'dialog-head' },
+      h('h2', { id: 'help-title' }, 'Help'),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => dlg.close() }, svgIcon(ICONS.close, 16))),
+    h('div', { class: 'help-body' },
+      h('section', {}, h('h3', {}, 'Getting started'), quickGuide(),
+        h('div', { class: 'btn-row' },
+          h('button', { class: 'btn small', type: 'button', onclick: () => { dlg.close(); openStart(app); } }, svgIcon(ICONS.template, 15), 'Templates and new design'),
+          h('a', { class: 'btn small', href: '../' }, svgIcon(ICONS.home, 15), 'Kerf home page'))),
+      h('section', {}, h('h3', {}, 'Moving around'), table(MOUSE, 'mouse')),
+      h('section', {}, h('h3', {}, 'Keyboard shortcuts'), table(KEYS, 'keys')),
+      h('section', {}, h('h3', {}, 'Tips'), h('dl', { class: 'tips' }, TIPS.flatMap(([t, d]) => [h('dt', {}, t), h('dd', {}, d)])))));
+  document.body.append(dlg);
+  dlg.showModal();
+}

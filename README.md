@@ -2,11 +2,15 @@
 
 Parametric 3D design and stress simulation for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
 
-**Use it online:** https://pondbird.github.io/PondBird-kerf/
+**Use it online:** https://pondbird.github.io/PondBird-kerf/ (home page) or go straight to the app at https://pondbird.github.io/PondBird-kerf/app/
 
 ## Website
 
-The site is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds the app and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
+The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket` and `gear-pair`.
+
+It is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds both pages and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
+
+The home page pictures in `src/home/img/` are real screenshots of the app.
 
 ## Run it locally
 
@@ -15,9 +19,9 @@ npm install
 npm run dev
 ```
 
-Open the address Vite prints (usually http://localhost:5173). A production build goes to `dist/` with `npm run build`; it is a static site you can host anywhere.
+Open the address Vite prints (usually http://localhost:5173 for the home page, http://localhost:5173/app/ for the app). A production build goes to `dist/` with `npm run build`; it is a static site you can host anywhere.
 
-To use the assistant, open **Settings** and paste an Anthropic API key. The key is kept in your browser's local storage and sent only to `api.anthropic.com`.
+To use the assistant, each person connects their own Anthropic API key. The assistant panel walks through it: sign in to the Claude Console, add credit if the account is new, create a key, paste it in. Kerf checks the key with Anthropic before saving it. The key is kept in that browser's local storage and sent only to `api.anthropic.com`; change or remove it in **Settings**.
 
 ## What it does
 
@@ -27,6 +31,7 @@ To use the assistant, open **Settings** and paste an Anthropic API key. The key 
 - Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
 - Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 16 engineering materials.
 - Undo and redo, autosave, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
+- A start screen with templates, a Help panel (press `?`) and step-by-step hints in the status bar.
 
 **Simulate**
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
@@ -60,6 +65,7 @@ Limits to keep in mind:
 | M | Measure |
 | F | Fit selection (or everything) |
 | Esc | Stop picking or measuring, clear selection |
+| ? | Help |
 
 ## Project layout
 
@@ -68,7 +74,10 @@ src/core       document model, geometry kernel wrapper, analysis, export, undo s
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay
-src/ui         toolbar, parts tree, properties, simulation workflow, assistant, settings
+src/ui         toolbar, parts tree, properties, simulation workflow, assistant, key setup,
+               settings, start screen, help
+src/home       home page styles and screenshots
+src/templates.ts  the starter designs (motor mount, shelf bracket, gear pair)
 tests          geometry, solver and end-to-end simulation tests (npm test)
 ```
 

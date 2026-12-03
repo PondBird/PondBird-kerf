@@ -110,7 +110,7 @@ describe('stress simulation', () => {
 
 describe('example design', () => {
   it('builds the motor mount and runs its stress test', async () => {
-    const { exampleDoc } = await import('../src/examples');
+    const { exampleDoc } = await import('../src/templates');
     const doc = exampleDoc();
     const engine = new GeometryEngine();
     const r = engine.evaluate(doc);
@@ -124,5 +124,43 @@ describe('example design', () => {
     expect(res.maxStress).toBeGreaterThan(2);
     expect(res.safetyFactor).toBeGreaterThan(3);
     expect(res.maxDisplacementAt[2]).toBeGreaterThan(40); // top of the upright moves most
+  });
+});
+
+describe('templates', () => {
+  it('builds the shelf bracket and runs its stress test', async () => {
+    const { shelfBracketDoc } = await import('../src/templates');
+    const doc = shelfBracketDoc();
+    const engine = new GeometryEngine();
+    const r = engine.evaluate(doc);
+    expect([...r.errors.entries()]).toEqual([]);
+    expect(doc.order.length).toBe(1);
+    const solid = r.bodies.get(doc.order[0])!;
+    expect(solid.genus()).toBe(4); // two wall screws, two shelf screws
+    const world = engine.worldSolid(doc, doc.order[0])!;
+    const box = world.boundingBox();
+    world.delete();
+    expect(box.min[1]).toBeCloseTo(0, 6); // flat against the wall
+    expect(box.max[2]).toBeCloseTo(90, 6);
+    doc.sim!.resolution = 'coarse';
+    const res = await runSimulation(doc, engine);
+    expect(res.converged).toBe(true);
+    expect(res.warnings).toEqual([]);
+    expect(res.safetyFactor).toBeGreaterThan(1.5);
+    expect(res.maxDisplacementAt[1]).toBeGreaterThan(80); // the free end of the arm moves most
+  });
+
+  it('meshes the gear pair without overlap', async () => {
+    const { gearPairDoc } = await import('../src/templates');
+    const { findInterference } = await import('../src/core/analysis');
+    const doc = gearPairDoc();
+    const engine = new GeometryEngine();
+    const r = engine.evaluate(doc);
+    expect([...r.errors.entries()]).toEqual([]);
+    expect(findInterference(doc, engine, doc.order)).toEqual([]);
+    // without the half-tooth turn the teeth would collide, so the check above is meaningful
+    const wheel = doc.nodes[doc.order[1]];
+    wheel.rotation = [0, 0, 0];
+    expect(findInterference(doc, new GeometryEngine(), doc.order).length).toBe(1);
   });
 });

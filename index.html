@@ -3,21 +3,186 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Kerf: parametric 3D design and stress simulation for engineers, with an AI design assistant." />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1d3a'/%3E%3Cpath d='M9 7v18M9 16l10-9M13 13l8 12' stroke='%23ffffff' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='23' cy='9' r='2.5' fill='%231f6fff'/%3E%3C/svg%3E" />
-    <meta property="og:title" content="Kerf: 3D design and stress simulation for engineers" />
+    <title>Kerf: 3D design and stress testing with an AI assistant</title>
+    <meta name="description" content="Kerf is a free browser app for engineers: parametric 3D modelling, stress simulation, and an AI assistant that builds and tests parts for you." />
+    <meta property="og:title" content="Kerf: 3D design and stress testing with an AI assistant" />
     <meta property="og:description" content="Parametric 3D modelling, stress simulation and an AI design assistant, in the browser." />
     <meta name="theme-color" content="#0b1d3a" />
-    <title>Kerf</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1d3a'/%3E%3Cpath d='M9 7v18M9 16l10-9M13 13l8 12' stroke='%23ffffff' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='23' cy='9' r='2.5' fill='%231f6fff'/%3E%3C/svg%3E" />
+    <script type="module" src="./src/home/home.ts"></script>
   </head>
   <body>
-    <div id="app">
-      <div class="boot" id="boot">
-        <div class="boot-mark">Kerf</div>
-        <div class="boot-text">Loading the geometry kernel</div>
-        <div class="boot-bar"><span></span></div>
+    <a class="skip" href="#main">Skip to content</a>
+    <div class="hero">
+      <header class="top wrap">
+        <a class="logo" href="./" aria-label="Kerf home"><span class="mark" aria-hidden="true"></span>Kerf</a>
+        <nav class="nav" aria-label="Sections">
+          <a href="#design">Design</a>
+          <a href="#simulate">Simulate</a>
+          <a href="#assistant">Assistant</a>
+          <a href="#templates">Templates</a>
+          <a href="#key">API key</a>
+        </nav>
+        <a class="btn small" href="app/">Open Kerf</a>
+      </header>
+
+      <div class="wrap intro">
+        <h1>Free 3D design and stress testing, with an AI assistant</h1>
+        <div>
+        <p class="lede">Kerf runs in your browser. Build parts from shapes, holes and gears at exact sizes, check them with a stress simulation, and ask Claude to make changes or run the tests for you. There is nothing to install.</p>
+        <div class="actions">
+          <a class="btn primary" href="app/">Open Kerf</a>
+          <a class="btn ghost" href="#templates">Start from a template</a>
+        </div>
+        <p class="note">Best on a laptop or desktop, in a current Chrome, Edge, Firefox or Safari.</p>
+        </div>
       </div>
+
+      <figure class="wrap shot hero-shot">
+        <img src="./src/home/img/hero.webp" width="2880" height="1800"
+          alt="Kerf's Simulate workspace. The motor mount is coloured by stress, peaking where the gussets meet the upright. The results panel shows a safety factor of 18.22, and the assistant explains the result and offers to try a thinner base plate." />
+        <figcaption>Example conversation on the motor mount template. The stress values come from Kerf's solver; the assistant ran the test and read the results.</figcaption>
+      </figure>
     </div>
-    <script type="module" src="/src/main.ts"></script>
+
+    <main id="main">
+      <section class="feature wrap" id="design" aria-labelledby="design-title">
+        <div class="copy">
+          <h2 id="design-title">Exact parts from simple shapes</h2>
+          <p>Add boxes, cylinders, tubes, slots, gears and standard metric holes, then type the sizes you need. Join, cut and pattern them into a finished part. Every step stays editable in the parts list.</p>
+          <ul class="ticks">
+            <li>ISO metric holes from M2 to M24, with counterbores and countersinks</li>
+            <li>Involute spur gears, custom extrusions and turned profiles</li>
+            <li>Sums and units in any field: <code>25.4*2</code>, <code>1in</code></li>
+            <li>Mass and volume for 16 engineering materials, and overlap checks</li>
+            <li>Export STL and 3MF for printing, OBJ and GLB for everything else</li>
+          </ul>
+        </div>
+        <figure class="shot">
+          <img src="./src/home/img/design.webp" width="2880" height="1800" loading="lazy"
+            alt="The design workspace with the motor mount's upright selected; its width, depth, height and position are shown in the properties panel." />
+        </figure>
+      </section>
+
+      <section class="feature wrap flip" id="simulate" aria-labelledby="sim-title">
+        <div class="copy">
+          <h2 id="sim-title">Find weak spots before you make it</h2>
+          <p>Click the faces that are bolted down, click the face that carries the load, and run. In a few seconds you see where the stress is, how the part bends, and its safety factor against yield.</p>
+          <ul class="ticks">
+            <li>Linear static analysis with a von Mises stress map</li>
+            <li>The deformed shape, exaggerated so you can see it</li>
+            <li>Safety factor from the material's yield strength</li>
+            <li>Solved on your own computer; nothing is uploaded</li>
+          </ul>
+        </div>
+        <figure class="shot">
+          <img src="./src/home/img/deformed.webp" width="1800" height="1292" loading="lazy"
+            alt="Side view of the shelf bracket under a 150 N load, bent and coloured by stress, with the peak where the gusset meets the underside of the arm." />
+        </figure>
+      </section>
+
+      <section class="feature wrap" id="assistant" aria-labelledby="ai-title">
+        <div class="copy">
+          <h2 id="ai-title">Describe it and Claude builds it</h2>
+          <p>The assistant works on your design directly. It adds and edits parts, looks at the model from different angles, checks fits, sets up and runs stress tests, then tells you what it found.</p>
+          <ul class="ticks">
+            <li>Builds from a plain description of sizes, materials and holes</li>
+            <li>Checks its own work by looking at what it made</li>
+            <li>Every reply is one undo step</li>
+            <li>Choose Opus, Sonnet or Haiku, and how much effort it spends</li>
+          </ul>
+        </div>
+        <figure class="shot chat">
+          <img src="./src/home/img/assistant.webp" width="760" height="770" loading="lazy"
+            alt="The assistant panel. Asked whether the motor mount is strong enough for a 200 N belt pull, it ran the stress test and replied: peak stress 15 MPa against 276 MPa yield, safety factor 18, and suggested trying a 4 mm base plate." />
+        </figure>
+      </section>
+
+      <section class="band templates" id="templates" aria-labelledby="tpl-title">
+        <div class="wrap">
+          <h2 id="tpl-title">Start from a template</h2>
+          <p class="sub">Each one opens in Kerf, ready to change. The two brackets come with a stress test already set up.</p>
+          <div class="cards">
+            <a class="card" href="app/?template=motor-mount">
+              <img src="./src/home/img/motor-mount.webp" width="720" height="540" loading="lazy" alt="" />
+              <span class="card-text"><strong>NEMA 17 motor mount</strong><span>Bracket with a pilot bore, screw pattern and adjustment slots. Stress test ready to run.</span></span>
+            </a>
+            <a class="card" href="app/?template=shelf-bracket">
+              <img src="./src/home/img/shelf-bracket.webp" width="720" height="540" loading="lazy" alt="" />
+              <span class="card-text"><strong>Wall shelf bracket</strong><span>L-bracket with a gusset and countersunk wall screws. Stress test ready to run.</span></span>
+            </a>
+            <a class="card" href="app/?template=gear-pair">
+              <img src="./src/home/img/gear-pair.webp" width="720" height="540" loading="lazy" alt="" />
+              <span class="card-text"><strong>Spur gear pair</strong><span>Module 1.5 gears with 20 and 40 teeth, meshed at 45 mm centres.</span></span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <section class="wrap key" id="key" aria-labelledby="key-title">
+        <div class="copy">
+          <h2 id="key-title">Use your own Claude API key</h2>
+          <p>Everyone who uses the assistant connects their own Anthropic account. There are no Kerf accounts, and no Kerf server ever sees your key: it stays in your browser and is sent only to Anthropic, who bill your account for what the assistant uses. Everything else in Kerf works without a key.</p>
+          <ol class="steps">
+            <li><strong>Sign in to the Claude Console.</strong> Creating an account is free. <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Open the API keys page</a></li>
+            <li><strong>Add credit</strong> under Billing if your account is new.</li>
+            <li><strong>Create a key</strong>, name it "Kerf", and copy it.</li>
+            <li><strong>Paste it into Kerf's assistant panel.</strong> Kerf checks the key with Anthropic before saving it.</li>
+          </ol>
+        </div>
+        <aside class="privacy" aria-labelledby="privacy-title">
+          <h3 id="privacy-title">What leaves your computer</h3>
+          <dl>
+            <dt>Assistant requests</dt>
+            <dd>Your message, the design and pictures of the model go to api.anthropic.com with your key.</dd>
+            <dt>Everything else</dt>
+            <dd>Designs, simulations and exports stay in your browser. Designs save there automatically; use Save to file to keep a copy.</dd>
+            <dt>Your key</dt>
+            <dd>Stored in this browser only. Remove it at any time in Settings.</dd>
+          </dl>
+        </aside>
+      </section>
+
+      <section class="band limits" aria-labelledby="limits-title">
+        <div class="wrap">
+          <h2 id="limits-title">What the stress test is for</h2>
+          <div class="two">
+            <div>
+              <h3>Use it to</h3>
+              <ul class="ticks">
+                <li>Compare design options quickly</li>
+                <li>See where stress concentrates and which way a part bends</li>
+                <li>Check a part is in the right range before you print or machine it</li>
+              </ul>
+            </div>
+            <div>
+              <h3>Keep in mind</h3>
+              <ul class="dashes">
+                <li>Linear elastic, small deflection, static loads only: no contact, plasticity, buckling, fatigue or heat</li>
+                <li>The part is meshed on a grid, so stresses right at holes and fillets are estimates</li>
+                <li>Only flat faces can be fixed or loaded</li>
+                <li>Not for signing off safety-critical parts</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="cta" aria-labelledby="cta-title">
+        <div class="wrap">
+          <h2 id="cta-title">Open Kerf and start a design</h2>
+          <p>Free to use, with nothing to install. Designs save in your browser.</p>
+          <a class="btn primary" href="app/">Open Kerf</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="wrap">
+        <span class="logo small"><span class="mark" aria-hidden="true"></span>Kerf</span>
+        <span>Built with Three.js, Manifold and Claude.</span>
+        <a href="https://github.com/PondBird/PondBird-kerf" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
+      </div>
+    </footer>
   </body>
 </html>

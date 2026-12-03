@@ -28,7 +28,7 @@ export interface AgentEvents {
 }
 
 export class AssistantError extends Error {
-  constructor(message: string, readonly kind: 'auth' | 'rate' | 'overloaded' | 'refusal' | 'network' | 'other') {
+  constructor(message: string, readonly kind: 'auth' | 'billing' | 'rate' | 'overloaded' | 'refusal' | 'network' | 'other') {
     super(message);
   }
 }
@@ -189,13 +189,16 @@ export class DesignAssistant {
 
 function toAssistantError(err: InstanceType<typeof Anthropic.APIError>): AssistantError {
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
-    return new AssistantError('Your API key was not accepted. Check it in Settings.', 'auth');
+    return new AssistantError('Anthropic did not accept your API key. Check it in Settings, or create a new one in the Claude Console.', 'auth');
   }
   if (err instanceof Anthropic.RateLimitError) {
     return new AssistantError('Rate limit reached for your API key. Wait a minute and try again.', 'rate');
   }
   if (err instanceof Anthropic.NotFoundError) {
     return new AssistantError('That model is not available to your API key. Pick another model in Settings.', 'other');
+  }
+  if (err instanceof Anthropic.BadRequestError && /credit balance/i.test(err.message)) {
+    return new AssistantError('Your Anthropic account is out of credit. Add credit under Billing in the Claude Console, then try again.', 'billing');
   }
   if (err instanceof Anthropic.BadRequestError) {
     return new AssistantError(`The request was rejected: ${err.message}`, 'other');

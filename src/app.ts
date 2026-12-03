@@ -12,8 +12,9 @@ import { DesignAssistant } from './ai/agent';
 import { loadSettings, saveSettings, type Settings } from './settings';
 import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
-import { exampleDoc } from './examples';
 import { toast } from './ui/dom';
+import { storage } from './storage';
+import { confirmDialog } from './ui/confirm';
 
 export type Mode = 'design' | 'simulate';
 
@@ -31,7 +32,7 @@ const AUTOSAVE_KEY = 'kerf.autosave';
 
 function loadAutosave(): Doc | null {
   try {
-    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    const raw = storage.get(AUTOSAVE_KEY);
     if (!raw) return null;
     const doc = JSON.parse(raw) as Doc;
     return doc && doc.version === 1 && doc.nodes && doc.order ? doc : null;
@@ -119,20 +120,19 @@ export class App {
   private scheduleSave() {
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(this.store.doc));
-      } catch {
-        /* storage full or blocked: the design still lives in memory */
-      }
+      // if storage is full or blocked, the design still lives in memory
+      storage.set(AUTOSAVE_KEY, JSON.stringify(this.store.doc));
     }, 500);
   }
 
-  saveSettings(s: Settings) {
+  /** Returns false if the browser would not store them (they still apply for this visit). */
+  saveSettings(s: Settings): boolean {
     this.settings = s;
-    saveSettings(s);
+    const stored = saveSettings(s);
     this.viewport.snap = { move: s.snapMove, angle: s.snapAngle };
     this.viewport.applySnap();
     this.emit();
+    return stored;
   }
 
   /** Runs an edit and shows a readable message if it fails. */
@@ -395,16 +395,21 @@ export class App {
     this.viewport.fitAll();
   }
 
-  newDesign() {
-    if (Object.keys(this.store.doc.nodes).length && !confirm('Start a new design? The current one is replaced (download it first with Save if you want to keep it).')) return;
-    this.setMode('design');
-    this.loadDoc(createDoc());
+  /** True when there is something on screen that replacing the design would lose. */
+  get hasWork(): boolean {
+    return Object.keys(this.store.doc.nodes).length > 0;
   }
 
-  openExample() {
-    if (Object.keys(this.store.doc.nodes).length && !confirm('Open the example? It replaces the current design.')) return;
+  /** Replaces the design with a blank one or a template, asking first if there is work to lose. */
+  async startDesign(doc: Doc | null): Promise<boolean> {
+    if (this.hasWork && !(await confirmDialog({
+      title: 'Replace the current design?',
+      message: `"${this.store.doc.name}" will be replaced. Choose File, Save to file first if you want to keep a copy.`,
+      confirm: 'Replace it',
+    }))) return false;
     this.setMode('design');
-    this.loadDoc(exampleDoc());
+    this.loadDoc(doc ?? createDoc());
+    return true;
   }
 
   rename(name: string) {

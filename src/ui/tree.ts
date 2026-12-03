@@ -3,6 +3,7 @@ import type { DocNode } from '../core/types';
 import { isGroup } from '../core/types';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
+import { openStart } from './start';
 
 function iconFor(n: DocNode): string {
   if (n.kind === 'part') return ICONS[n.shape === 'extrude' ? 'extrude' : n.shape === 'revolve' ? 'revolve' : n.shape];
@@ -80,8 +81,8 @@ export function createTree(app: App) {
     if (!doc.order.length) {
       list.append(h('div', { class: 'empty' },
         h('p', {}, 'No parts yet.'),
-        h('p', {}, 'Add a shape from the toolbar, open the example design, or ask the assistant to build something.'),
-        h('button', { class: 'btn', type: 'button', onclick: () => app.openExample() }, 'Open example design')));
+        h('p', {}, 'Add a shape from the toolbar, start from a template, or ask the assistant to build something.'),
+        h('button', { class: 'btn', type: 'button', onclick: () => openStart(app) }, 'Browse templates')));
       return;
     }
     for (const id of doc.order) if (doc.nodes[id]) list.append(...row(doc.nodes[id], 0));
