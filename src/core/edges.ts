@@ -5,6 +5,11 @@
  * faces, along the whole edge. That works for any straight edge between two
  * flat faces, which covers boxes, plates, pockets, slots and drawn outlines,
  * including bodies made with Join and Cut.
+ *
+ * A curved edge, where a flat face meets a round side (the rim of a cylinder,
+ * the edge of a hole, the rounded corners of an outline), is rounded the same
+ * way along each of the narrow flat facets the round side is made of. Each
+ * piece reaches a little past its ends so the pieces meet with no gaps.
  */
 import type { CrossSection, Manifold, Mat4, Vec2 as MVec2 } from 'manifold-3d';
 import type { EdgeMod, Vec3 } from './types';
@@ -20,7 +25,30 @@ export interface SharpEdge {
   /** True for an outside corner (material inside the angle), false for an inside corner. */
   convex: boolean;
   length: number;
+  /** How far each face reaches from the edge: a round or bevel wider than this would eat the whole face. */
+  w1?: number;
+  w2?: number;
 }
+
+/** A chain of mesh edges where a flat face meets a round side, in the solid's own frame. */
+export interface CurvedEdge {
+  curved: true;
+  /** Outward normal of the flat face. */
+  n1: Vec3;
+  /** The chain's corners, in order; a closed loop does not repeat the first. */
+  pts: Vec3[];
+  /** Outward normal of the round side along each piece (pts[i] to pts[i + 1]). */
+  normals: Vec3[];
+  closed: boolean;
+  convex: boolean;
+  length: number;
+  /** How far a round or bevel may reach across the flat face before it meets itself (the curve's radius), or Infinity. */
+  limit: number;
+  /** How far the round side runs from the edge (the height of a cylinder, the depth of a hole). */
+  wall: number;
+}
+
+export type AnyEdge = SharpEdge | CurvedEdge;
 
 type V = Vec3;
 const sub = (a: V, b: V): V => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -55,7 +83,7 @@ function lexLess(a: V, b: V): boolean {
 function markCurved(
   nt: number, tri: (t: number) => [number, number, number], normals: V[], pos: V[],
   edgeTris: Map<string, number[]>, cosCurved: number, cosSharp: number,
-): Uint8Array {
+): { curved: Uint8Array; patch: Int32Array } {
   // flat patches: neighbours facing the same way
   const patch = new Int32Array(nt).fill(-1);
   const adj: number[][] = Array.from({ length: nt }, () => []);
@@ -111,11 +139,16 @@ function markCurved(
   }
   const out = new Uint8Array(nt);
   for (let t = 0; t < nt; t++) out[t] = isCurved[patch[t]];
-  return out;
+  return { curved: out, patch };
 }
 
 /** Every straight edge between two flat faces, merged end to end. */
 export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
+  return findEdges(solid, minLength).sharp;
+}
+
+/** Straight edges between flat faces, and curved edges where a flat face meets a round side. */
+export function findEdges(solid: Manifold, minLength = 0.05): { sharp: SharpEdge[]; curved: CurvedEdge[] } {
   const mesh = solid.getMesh();
   const np = mesh.numProp;
   const vp = mesh.vertProperties;
@@ -151,28 +184,58 @@ export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
   }
   const cosSharp = Math.cos((SHARP_DEG * Math.PI) / 180);
   const cosCurved = Math.cos((CURVED_DEG * Math.PI) / 180);
-  const curved = markCurved(nt, tri, normals, pos, edgeTris, cosCurved, cosSharp);
+  const { curved, patch } = markCurved(nt, tri, normals, pos, edgeTris, cosCurved, cosSharp);
+  // the corners of each flat face, to measure how far it reaches from an edge
+  let corners: Map<number, Set<number>> | null = null;
+  const cornersOf = (p: number) => {
+    if (!corners) {
+      corners = new Map();
+      for (let t = 0; t < nt; t++) {
+        let set = corners.get(patch[t]);
+        if (!set) corners.set(patch[t], (set = new Set()));
+        for (const v of tri(t)) set.add(v);
+      }
+    }
+    return corners.get(p)!;
+  };
+  const reachOf = (patches: Set<number>, a: V, across: V) => {
+    let w = 0;
+    for (const p of patches) for (const v of cornersOf(p)) w = Math.max(w, Math.abs(dot(sub(pos[v], a), across)));
+    return w;
+  };
   // pieces of sharp edges, grouped by the pair of face directions and the line they lie on
-  const groups = new Map<string, { a: V; b: V; n1: V; n2: V; convex: boolean }[]>();
+  const groups = new Map<string, { a: V; b: V; n1: V; n2: V; convex: boolean; p1: number; p2: number }[]>();
+  // pieces of curved edges: a flat face on one side, a facet of a round side on the other
+  const bends: Bend[] = [];
   for (const [k, ts] of edgeTris) {
     if (ts.length !== 2) continue;
     const [t1, t2] = ts;
     const c = dot(normals[t1], normals[t2]);
-    if (c > cosSharp || curved[t1] || curved[t2]) continue;
+    if (c > cosSharp || (curved[t1] && curved[t2])) continue;
+    if (curved[t1] || curved[t2]) {
+      const [ia, ib] = k.split(',').map(Number);
+      const [tf, tc] = curved[t1] ? [t2, t1] : [t1, t2];
+      const off = tri(tc).find((x) => x !== ia && x !== ib)!;
+      // how far the facet runs from the edge
+      const ab = unit(sub(pos[ib], pos[ia])), ao = sub(pos[off], pos[ia]);
+      const wall = len(sub(ao, mul(ab, dot(ao, ab))));
+      bends.push({ ia, ib, n1: normals[tf], n2: normals[tc], convex: dot(normals[tf], sub(pos[off], pos[ia])) < 0, wall });
+      continue;
+    }
     const [ia, ib] = k.split(',').map(Number);
     const a = pos[ia], b = pos[ib];
     // which side is which: the vertex of t2 off the edge lies below t1's plane at an outside corner
     const off = tri(t2).find((x) => x !== ia && x !== ib)!;
     const convex = dot(normals[t1], sub(pos[off], a)) < 0;
-    let n1 = normals[t1], n2 = normals[t2];
-    if (lexLess(n2, n1)) [n1, n2] = [n2, n1];
+    let n1 = normals[t1], n2 = normals[t2], p1 = patch[t1], p2 = patch[t2];
+    if (lexLess(n2, n1)) [n1, n2, p1, p2] = [n2, n1, p2, p1];
     const dir = unit(sub(b, a));
     // the line's identity: its direction (sign-free) and where it crosses the plane through the origin
     const d = lexLess(dir, mul(dir, -1)) ? mul(dir, -1) : dir;
     const foot = sub(a, mul(d, dot(a, d)));
     const key = [...n1, ...n2, ...d, ...foot].map((x) => Math.round(x * 1e3)).join(',') + (convex ? 'x' : 'v');
     const list = groups.get(key);
-    const piece = { a, b, n1, n2, convex };
+    const piece = { a, b, n1, n2, convex, p1, p2 };
     if (list) list.push(piece); else groups.set(key, [piece]);
   }
   const out: SharpEdge[] = [];
@@ -183,9 +246,16 @@ export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
       return s0 < s1 ? { s0, s1, p0: p.a, p1: p.b } : { s0: s1, s1: s0, p0: p.b, p1: p.a };
     }).sort((x, y) => x.s0 - y.s0);
     let cur = { ...spans[0] };
+    const { n1, n2, convex } = pieces[0];
+    const f1 = new Set(pieces.map((p) => p.p1)), f2 = new Set(pieces.map((p) => p.p2));
     const flush = () => {
       const length = cur.s1 - cur.s0;
-      if (length >= minLength) out.push({ a: cur.p0, b: cur.p1, n1: pieces[0].n1, n2: pieces[0].n2, convex: pieces[0].convex, length });
+      if (length < minLength) return;
+      const a = cur.p0;
+      out.push({
+        a, b: cur.p1, n1, n2, convex, length,
+        w1: reachOf(f1, a, unit(cross(d, n1))), w2: reachOf(f2, a, unit(cross(d, n2))),
+      });
     };
     for (const sp of spans.slice(1)) {
       if (sp.s0 <= cur.s1 + 1e-6) {
@@ -197,7 +267,88 @@ export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
     }
     flush();
   }
+  return { sharp: out, curved: chainBends(bends, pos) };
+}
+
+interface Bend { ia: number; ib: number; n1: V; n2: V; convex: boolean; wall: number }
+
+/** Joins the pieces of curved edges into chains along each flat face. */
+function chainBends(bends: Bend[], pos: V[]): CurvedEdge[] {
+  const groups = new Map<string, typeof bends>();
+  for (const b of bends) {
+    const key = [...b.n1, dot(b.n1, pos[b.ia]) / 10].map((x) => Math.round(x * 1e3)).join(',') + (b.convex ? 'x' : 'v');
+    const list = groups.get(key);
+    if (list) list.push(b); else groups.set(key, [b]);
+  }
+  const out: CurvedEdge[] = [];
+  for (const list of groups.values()) {
+    const at = new Map<number, number[]>();
+    list.forEach((b, i) => { for (const v of [b.ia, b.ib]) at.set(v, [...(at.get(v) ?? []), i]); });
+    const used = new Uint8Array(list.length);
+    const walk = (start: number, from: number) => {
+      // from a vertex, along unused pieces
+      const vs = [from];
+      const ns: V[] = [];
+      let v = from, i = start, wall = Infinity;
+      while (i >= 0 && !used[i]) {
+        used[i] = 1;
+        const b = list[i];
+        v = b.ia === v ? b.ib : b.ia;
+        vs.push(v);
+        ns.push(b.n2);
+        wall = Math.min(wall, b.wall);
+        i = (at.get(v) ?? []).find((j) => !used[j]) ?? -1;
+      }
+      return { vs, ns, wall };
+    };
+    // open chains first (from an end), then loops
+    const ends = [...at.entries()].filter(([, l]) => l.length === 1).map(([v]) => v);
+    const chains: { vs: number[]; ns: V[]; wall: number; closed: boolean }[] = [];
+    for (const v of ends) {
+      const i = at.get(v)![0];
+      if (!used[i]) chains.push({ ...walk(i, v), closed: false });
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (used[i]) continue;
+      const c = walk(i, list[i].ia);
+      const closed = c.vs.length > 2 && c.vs[c.vs.length - 1] === c.vs[0];
+      if (closed) c.vs.pop();
+      chains.push({ ...c, closed });
+    }
+    const { n1, convex } = list[0];
+    for (const c of chains) {
+      const pts = c.vs.map((v) => pos[v]);
+      const segs = c.ns.length;
+      let length = 0;
+      for (let i = 0; i < segs; i++) length += len(sub(pts[(i + 1) % pts.length], pts[i]));
+      if (length < 0.05) continue;
+      out.push({ curved: true, n1, pts, normals: c.ns, closed: c.closed, convex, length, limit: curveLimit(pts, c.ns, c.closed, convex), wall: c.wall });
+    }
+  }
   return out;
+}
+
+/**
+ * How far a round may reach across the flat face before it meets itself: the
+ * radius of the curve, where the face lies on the inside of it (the end of a
+ * cylinder, the floor of a round pocket). Infinity where it lies outside (the
+ * top face round a hole, a plate round a boss).
+ */
+function curveLimit(pts: V[], ns: V[], closed: boolean, convex: boolean): number {
+  let limit = Infinity;
+  const n = ns.length;
+  for (let i = 0; i + 1 < n + (closed ? 1 : 0); i++) {
+    const j = (i + 1) % n;
+    const turn = Math.acos(Math.max(-1, Math.min(1, dot(ns[i], ns[j]))));
+    if (turn < 1e-4) continue;
+    const mid = (k: number) => mul(add(pts[k], pts[(k + 1) % pts.length]), 0.5);
+    const step = sub(mid(j), mid(i));
+    const diverging = dot(sub(ns[j], ns[i]), step) > 0;
+    if (convex !== diverging) continue;
+    // the midpoints of two facets of a circle of radius R are R sin(turn) apart
+    limit = Math.min(limit, len(step) / Math.sin(Math.min(turn, Math.PI / 2)));
+  }
+  return limit;
 }
 
 /** Distance from a point to a segment. */
@@ -220,6 +371,81 @@ export function findEdge(edges: SharpEdge[], mod: Pick<EdgeMod, 'n1' | 'n2' | 'a
     if (d < bestD) { bestD = d; best = e; }
   }
   return best;
+}
+
+/** The curved edge a modifier means: on a face facing the same way, with the round side facing the same way nearest the point it was made at. */
+export function findCurved(edges: CurvedEdge[], mod: Pick<EdgeMod, 'n1' | 'n2' | 'at'>, reach = Infinity): CurvedEdge | null {
+  const cos1 = Math.cos((2 * Math.PI) / 180), cos2 = Math.cos((20 * Math.PI) / 180);
+  let best: CurvedEdge | null = null;
+  let bestD = reach;
+  for (const e of edges) {
+    if (dot(e.n1, mod.n1) < cos1) continue;
+    for (let i = 0; i < e.normals.length; i++) {
+      if (dot(e.normals[i], mod.n2) < cos2) continue;
+      const d = pointSegment(mod.at, e.pts[i], e.pts[(i + 1) % e.pts.length]);
+      if (d < bestD) { bestD = d; best = e; }
+    }
+  }
+  return best;
+}
+
+/** Where a modifier for a curved edge is pinned: the middle of its lowest piece, so the same edge always gives the same one. */
+export function curvedAnchor(e: CurvedEdge): { at: Vec3; n2: Vec3 } {
+  let bi = 0;
+  let best: V | null = null;
+  for (let i = 0; i < e.normals.length; i++) {
+    const m = mul(add(e.pts[i], e.pts[(i + 1) % e.pts.length]), 0.5);
+    if (!best || lexLess(m, best)) { best = m; bi = i; }
+  }
+  const r = (x: number) => Math.round(x * 1e4) / 1e4;
+  return { at: best!.map(r) as Vec3, n2: e.normals[bi].map((x) => Math.round(x * 1e5) / 1e5) as Vec3 };
+}
+
+/** Why a round or bevel of this size does not fit a curved edge, or null when it does. */
+export function curvedTooBig(e: CurvedEdge, kind: EdgeMod['kind'], size: number): string | null {
+  const reach = setback({ n1: e.n1, n2: e.normals[0] }, kind, size);
+  const mm = (x: number) => Math.round(x * 100) / 100;
+  const what = `A ${mm(size)} mm ${kind === 'round' ? 'round' : 'bevel'}`;
+  if (reach > e.limit * 0.98) return `${what} is bigger than the curve it follows (radius ${mm(e.limit)} mm): use less than ${mm(e.limit)} mm.`;
+  if (reach > e.wall * 1.01) return `${what} reaches further than the round side it runs down (${mm(e.wall)} mm): use less than ${mm(e.wall)} mm.`;
+  return null;
+}
+
+/** Why a round or bevel of this size does not fit a straight edge (it would eat a whole face beside it), or null when it does. */
+export function sharpTooBig(e: SharpEdge, kind: EdgeMod['kind'], size: number): string | null {
+  const reach = setback(e, kind, size);
+  const w = Math.min(e.w1 ?? Infinity, e.w2 ?? Infinity);
+  if (!(reach > w * 1.01)) return null;
+  const mm = (x: number) => Math.round(x * 100) / 100;
+  const most = Math.floor((w * size) / reach * 100) / 100;
+  return `A ${mm(size)} mm ${kind === 'round' ? 'round' : 'bevel'} is wider than the face beside the edge (${mm(w)} mm): use ${mm(most)} mm or less.`;
+}
+
+/** The pieces that round or bevel a curved edge: the corner profile run along each facet, each a little past its ends. */
+export function curvedTools(e: CurvedEdge, kind: EdgeMod['kind'], size: number): Manifold[] {
+  const why = curvedTooBig(e, kind, size);
+  if (why) throw new Error(why);
+  const n = e.normals.length;
+  const ext = (i: number, j: number) => {
+    if (j < 0 || j >= n) return 0;
+    const turn = Math.acos(Math.max(-1, Math.min(1, dot(e.normals[i], e.normals[j]))));
+    return setback({ n1: e.n1, n2: e.normals[i] }, kind, size) * Math.tan(Math.min(turn, 1.2) / 2) + 0.002;
+  };
+  const out: Manifold[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = e.pts[i], b = e.pts[(i + 1) % e.pts.length];
+    const L = len(sub(b, a));
+    if (L < 1e-6) continue;
+    const d = mul(sub(b, a), 1 / L);
+    const before = ext(i, e.closed ? (i - 1 + n) % n : i - 1);
+    const after = ext(i, e.closed ? (i + 1) % n : i + 1);
+    const piece: SharpEdge = {
+      a: sub(a, mul(d, before)), b: add(b, mul(d, after)),
+      n1: e.n1, n2: e.normals[i], convex: e.convex, length: L + before + after,
+    };
+    out.push(edgeTool(piece, kind, size));
+  }
+  return out;
 }
 
 /** How far a round or bevel of this size reaches across each face from the edge. */
@@ -293,16 +519,29 @@ export function edgeTool(e: SharpEdge, kind: EdgeMod['kind'], size: number): Man
  */
 export function applyEdgeMods(solid: Manifold, mods: EdgeMod[]): { solid: Manifold; missing: number[] } {
   const { Manifold: M } = kernel();
-  const edges = sharpEdges(solid);
+  const { sharp: edges, curved } = findEdges(solid);
   const bb = solid.boundingBox();
   const reach = Math.max(5, 0.5 * Math.hypot(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2]));
   const cuts: Manifold[] = [], fills: Manifold[] = [];
   const missing: number[] = [];
-  mods.forEach((mod, i) => {
-    const e = findEdge(edges, mod, reach);
-    if (!e) { missing.push(i); return; }
-    (e.convex ? cuts : fills).push(edgeTool(e, mod.kind, mod.size));
-  });
+  try {
+    mods.forEach((mod, i) => {
+      if (mod.curve) {
+        const c = findCurved(curved, mod, reach);
+        if (!c) { missing.push(i); return; }
+        (c.convex ? cuts : fills).push(...curvedTools(c, mod.kind, mod.size));
+        return;
+      }
+      const e = findEdge(edges, mod, reach);
+      if (!e) { missing.push(i); return; }
+      const why = sharpTooBig(e, mod.kind, mod.size);
+      if (why) throw new Error(why);
+      (e.convex ? cuts : fills).push(edgeTool(e, mod.kind, mod.size));
+    });
+  } catch (err) {
+    for (const t of [...cuts, ...fills]) t.delete();
+    throw err;
+  }
   let out = solid.translate(0, 0, 0);
   try {
     if (cuts.length) { const next = M.difference([out, ...cuts]); out.delete(); out = next; }

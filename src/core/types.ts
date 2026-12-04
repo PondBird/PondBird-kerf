@@ -47,6 +47,8 @@ export interface EdgeMod {
   n1: Vec3;
   n2: Vec3;
   at: Vec3;
+  /** A curved edge, where a flat face (n1) meets a round side (n2 is that side's normal at `at`). */
+  curve?: boolean;
 }
 
 export type HoleFit = 'close' | 'normal' | 'loose' | 'tap';

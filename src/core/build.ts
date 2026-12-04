@@ -10,7 +10,7 @@ import { BufferGeometry, DoubleSide, Float32BufferAttribute, Matrix4, Mesh, Mesh
 import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './types';
 import { addPart, combine, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
-import { sharpEdges } from './edges';
+import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
 import { connect, roundFeatures, type ConnectResult, type Fit, type RoundFeature } from './features';
 
@@ -215,9 +215,23 @@ export function edgesByRule(doc: Doc, engine: GeometryEngine, body: string, rule
   const up = new Vector3(0, 0, 1).applyQuaternion(new Quaternion().setFromRotationMatrix(worldMatrix(doc, body)).invert());
   const dotUp = (n: Vec3) => n[0] * up.x + n[1] * up.y + n[2] * up.z;
   const out: EdgeMod[] = [];
-  for (const e of sharpEdges(solid)) {
-    // an edge too short for the size would break the shape around it
-    if (e.length < size * 0.9) continue;
+  const { sharp, curved } = findEdges(solid);
+  // curved edges: a flat face meeting a round side, like the rim of a cylinder or the edge of a hole
+  for (const e of curved) {
+    if (curvedTooBig(e, kind, size * 1.05)) continue;
+    const ok =
+      rule === 'all' ? true
+      : rule === 'outside' ? e.convex
+      : rule === 'top' ? dotUp(e.n1) > 0.98
+      : rule === 'bottom' ? dotUp(e.n1) < -0.98
+      : false;
+    if (!ok) continue;
+    const { at, n2 } = curvedAnchor(e);
+    out.push({ kind, size, n1: e.n1, n2, at, curve: true });
+  }
+  for (const e of sharp) {
+    // an edge too short for the size, or a face beside it too narrow, would break the shape around it
+    if (e.length < size * 0.9 || sharpTooBig(e, kind, size * 1.05)) continue;
     const dir = V(e.b).sub(V(e.a)).normalize();
     const ok =
       rule === 'all' ? true
@@ -264,7 +278,7 @@ export function roundEdges(doc: Doc, engine: GeometryEngine, body: string, rule:
     return `${kind === 'round' ? 'Rounded' : 'Bevelled'} every edge of ${n.name} by ${fmt(size)} mm.`;
   }
   const mods = edgesByRule(doc, engine, body, rule, kind, size);
-  if (!mods.length) throw new Error(rule === 'all' ? `${n.name} has no straight edges to ${kind === 'round' ? 'round' : 'bevel'}.` : `${n.name} has no ${rule === 'upright' ? 'upright' : rule} edges long enough for that size.`);
+  if (!mods.length) throw new Error(rule === 'all' ? `${n.name} has no edges to ${kind === 'round' ? 'round' : 'bevel'} by that much.` : `${n.name} has no ${rule === 'upright' ? 'upright' : rule} edges long enough for that size.`);
   addEdges(doc, body, mods);
   const which = rule === 'all' ? '' : rule === 'outside' ? ' outside' : rule === 'upright' ? ' upright' : ` ${rule}`;
   return `${kind === 'round' ? 'Rounded' : 'Bevelled'} ${mods.length}${which} edge${mods.length === 1 ? '' : 's'} of ${n.name} by ${fmt(size)} mm.`;

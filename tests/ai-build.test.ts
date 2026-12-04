@@ -33,10 +33,11 @@ describe('assistant building tools', () => {
     expect(JSON.parse(again.content as string).body_id).toBe(cut);
     const round = await executeTool(ctx, 'round_edges', { id: cut, which: 'top', size: 2 });
     expect(round.isError, round.content as string).toBe(false);
-    expect(round.summary).toMatch(/Rounded 4 top edges/);
+    // four straight edges, the rims of both holes and the floor of the blind one
+    expect(round.summary).toMatch(/Rounded 7 top edges/);
     const tooBig = await executeTool(ctx, 'round_edges', { id: cut, which: 'all', size: 50 });
     expect(tooBig.isError).toBe(true);
-    expect(store.doc.nodes[cut].edges).toHaveLength(4);
+    expect(store.doc.nodes[cut].edges).toHaveLength(7);
     engine.dispose();
   });
 

@@ -1,12 +1,13 @@
 /**
  * Round edges: hover a body and the edge nearest the pointer lights up; a
- * click rounds (or bevels) it. The bar also rounds every edge, the top edges
+ * click rounds (or bevels) it. Curved edges, like the rim of a cylinder or
+ * the edge of a hole, light up all the way round. The bar also rounds every edge, the top edges
  * or the upright edges of the selected body in one go.
  */
 import { CylinderGeometry, Mesh, MeshBasicMaterial, Quaternion, SphereGeometry, Vector3 } from 'three';
 import type { App } from '../app';
 import type { EdgeMod, Vec3 } from '../core/types';
-import { sharpEdges, setback, type SharpEdge } from '../core/edges';
+import { curvedAnchor, curvedTooBig, findEdges, setback, sharpTooBig, type AnyEdge, type CurvedEdge, type SharpEdge } from '../core/edges';
 import { addEdges, roundEdges, type EdgeRule } from '../core/build';
 import type { ToolHit } from '../viewport/viewport';
 import { COLORS } from '../viewport/viewport';
@@ -36,20 +37,25 @@ export function dot(p: Vector3, radius: number, color = COLORS.dykem): Mesh {
 export function createEdgesTool(app: App): BuildTool {
   const kind = setting<EdgeMod['kind']>('edges.kind', 'round');
   const size = setting('edges.size', 2);
-  const cache = new Map<string, SharpEdge[]>();
-  let hover: { id: string; edge: SharpEdge } | null = null;
+  const cache = new Map<string, { sharp: SharpEdge[]; curved: CurvedEdge[] }>();
+  let hover: { id: string; edge: AnyEdge } | null = null;
 
-  const edgesOf = (id: string): SharpEdge[] => {
+  const edgesOf = (id: string) => {
     const doc = app.store.doc;
     const key = app.engine.innerKey(doc, id);
     let e = cache.get(key);
     if (!e) {
       const solid = app.engine.localSolid(doc, id);
-      e = solid ? sharpEdges(solid) : [];
+      e = solid ? findEdges(solid) : { sharp: [], curved: [] };
       if (cache.size > 6) cache.clear();
       cache.set(key, e);
     }
     return e;
+  };
+  /** An edge as straight pieces: one for a straight edge, one per facet for a curved one. */
+  const pieces = (edge: AnyEdge): Array<[Vec3, Vec3]> => {
+    if (!('curved' in edge)) return [[edge.a, edge.b]];
+    return edge.normals.map((_n, i) => [edge.pts[i], edge.pts[(i + 1) % edge.pts.length]] as [Vec3, Vec3]);
   };
 
   const draw = () => {
@@ -57,9 +63,9 @@ export function createEdgesTool(app: App): BuildTool {
     if (!hover) return;
     const m = app.viewport.bodyMatrix(hover.id);
     if (!m) return;
-    const a = V(hover.edge.a).applyMatrix4(m), b = V(hover.edge.b).applyMatrix4(m);
-    const wpp = app.viewport.worldPerPixel(a.clone().add(b).multiplyScalar(0.5));
-    app.viewport.toolLayer.add(rod(a, b, 2.2 * wpp));
+    const segs = pieces(hover.edge).map(([a, b]) => [V(a).applyMatrix4(m), V(b).applyMatrix4(m)]);
+    const wpp = app.viewport.worldPerPixel(segs[0][0].clone().add(segs[0][1]).multiplyScalar(0.5));
+    for (const [a, b] of segs) app.viewport.toolLayer.add(rod(a, b, 2.2 * wpp));
     app.viewport.invalidate();
   };
 
@@ -68,19 +74,22 @@ export function createEdgesTool(app: App): BuildTool {
     const wpp = app.viewport.worldPerPixel(hit.point);
     const near = 22 * wpp;
     const p = { x: e.offsetX, y: e.offsetY };
-    let best: SharpEdge | null = null;
+    let best: AnyEdge | null = null;
     let bestPx = 16;
-    for (const edge of edgesOf(hit.id)) {
-      // only edges by the point on the surface, so ones behind the part are not picked
-      const A = V(edge.a), B = V(edge.b);
-      const ab = B.clone().sub(A);
-      const t = Math.max(0, Math.min(1, hit.local.clone().sub(A).dot(ab) / (ab.lengthSq() || 1)));
-      if (A.clone().addScaledVector(ab, t).distanceTo(hit.local) > near) continue;
-      const sa = app.viewport.toScreen(A.applyMatrix4(hit.matrix)), sb = app.viewport.toScreen(B.clone().applyMatrix4(hit.matrix));
-      const d = sb.clone().sub(sa);
-      const u = Math.max(0, Math.min(1, ((p.x - sa.x) * d.x + (p.y - sa.y) * d.y) / (d.lengthSq() || 1)));
-      const px = Math.hypot(sa.x + d.x * u - p.x, sa.y + d.y * u - p.y);
-      if (px < bestPx) { bestPx = px; best = edge; }
+    const { sharp, curved } = edgesOf(hit.id);
+    for (const edge of [...sharp, ...curved]) {
+      for (const [a, b] of pieces(edge)) {
+        // only edges by the point on the surface, so ones behind the part are not picked
+        const A = V(a), B = V(b);
+        const ab = B.clone().sub(A);
+        const t = Math.max(0, Math.min(1, hit.local.clone().sub(A).dot(ab) / (ab.lengthSq() || 1)));
+        if (A.clone().addScaledVector(ab, t).distanceTo(hit.local) > near) continue;
+        const sa = app.viewport.toScreen(A.applyMatrix4(hit.matrix)), sb = app.viewport.toScreen(B.clone().applyMatrix4(hit.matrix));
+        const d = sb.clone().sub(sa);
+        const u = Math.max(0, Math.min(1, ((p.x - sa.x) * d.x + (p.y - sa.y) * d.y) / (d.lengthSq() || 1)));
+        const px = Math.hypot(sa.x + d.x * u - p.x, sa.y + d.y * u - p.y);
+        if (px < bestPx) { bestPx = px; best = edge; }
+      }
     }
     return best ? { id: hit.id, edge: best } : null;
   };
@@ -130,13 +139,30 @@ export function createEdgesTool(app: App): BuildTool {
       }
       const { id, edge } = target;
       const s = size.get();
-      // a round wider than the faces beside it would eat the whole face
-      if (setback(edge, kind.get(), s) > edge.length + 1e-6 && edge.length < s) {
-        toast(`That edge is only ${fmt(edge.length)} mm long: try a size under ${fmt(edge.length)} mm.`, 'error');
-        return;
+      let mod: EdgeMod;
+      if ('curved' in edge) {
+        // a round that reaches past the middle of a round end would meet itself
+        const why = curvedTooBig(edge, kind.get(), s);
+        if (why) {
+          toast(why, 'error', 6000);
+          return;
+        }
+        const { at, n2 } = curvedAnchor(edge);
+        mod = { kind: kind.get(), size: s, n1: edge.n1, n2, at, curve: true };
+      } else {
+        // a round wider than the faces beside it would eat the whole face
+        if (setback(edge, kind.get(), s) > edge.length + 1e-6 && edge.length < s) {
+          toast(`That edge is only ${fmt(edge.length)} mm long: try a size under ${fmt(edge.length)} mm.`, 'error');
+          return;
+        }
+        const why = sharpTooBig(edge, kind.get(), s);
+        if (why) {
+          toast(why, 'error', 6000);
+          return;
+        }
+        const at = V(edge.a).add(V(edge.b)).multiplyScalar(0.5);
+        mod = { kind: kind.get(), size: s, n1: edge.n1, n2: edge.n2, at: [at.x, at.y, at.z].map((v) => Math.round(v * 1e4) / 1e4) as Vec3 };
       }
-      const at = V(edge.a).add(V(edge.b)).multiplyScalar(0.5);
-      const mod: EdgeMod = { kind: kind.get(), size: s, n1: edge.n1, n2: edge.n2, at: [at.x, at.y, at.z].map((v) => Math.round(v * 1e4) / 1e4) as Vec3 };
       const name = app.store.doc.nodes[id]?.name ?? 'the body';
       const ok = app.tryApply(`${kind.get() === 'round' ? 'Round' : 'Bevel'} an edge of ${name}`, (d) => { addEdges(d, id, [mod]); return true; });
       if (!ok) return;

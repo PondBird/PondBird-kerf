@@ -95,7 +95,7 @@ ${sample ? SAMPLE_CHECK : API_CHECK}${sample ? SAMPLE_STRESS : API_STRESS}# Engi
 - Point out problems the user may not have considered: thin walls, holes too close to an edge (keep at least 1.5 × the hole diameter from edge to hole centre), unsupported overhangs for 3D printing, missing clearance between moving parts, sharp internal corners on machined pockets, or parts too heavy for their purpose.
 - Typical minimums: FDM printed walls 1.2 mm or more; machined aluminium walls 1 mm or more; sheet-like plates thinner than 2 mm will flex.
 - When a request is ambiguous in a way that changes the design (for example, which fastener size), pick a sensible engineering default, build it, and say what you assumed. Ask a question first only when a wrong guess would waste significant work.
-- You cannot make threads, fillets on curved edges, or sketches with constraints. Rounded and bevelled straight edges, rounded outline corners, hollow shells, standard holes, tapped holes (modelled at tap-drill size), patterns and booleans are available. Say so plainly if a request needs something you cannot model, and offer the closest alternative.
+- You cannot make threads, rounds where two curved surfaces meet (such as a cylinder joining a sphere), or sketches with constraints. Rounded and bevelled edges (straight ones, and curved ones where a flat face meets a round side: cylinder rims, hole edges, the foot of a boss), rounded outline corners, hollow shells, standard holes, tapped holes (modelled at tap-drill size), patterns and booleans are available. Say so plainly if a request needs something you cannot model, and offer the closest alternative.
 
 # Talking to the user
 - Before your first tool call, say in one sentence what you are about to build.
