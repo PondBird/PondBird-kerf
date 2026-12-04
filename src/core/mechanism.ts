@@ -579,6 +579,7 @@ interface Supply {
 function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
   const p = s.power ?? 'supply';
   if (p === 'off') return { pack: null, volts: null, source: 'Not connected' };
+  if (s.duty !== undefined && s.duty <= 0) return { pack: null, volts: null, source: 'Switched off by the board' };
   if (p === 'supply') return { pack: null, volts: d.spec.volts, source: `Bench supply, ${d.spec.volts} V` };
   const b = m.batteries.find((x) => x.id === p);
   if (!b) return { pack: null, volts: null, source: 'Not connected', problem: 'The battery it was wired to is gone.' };
@@ -652,9 +653,12 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
   const groups: GroupState[] = m.groups.map((g) => ({ index: g.index, rpm: 0, load: groupLoad[g.index], maxLoad: null }));
   const trains: TrainMotion[] = [];
   const packAmps = m.packs.map(() => 0);
+  // PWM from a board: the motor sees the average voltage, and the supply gives that fraction of its current
+  const dutyOf = (d: Driver) => Math.min(1, Math.max(0, drives[d.id]?.duty ?? 1));
   const voltsOf = (d: Driver) => {
     const s = supplies.get(d.id)!;
-    return s.pack !== null ? packV[s.pack] : s.volts;
+    const v = s.pack !== null ? packV[s.pack] : s.volts;
+    return v === null ? null : v * dutyOf(d);
   };
 
   for (const t of m.trains) {
@@ -692,7 +696,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
         }
         drivers.set(d.id, base(d, { status: V === null ? 'off' : 'jammed', amps, message: V === null ? undefined : jammed }));
         const sup = supplies.get(d.id)!;
-        if (sup.pack !== null) packAmps[sup.pack] += amps;
+        if (sup.pack !== null) packAmps[sup.pack] += amps * dutyOf(d);
       }
       continue;
     }
@@ -758,7 +762,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
         }
       }
       drivers.set(d.id, st);
-      if (sup.pack !== null) packAmps[sup.pack] += st.amps;
+      if (sup.pack !== null) packAmps[sup.pack] += st.amps * dutyOf(d);
       for (const o of ds) if (!drivers.has(o.id)) drivers.set(o.id, base(o, { rpm: (motion.omega * k(o)) * RPM }));
       const ref = motion.servo ? motion.servo.rate / kd : motion.omega;
       for (const g of t.groups) {
@@ -805,7 +809,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       });
       if (V > 1.5 * d.spec.volts) st.warning = `${fmtV(V)} is far above its ${d.spec.volts} V rating. It will run hot and wear out fast.`;
       drivers.set(d.id, st);
-      if (sup.pack !== null) packAmps[sup.pack] += Math.abs(amps);
+      if (sup.pack !== null) packAmps[sup.pack] += Math.abs(amps) * dutyOf(d);
     }
     for (const g of t.groups) {
       groups[g].rpm = omega * m.groups[g].ratio * RPM;

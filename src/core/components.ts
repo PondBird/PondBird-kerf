@@ -45,6 +45,8 @@ export interface StepperSpec {
   ohms: number;
   /** Speed (rpm per supply volt) above which the torque starts to fall away. */
   cornerRpmPerVolt: number;
+  /** Full steps per turn of the output: 200 for a 1.8° motor, times any gearbox ratio. */
+  stepsPerRev?: number;
 }
 
 /** A hobby servo: turns its output to an angle and holds it there. */
@@ -82,6 +84,24 @@ export interface BatterySpec {
 }
 
 export type DriverSpec = DcSpec | StepperSpec | ServoSpec | FanSpec;
+
+/**
+ * How a sensor, switch, knob, light or board connects to the digital twin.
+ * Points and directions are in the component's own frame, in mm.
+ */
+export type IoSpec =
+  /** A microcontroller board that runs firmware. */
+  | { kind: 'board'; mcu: 'atmega328p' }
+  /** Measures the distance to the nearest surface in a cone. */
+  | { kind: 'ultrasonic'; at: Vec3; dir: Vec3; min: number; max: number; beam: number }
+  /** Closes when a part comes within `travel` mm of the lever's tip. */
+  | { kind: 'switch'; tip: Vec3; travel: number }
+  /** Closes while it is held down in the Run panel. */
+  | { kind: 'button' }
+  /** A knob turned in the Run panel: a voltage divider across 5 V. */
+  | { kind: 'pot'; ohms: number }
+  /** Lights up from its pin, brightness from the PWM duty. */
+  | { kind: 'led'; color: string };
 
 /** How a component behaves in Run mode. Points and directions are in the component's own frame. */
 export type Behaviour =
@@ -134,6 +154,8 @@ export interface ComponentDef {
   behaviour?(o: Record<string, string>): Behaviour;
   /** How it fastens to a plate, for Mount. */
   mount?(o: Record<string, string>): MountSpec;
+  /** How it connects to a board's pins in the digital twin. */
+  io?(o: Record<string, string>): IoSpec;
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +244,9 @@ const round = (v: number) => {
 
 
 const STEEL = { material: 'steel_1018', color: '#a9b0b7' };
+
+/** Lens colours of LEDs; also the colour they glow. */
+export const LED_COLORS: Record<string, string> = { Red: '#e5322b', Green: '#2fbf4a', Blue: '#2f6fe5', Yellow: '#f2c230', White: '#f4f4f0' };
 
 // ---------------------------------------------------------------------------
 // Motors
@@ -344,7 +369,7 @@ function stepper(frame: '17' | '23'): ComponentDef {
       // a gearhead multiplies the torque (less its losses, up to its rating) and divides the speed
       const holdingTorque = g ? Number(Math.min(g.rated, hold * g.ratio * stageEfficiency(g.stages)).toFixed(3)) : hold;
       return {
-        kind: 'stepper', volts: frame === '17' ? 12 : 24, holdingTorque, amps, ohms,
+        kind: 'stepper', volts: frame === '17' ? 12 : 24, holdingTorque, amps, ohms, stepsPerRev: Math.round(200 * (g?.ratio ?? 1)),
         cornerRpmPerVolt: g ? Number((corner / g.ratio).toFixed(3)) : corner,
         axis: Z_AXIS, terminals: wires(0, 0, -Number(o.length) - (g?.length ?? 0), 4),
       };
@@ -711,6 +736,7 @@ export const COMPONENTS: ComponentDef[] = [
       ];
       return body(doc, 'Arduino Uno', parts, { material: 'pla', color: '#1f7a8c' });
     },
+    io: () => ({ kind: 'board', mcu: 'atmega328p' }),
     mount: () => ({
       face: 0, into: -1,
       screws: {
@@ -796,6 +822,114 @@ export const COMPONENTS: ComponentDef[] = [
         screws: { size: screw, kind: 'through', depth: T, at: [[-p, -p], [p, -p], [p, p], [-p, p]] },
       };
     },
+  },
+  {
+    id: 'hc-sr04',
+    name: 'HC-SR04 ultrasonic distance sensor',
+    category: 'Electronics',
+    summary: 'Measures 2 to 400 cm in a cone about 30° wide. 45 × 20 mm board with two Ø16 mm transducers 12 mm tall, 4 × Ø1.8 mm holes, a 4-pin header (VCC, Trig, Echo, GND). About 9 g.',
+    origin: 'centre of the back of the board, transducers and sensing direction toward +Z, header at the -Y edge',
+    build(doc) {
+      const pcb = block(doc, 'PCB', -22.5, 22.5, -10, 10, 0, 1.6);
+      const holes = ([[-20.5, -8], [20.5, -8], [20.5, 8], [-20.5, 8]] as Vec2[]).map(([x, y], i) => cyl(doc, `Mounting hole ${i + 1}`, 1.8, -1, 3.6, x, y));
+      const board = cut(doc, pcb, [combine(doc, 'union', holes[0], holes.slice(1), 'Mounting holes')], 'Board');
+      const parts = [
+        board,
+        cyl(doc, 'Transmitter', 16, 1.6, 12, -13, 0),
+        cyl(doc, 'Receiver', 16, 1.6, 12, 13, 0),
+        block(doc, 'Crystal', -5.5, 5.5, 4.5, 7.5, 1.6, 5),
+        block(doc, 'Header', -5.1, 5.1, -10, -7.5, 1.6, 4.1),
+        block(doc, 'Header pins', -5.1, 5.1, -16, -10, 2.5, 3.1),
+      ];
+      return body(doc, 'HC-SR04 sensor', parts, { material: 'pla', color: '#2a63b8' });
+    },
+    mount: () => ({
+      face: 0, into: -1,
+      screws: { size: 'M2', kind: 'standoff', depth: 5, board: 1.6, at: [[-20.5, -8], [20.5, -8], [20.5, 8], [-20.5, 8]] },
+    }),
+    io: () => ({ kind: 'ultrasonic', at: [0, 0, 13.6], dir: [0, 0, 1], min: 20, max: 4000, beam: 15 }),
+  },
+  {
+    id: 'limit-switch',
+    name: 'Micro limit switch with lever',
+    category: 'Electronics',
+    summary: 'KW12-size snap-action switch: 20 × 10.3 × 6.4 mm body, steel lever reaching 12 mm past the body, 2 × Ø2.4 mm holes 9.5 mm apart. Closes when a part pushes the lever about 1.5 mm. About 2 g.',
+    origin: 'centre of the flat side it is screwed down by, lever along the +Y edge with its tip toward +X',
+    build(doc) {
+      const caseId = block(doc, 'Case', -10, 10, -5.15, 5.15, 0, 6.4);
+      const holes = [-4.75, 4.75].map((x, i) => cyl(doc, `Mounting hole ${i + 1}`, 2.4, -1, 8.4, x, -2.6));
+      const shell = cut(doc, caseId, [combine(doc, 'union', holes[0], [holes[1]], 'Mounting holes')], 'Case');
+      const plunger = block(doc, 'Plunger', -1.3, 1.3, 5.15, 6.2, 2.2, 4.2);
+      const lever = part(doc, 'box', { name: 'Lever', params: { width: 21, depth: 0.6, height: 4 }, at: [1.75, 7.2, 3.2], rot: [0, 0, 6] });
+      const tags = [-7, 0, 7].map((x, i) => block(doc, `Terminal ${i + 1}`, x - 0.4, x + 0.4, -8.6, -5.15, 2.2, 4.2));
+      return body(doc, 'Limit switch', [shell, plunger, lever, ...tags], { material: 'abs', color: '#2b2d31' });
+    },
+    mount: () => ({
+      face: 0, into: -1,
+      screws: { size: 'M2.5', kind: 'through', depth: 6.4, at: [[-4.75, -2.6], [4.75, -2.6]] },
+    }),
+    io: () => ({ kind: 'switch', tip: [12, 8.4, 3.2], travel: 1.5 }),
+  },
+  {
+    id: 'push-button',
+    name: 'Push button, 16 mm panel mount',
+    category: 'Electronics',
+    summary: 'Momentary push button for a Ø16.2 mm panel hole: Ø19 mm bezel, Ø12 mm cap standing 6 mm proud, body 18 mm deep behind the panel. About 10 g.',
+    origin: 'centre of the underside of the bezel (it sits on the front of the panel), cap toward +Z, body toward -Z',
+    options: [{ key: 'color', label: 'Colour', values: ['Red', 'Green', 'Black', 'Blue'], default: 'Red' }],
+    build(doc, o) {
+      const parts = [
+        cyl(doc, 'Bezel', 19, 0, 2),
+        cyl(doc, 'Cap', 12, 2, 4),
+        cyl(doc, 'Threaded body', 16, -18, 18),
+        block(doc, 'Terminals', -4, 4, -1, 1, -24, -18),
+      ];
+      const colors: Record<string, string> = { Red: '#c8342b', Green: '#2e8b46', Black: '#2b2d31', Blue: '#2a63b8' };
+      return body(doc, `${o.color} push button`, parts, { material: 'abs', color: colors[o.color] ?? colors.Red });
+    },
+    mount: () => ({
+      face: 0, into: -1, pass: [{ at: [0, 0], d: 16.2 }],
+      note: 'The button is held by its own nut on the back of the panel, for panels up to about 8 mm thick.',
+    }),
+    io: () => ({ kind: 'button' }),
+  },
+  {
+    id: 'potentiometer',
+    name: 'Rotary potentiometer, 16 mm',
+    category: 'Electronics',
+    summary: '10 kΩ linear pot: Ø16 mm body 9 mm deep, M7 bushing 7 mm long for a Ø7.5 mm panel hole, Ø6 mm shaft. Optional Ø15 mm knob. About 12 g.',
+    origin: 'centre of the front of the body (it sits behind the panel), shaft along +Z through the panel',
+    options: [{ key: 'knob', label: 'Knob', values: ['Ø15 knob', 'None'], default: 'Ø15 knob' }],
+    build(doc, o) {
+      const parts = [
+        cyl(doc, 'Body', 16, -9, 9),
+        block(doc, 'Solder tags', -6, 6, -12.5, -7.5, -5.5, -4.5),
+        cyl(doc, 'Bushing', 7, 0, 7),
+        cyl(doc, 'Shaft', 6, 7, 15),
+      ];
+      if (o.knob !== 'None') parts.push(cyl(doc, 'Knob', 15, 9, 15));
+      return body(doc, 'Potentiometer', parts, { material: 'abs', color: '#3a3f45' });
+    },
+    mount: () => ({
+      face: 0, into: 1, pass: [{ at: [0, 0], d: 7.5 }],
+      note: 'The pot is held by the nut on its bushing, for panels up to about 5 mm thick.',
+    }),
+    io: () => ({ kind: 'pot', ohms: 10000 }),
+  },
+  {
+    id: 'led-5mm',
+    name: 'LED, 5 mm',
+    category: 'Electronics',
+    summary: 'Through-hole LED: Ø5 mm lens 8.6 mm tall on a Ø5.8 mm flange, legs 2.54 mm apart. Fits a Ø5.2 mm hole from behind the panel. Lights up in Run when a board drives it.',
+    origin: 'centre of the bottom of the flange, lens toward +Z',
+    options: [{ key: 'color', label: 'Colour', values: ['Red', 'Green', 'Blue', 'Yellow', 'White'], default: 'Red' }],
+    build(doc, o) {
+      const lens = combine(doc, 'union', cyl(doc, 'Lens body', 5, 1, 5.1), [part(doc, 'sphere', { name: 'Dome', params: { diameter: 5 }, at: [0, 0, 6.1] })], 'Lens');
+      const parts = [cyl(doc, 'Flange', 5.8, 0, 1), lens, cyl(doc, 'Anode leg', 0.5, -27, 27, 1.27, 0), cyl(doc, 'Cathode leg', 0.5, -25, 25, -1.27, 0)];
+      return body(doc, `${o.color} LED`, parts, { material: 'abs', color: LED_COLORS[o.color] ?? LED_COLORS.Red });
+    },
+    mount: () => ({ face: 1, into: 1, pass: [{ at: [0, 0], d: 5.2 }] }),
+    io: (o) => ({ kind: 'led', color: LED_COLORS[o.color] ?? LED_COLORS.Red }),
   },
   {
     id: 'battery',

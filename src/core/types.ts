@@ -234,11 +234,29 @@ export interface DriveSetting {
   angle?: number;
   /** Servos: swing between 0 and 180 degrees. */
   sweep?: boolean;
+  /**
+   * DC motors and fans switched by a board: the fraction of the time the
+   * supply is on (PWM). The motor sees that fraction of the voltage on average.
+   * 0 leaves it unpowered. Set by the digital twin, not stored in designs.
+   */
+  duty?: number;
+}
+
+/** Firmware for a board: an Arduino sketch, or a .hex compiled for an Uno. */
+export type FirmwareSetting = { kind: 'sketch'; code: string } | { kind: 'hex'; hex: string; name: string };
+
+/** A microcontroller board in the design: its firmware and what is wired to its pins. */
+export interface BoardSetting {
+  firmware?: FirmwareSetting;
+  /** By device body id: each of its connections (see the twin's roles) to an Uno pin, 0 to 19 (A0 is 14). */
+  links: Record<string, Record<string, number>>;
 }
 
 export interface RunSettings {
   /** By component body id. */
   drives: Record<string, DriveSetting>;
+  /** Boards that run firmware, by board body id. */
+  boards?: Record<string, BoardSetting>;
   /** Resisting torque in N·m on a turning body, by its id (for example a wheel that drives a load). */
   loads: Record<string, number>;
   /** How much slower than real time the motion is shown: 'auto' picks a rate you can follow by eye. */

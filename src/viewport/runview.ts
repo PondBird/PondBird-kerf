@@ -8,6 +8,7 @@ import type { GeometryEngine } from '../core/kernel';
 import { toBufferGeometry } from '../core/analysis';
 import { fmtAmps, withoutRotors, type Mechanism, type RunState } from '../core/mechanism';
 import { routedWires } from '../core/route';
+import { Motion } from '../core/motion';
 
 export interface RunHost {
   doc(): Doc;
@@ -36,10 +37,13 @@ export class RunView {
   private mech: Mechanism | null = null;
   private state: RunState | null = null;
   private parts = new Map<string, DriverParts>();
-  /** Per train: angle of its first group (rad). */
-  private angles: number[] = [];
-  /** Per train with a servo: the servo's angle (deg) and where it is heading. */
-  private servo = new Map<number, { angle: number; target: number }>();
+  /** Where everything that turns is. A running board's twin can own it instead. */
+  motion: Motion | null = null;
+  /**
+   * Set while firmware drives the design: advances the twin by this much
+   * simulated time instead of turning things at steady speeds.
+   */
+  driver: ((simDt: number) => void) | null = null;
   private rate = 1;
   playing = true;
   active = false;
@@ -49,28 +53,31 @@ export class RunView {
   }
 
   /** Shows a mechanism and its solved state. Rebuilds geometry only when the mechanism changed. */
-  show(mech: Mechanism, state: RunState, rate: number) {
+  show(mech: Mechanism, state: RunState, rate: number, motion?: Motion) {
     this.active = true;
     if (mech !== this.mech) {
       this.restoreBodies();
       this.disposeParts();
       this.mech = mech;
-      this.angles = mech.trains.map(() => 0);
-      this.servo.clear();
       this.buildParts();
     }
+    if (motion) this.motion = motion;
+    else if (this.motion?.mech !== mech) this.motion = new Motion(mech);
     this.state = state;
     this.rate = rate;
-    for (const t of state.trains) {
-      if (!t.servo) continue;
-      const s = this.servo.get(t.index);
-      if (!s) this.servo.set(t.index, { angle: 90, target: t.servo.target });
-      else if (!t.servo.sweep) s.target = t.servo.target;
-    }
+    this.motion!.setState(state);
     this.buildWires();
     this.buildLabels();
     this.afterSync();
     this.apply();
+  }
+
+  /** New speeds and currents while firmware runs: updates the labels without rebuilding the rest. */
+  update(state: RunState) {
+    if (!this.mech) return;
+    this.state = state;
+    this.buildLabels();
+    this.host.invalidate();
   }
 
   /** Puts everything back as the design draws it. */
@@ -82,13 +89,14 @@ export class RunView {
     this.clearGroup(this.labels);
     this.mech = null;
     this.state = null;
+    this.motion = null;
+    this.driver = null;
     this.host.invalidate();
   }
 
   /** Starts every part from its design position again. */
   restart() {
-    this.angles = this.angles.map(() => 0);
-    for (const [k, s] of this.servo) this.servo.set(k, { angle: 90, target: this.state?.trains[k]?.servo?.target ?? s.target });
+    this.motion?.restart();
     this.apply();
   }
 
@@ -128,24 +136,14 @@ export class RunView {
 
   /** Advances the motion. Returns true when something moved. */
   tick(dt: number): boolean {
-    if (!this.active || !this.playing || !this.state || !this.mech) return false;
+    if (!this.active || !this.playing || !this.state || !this.mech || !this.motion) return false;
     const step = Math.min(dt, 0.1) * this.rate;
-    let moved = false;
-    for (const t of this.state.trains) {
-      if (t.servo) {
-        const s = this.servo.get(t.index);
-        if (!s || t.servo.rate <= 0) continue;
-        if (t.servo.sweep && Math.abs(s.angle - s.target) < 1e-3) s.target = s.target >= 90 ? 0 : 180;
-        const max = t.servo.rate * (180 / Math.PI) * step;
-        const delta = Math.max(-max, Math.min(max, s.target - s.angle));
-        if (Math.abs(delta) > 1e-6) {
-          s.angle += delta;
-          moved = true;
-        }
-      } else if (t.omega !== 0) {
-        this.angles[t.index] = (this.angles[t.index] + t.omega * step) % (Math.PI * 2 * 1e6);
-        moved = true;
-      }
+    let moved: boolean;
+    if (this.driver) {
+      this.driver(step);
+      moved = true;
+    } else {
+      moved = this.motion.tick(step);
     }
     if (moved) this.apply();
     return moved;
@@ -153,34 +151,14 @@ export class RunView {
 
   // ------------------------------------------------------------------ internals
 
-  private groupAngle(gi: number): number {
-    const m = this.mech!;
-    const g = m.groups[gi];
-    const t = this.state?.trains[g.train];
-    if (t?.servo) {
-      const s = this.servo.get(t.index);
-      const servoRatio = m.groups[t.servo.group].ratio;
-      return s ? ((s.angle - 90) * Math.PI / 180) * (g.ratio / servoRatio) : 0;
-    }
-    return (this.angles[g.train] ?? 0) * g.ratio;
-  }
-
-  private rotation(gi: number, out = new Matrix4()): Matrix4 {
-    const g = this.mech!.groups[gi];
-    const { origin, dir } = g.axis;
-    out.makeRotationAxis(dir, this.groupAngle(gi));
-    const shift = origin.clone().sub(origin.clone().applyMatrix4(out));
-    out.setPosition(shift);
-    return out;
-  }
-
   private apply() {
     const m = this.mech;
-    if (!m) return;
+    const motion = this.motion;
+    if (!m || !motion) return;
     const R = new Matrix4();
     const base = new Matrix4();
     for (const g of m.groups) {
-      this.rotation(g.index, R);
+      motion.rotation(g.index, R);
       for (const id of g.bodies) {
         const b = this.host.body(id);
         if (!b) continue;
@@ -192,7 +170,7 @@ export class RunView {
     for (const d of m.drivers) {
       const p = this.parts.get(d.id);
       if (!p?.rotor) continue;
-      this.rotation(d.group, p.rotor.matrix);
+      motion.rotation(d.group, p.rotor.matrix);
       p.rotor.matrixWorldNeedsUpdate = true;
     }
     this.host.invalidate();

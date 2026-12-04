@@ -106,6 +106,20 @@ describe('mechanism', () => {
     expect(off.drivers.get(motor)!).toMatchObject({ status: 'off', rpm: 0, amps: 0 });
   });
 
+  it('runs a PWM-driven motor on its average voltage', () => {
+    const doc = createDoc();
+    const { motor } = motorWithGear(doc);
+    const { m, s: full } = run(doc);
+    const half = solveMechanism(m, { drives: { [motor]: { duty: 0.5 } }, loads: {} }).drivers.get(motor)!;
+    const fullRpm = full.drivers.get(motor)!.rpm;
+    expect(half.volts).toBeCloseTo(1.5, 6);
+    // the no-load speed follows the voltage, less a little for friction
+    expect(half.rpm).toBeGreaterThan(0.4 * fullRpm);
+    expect(half.rpm).toBeLessThan(0.5 * fullRpm);
+    const zero = solveMechanism(m, { drives: { [motor]: { duty: 0 } }, loads: {} }).drivers.get(motor)!;
+    expect(zero).toMatchObject({ status: 'off', rpm: 0 });
+  });
+
   it('derives a DC motor model that matches its datasheet', () => {
     const mdl = dcModel({ volts: 3, rpm: 11500, noLoadAmps: 0.15, stallAmps: 1.5 });
     expect(mdl.R).toBeCloseTo(2);

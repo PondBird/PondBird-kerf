@@ -222,6 +222,11 @@ function componentPrice(id: string, o: Record<string, string>, fallbackName: str
     }
     case 'arduino-uno': return { name: 'Arduino Uno', price: 27, mass: 25, co2: 3, search: 'Arduino Uno Rev3' };
     case 'raspberry-pi-4': return { name: 'Raspberry Pi 4', price: 55, mass: 46, co2: 6, search: 'Raspberry Pi 4 Model B' };
+    case 'hc-sr04': return { name: 'HC-SR04 ultrasonic sensor', price: 3.5, mass: 9, co2: 0.6, search: 'HC-SR04 ultrasonic sensor' };
+    case 'limit-switch': return { name: 'Micro limit switch with lever', price: 1.2, mass: 2, co2: 0.05, search: 'micro switch lever KW12' };
+    case 'push-button': return { name: `${o.color ?? 'Red'} 16 mm push button`, price: 2.5, mass: 10, co2: 0.1, search: '16mm momentary push button' };
+    case 'potentiometer': return { name: '10 kΩ potentiometer, 16 mm', price: 1.5 + (o.knob === 'None' ? 0 : 0.8), mass: 12, co2: 0.1, search: '16mm potentiometer 10k linear' };
+    case 'led-5mm': return { name: `${o.color ?? 'Red'} 5 mm LED`, price: 0.1, mass: 0.35, co2: 0.01, search: `5mm LED ${(o.color ?? 'red').toLowerCase()}` };
     case 'cooling-fan': {
       const s = Number(o.size ?? 40);
       return { name: `${s} mm fan`, price: 2.5 + s * 0.04, mass: s * s * 0.004, co2: 0.1 + s * 0.004, search: `${s}mm DC fan` };
