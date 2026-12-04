@@ -33,6 +33,7 @@ import { createDrawTool } from './tools/draw-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
 import { addMeshingGear, autoConnect, nearSnap, snapDropped } from './core/build';
+import { workPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
   edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool,
@@ -87,6 +88,8 @@ export class App {
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
   /** The building tool in use: round edges, drill, draw or connect. */
   tool: BuildTool | null = null;
+  /** The drawing grid on a face, from the Top, Front or Right view; Draw draws on it. */
+  workPlane: WorkPlane | null = null;
   private tools = new Map<ToolKind, BuildTool>();
   /** Picking the ends of a cable with Route. */
   routing: { cable: string; first: RoutePoint | null; back: Mode | null } | null = null;
@@ -175,6 +178,7 @@ export class App {
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
       if (e.doc || e.selection) this.tool?.refresh?.();
       if (e.doc) this.evaluate();
+      if (e.doc) this.refreshWorkPlane();
       if (e.doc) this.refreshRun();
       if (e.doc || e.selection) this.refreshSimView();
       if (e.doc) this.scheduleSave();
@@ -413,6 +417,7 @@ export class App {
     if (this.mode === mode) return;
     this.cancelMount();
     this.stopTool();
+    this.hideGrid();
     if (mode === 'simulate') this.cancelRoute();
     this.mode = mode;
     this.setFacePick(null);
@@ -731,6 +736,48 @@ export class App {
       return;
     }
     this.setStatus(`Added ${this.store.doc.nodes[nid].name}. Its parts are listed under it in Parts: select one to change its size.`);
+  }
+
+  // ------------------------------------------------------------------ drawing grid
+
+  /**
+   * Looks at the selected body from a standard view and puts a drawing grid on
+   * the face that looks back, framed to fill the view. With nothing selected it
+   * only turns the camera.
+   */
+  showGrid(view: GridView) {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((id) => doc.nodes[id]);
+    const body = sel.length && this.mode === 'design' ? topLevelOf(doc, sel[0]) : null;
+    const plane = body ? workPlaneFor(doc, this.engine, body, view) : null;
+    this.workPlane = plane;
+    this.viewport.setWorkGrid(plane);
+    const box = body ? this.worldBox(body) : null;
+    this.viewport.setView(view, true, box ?? undefined);
+    if (plane) {
+      this.setStatus(`A drawing grid on ${plane.label}: ${spacingText(plane)}. Draw (D) draws on it; Esc hides it.`);
+    } else if (this.mode === 'design' && !this.tool) {
+      this.setStatus('Select a part first to put a drawing grid on its face.');
+    }
+    this.emit();
+  }
+
+  hideGrid() {
+    if (!this.workPlane) return;
+    this.workPlane = null;
+    this.viewport.setWorkGrid(null);
+    this.emit();
+  }
+
+  /** Keeps the grid on its face when the part changes, moves or becomes part of a cut. */
+  private refreshWorkPlane() {
+    const wp = this.workPlane;
+    if (!wp) return;
+    const doc = this.store.doc;
+    const body = doc.nodes[wp.body] ? topLevelOf(doc, wp.body) : null;
+    const next = body && this.mode === 'design' ? workPlaneFor(doc, this.engine, body, wp.view) : null;
+    this.workPlane = next;
+    this.viewport.setWorkGrid(next);
   }
 
   // ------------------------------------------------------------------ building tools

@@ -23,6 +23,7 @@ import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
+import type { WorkPlane } from '../core/workplane';
 
 /** A point clicked on a body while routing a cable, with the face's outward normal (world space). */
 export interface RoutePoint {
@@ -181,7 +182,7 @@ export class Viewport {
     this.scene.add(this.ground);
 
     this.buildGrid(400);
-    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer);
+    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -1573,6 +1574,69 @@ export class Viewport {
       t0: performance.now(),
       ms: 380,
     };
+    this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- drawing grid
+
+  private gridGroup = new Group();
+
+  /** Shows a drawing grid on a face (see core/workplane), or hides it. */
+  setWorkGrid(p: WorkPlane | null) {
+    this.clearGroup(this.gridGroup);
+    if (p) {
+      const O = new Vector3(...p.origin), N = new Vector3(...p.normal), U = new Vector3(...p.u), V = new Vector3(...p.v);
+      // just off the face, so the lines are not lost in it
+      const lift = Math.max(0.02, Math.max(p.extent.u1 - p.extent.u0, p.extent.v1 - p.extent.v0) * 0.0015);
+      const at = (a: number, b: number) => O.clone().addScaledVector(U, a).addScaledVector(V, b).addScaledVector(N, lift);
+      const { u0, u1, v0, v1 } = p.extent;
+      const isMajor = (x: number) => Math.abs(x / p.major - Math.round(x / p.major)) < 1e-6;
+      const minor: number[] = [], major: number[] = [];
+      const push = (arr: number[], a: Vector3, b: Vector3) => arr.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      for (let k = Math.round(u0 / p.step); k <= Math.round(u1 / p.step); k++) {
+        const x = k * p.step;
+        push(isMajor(x) ? major : minor, at(x, v0), at(x, v1));
+      }
+      for (let k = Math.round(v0 / p.step); k <= Math.round(v1 / p.step); k++) {
+        const y = k * p.step;
+        push(isMajor(y) ? major : minor, at(u0, y), at(u1, y));
+      }
+      const lines = (pts: number[], color: Color, opacity: number, order: number) => {
+        const g = new BufferGeometry();
+        g.setAttribute('position', new Float32BufferAttribute(pts, 3));
+        const l = new LineSegments(g, new LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+        l.renderOrder = order;
+        return l;
+      };
+      // the face lightened, so the grid reads on any colour
+      if (p.tris.length) {
+        const g = new BufferGeometry();
+        g.setAttribute('position', new Float32BufferAttribute(p.tris, 3));
+        const tint = new Mesh(g, new MeshBasicMaterial({
+          color: 0xffffff, transparent: true, opacity: 0.5, depthWrite: false, side: DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        }));
+        tint.renderOrder = 3;
+        this.gridGroup.add(tint);
+      }
+      // centre lines of the face, to centre things on it
+      const centre: number[] = [];
+      push(centre, at(p.width / 2, v0), at(p.width / 2, v1));
+      push(centre, at(u0, p.height / 2), at(u1, p.height / 2));
+      this.gridGroup.add(lines(minor, COLORS.ink, 0.16, 4), lines(major, COLORS.ink, 0.42, 4), lines(centre, COLORS.dykem, 0.55, 5));
+      // distances from the face's corner along its bottom and left edges
+      const label = (text: string, pos: Vector3, cx: number, cy: number) => {
+        const el = document.createElement('div');
+        el.className = 'grid-label';
+        el.textContent = text;
+        const o = new CSS2DObject(el);
+        o.position.copy(pos);
+        o.center.set(cx, cy);
+        this.gridGroup.add(o);
+      };
+      for (let x = 0; x <= p.width + 1e-6; x += p.major) label(fmt(x), at(x, 0), 0.5, -0.35);
+      for (let y = p.major; y <= p.height + 1e-6; y += p.major) label(fmt(y), at(0, y), 1.25, 0.5);
+    }
     this.invalidate();
   }
 

@@ -115,7 +115,13 @@ async function start() {
     onclick: () => app.setCostOpen(!app.costOpen),
   });
   costPanel.el.id = 'cost-panel';
-  const viewBtn = (name: ViewName, label: string) => h('button', { class: 'view-btn', type: 'button', onclick: () => app.viewport.setView(name) }, label);
+  const viewBtn = (name: ViewName, label: string) => h('button', {
+    class: 'view-btn', type: 'button', dataset: { view: name },
+    title: name === 'iso' ? 'Look from an angle' : `Look from the ${name}. With a part selected, a drawing grid goes on its ${name === 'right' ? 'right side' : name} face`,
+    onclick: () => {
+      if (name === 'iso') { app.hideGrid(); app.viewport.setView(name); } else app.showGrid(name);
+    },
+  }, label);
   const orthoBtn = h('button', { class: 'view-btn', type: 'button', title: 'Orthographic projection', onclick: () => { app.viewport.setProjection(!app.viewport.isOrtho); render(); } }, svgIcon(ICONS.ortho, 15));
   const views = h('div', { class: 'view-bar', role: 'group', 'aria-label': 'Camera views' },
     viewBtn('iso', 'Iso'), viewBtn('top', 'Top'), viewBtn('front', 'Front'), viewBtn('right', 'Right'),
@@ -145,8 +151,14 @@ async function start() {
   const toolBar = h('div', { class: 'route-bar tool-bar', role: 'group', 'aria-label': 'Tool settings', hidden: true },
     toolIcon, toolTitle, toolHost,
     h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.stopTool() }, 'Done'));
+  // the drawing grid from the Top, Front or Right view
+  const gridText = h('span', { class: 'route-info' });
+  const gridBar = h('div', { class: 'route-bar grid-bar', role: 'group', 'aria-label': 'Drawing grid', hidden: true },
+    svgIcon(ICONS.grid, 16), gridText,
+    h('button', { class: 'btn small primary', type: 'button', onclick: () => app.startTool('draw') }, svgIcon(ICONS.draw, 14), 'Draw on it'),
+    h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.hideGrid() }, 'Hide grid'));
   let shownTool: unknown = null;
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, toolBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, toolBar, gridBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -193,6 +205,10 @@ async function start() {
     legend.render();
     orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
     routeBar.hidden = !app.routing;
+    const wp = app.workPlane;
+    gridBar.hidden = !wp || !!app.tool || !!app.routing || !!app.mounting;
+    if (wp) gridText.textContent = `Grid on ${wp.label}, ${wp.step} mm squares`;
+    for (const b of views.querySelectorAll<HTMLButtonElement>('[data-view]')) b.setAttribute('aria-pressed', String(!!wp && b.dataset.view === wp.view));
     toolBar.hidden = !app.tool;
     if (app.tool && shownTool !== app.tool) {
       toolIcon.replaceChildren(svgIcon(ICONS[TOOL_ICON[app.tool.kind]], 16));
@@ -287,6 +303,7 @@ async function start() {
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
         else if (app.viewport.pushPull) app.viewport.setPushPull(false);
         else if (app.viewport.measuring) app.viewport.setMeasuring(false);
+        else if (app.workPlane) app.hideGrid();
         else app.store.select([]);
         render();
         break;

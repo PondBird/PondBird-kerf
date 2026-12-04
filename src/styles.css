@@ -840,3 +840,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 }
 .print-actions { align-items: center; }
 .print-saved { font-size: 12px; color: var(--green, #2b8a4b); margin-left: 4px; }
+
+/* ------------------------------------------------------------------ drawing grid */
+.grid-label { font-size: 11px; font-weight: 500; color: var(--text-2); background: rgba(255, 255, 255, 0.85); padding: 0 4px; border-radius: 3px; font-variant-numeric: tabular-nums; }
+.grid-bar .btn svg { color: inherit; }

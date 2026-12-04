@@ -23,6 +23,9 @@ interface Plane {
   u: Vector3;
   v: Vector3;
   body: string | null;
+  /** On the drawing grid: its spacing, and the face's edges and centre lines to snap to. */
+  step?: number;
+  guides?: { u: number[]; v: number[] };
 }
 
 export function createDrawTool(app: App): BuildTool {
@@ -39,9 +42,17 @@ export function createDrawTool(app: App): BuildTool {
 
   const vp = () => app.viewport;
   const toWorld = (p: Plane, q: Vector2) => p.origin.clone().addScaledVector(p.u, q.x).addScaledVector(p.v, q.y);
-  const grid = () => Math.max(0.5, app.viewport.snap.move || 1);
+  const grid = (p: Plane) => p.step ?? Math.max(0.5, app.viewport.snap.move || 1);
 
   const planeFor = (hit: ToolHit | null): Plane => {
+    const wp = app.workPlane;
+    if (wp) {
+      return {
+        origin: new Vector3(...wp.origin), normal: new Vector3(...wp.normal), u: new Vector3(...wp.u), v: new Vector3(...wp.v),
+        body: wp.body, step: wp.step,
+        guides: { u: [0, wp.width / 2, wp.width], v: [0, wp.height / 2, wp.height] },
+      };
+    }
     if (hit?.face) {
       const N = hit.normal.clone();
       const axes = [new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1)].map((a) => a.transformDirection(hit.matrix));
@@ -61,10 +72,21 @@ export function createDrawTool(app: App): BuildTool {
   /** Snaps a point: to the first point to close, along the axes from the last one, to 15° with Shift, to the grid. */
   const snap = (p: Plane, q: Vector2, e: { offsetX: number; offsetY: number; shiftKey?: boolean; altKey?: boolean }): Vector2 => {
     closing = false;
-    const g = grid();
-    const round = (x: number) => (e.altKey ? x : Math.round(x / g) * g);
+    const g = grid(p);
     const screen = (a: Vector2) => vp().toScreen(toWorld(p, a));
     const mouse = new Vector2(e.offsetX, e.offsetY);
+    // on the grid, the face's edges and centre lines pull points onto them
+    const near = (x: number, guides: number[], along: (t: number) => Vector2) => {
+      const here = screen(along(x));
+      for (const t of guides) if (screen(along(t)).distanceTo(here) < 8) return t;
+      return x;
+    };
+    const round = (x: number, axis: 'u' | 'v' = 'u') => {
+      if (e.altKey) return x;
+      const r = Math.round(x / g) * g;
+      if (!p.guides) return r;
+      return axis === 'u' ? near(r, p.guides.u, (t) => new Vector2(t, 0)) : near(r, p.guides.v, (t) => new Vector2(0, t));
+    };
     if (shape.get() === 'outline' && pts.length >= 3 && screen(pts[0]).distanceTo(mouse) < 12) {
       closing = true;
       return pts[0].clone();
@@ -75,10 +97,10 @@ export function createDrawTool(app: App): BuildTool {
       if (e.shiftKey && d.length() > 1e-6) {
         const step = Math.PI / 12;
         const a = Math.round(Math.atan2(d.y, d.x) / step) * step;
-        const len = round(d.length());
+        const len = e.altKey ? d.length() : Math.round(d.length() / g) * g;
         return new Vector2(last.x + len * Math.cos(a), last.y + len * Math.sin(a));
       }
-      const out = new Vector2(round(q.x), round(q.y));
+      const out = new Vector2(round(q.x), round(q.y, 'v'));
       // in line with the last point or the first, when nearly so on screen
       const here = screen(out);
       for (const ref of [last, pts[0]]) {
@@ -87,7 +109,7 @@ export function createDrawTool(app: App): BuildTool {
       }
       return out;
     }
-    return new Vector2(round(q.x), round(q.y));
+    return new Vector2(round(q.x), round(q.y, 'v'));
   };
 
   /** The outline the clicks so far (and the pointer) make. */
@@ -129,6 +151,16 @@ export function createDrawTool(app: App): BuildTool {
       const fill = new Mesh(g, new MeshBasicMaterial({ color: mode.get() === 'cut' ? COLORS.cut : COLORS.dykem, transparent: true, opacity: 0.18, side: DoubleSide, depthTest: false }));
       fill.renderOrder = 10;
       v.toolLayer.add(fill);
+    }
+    // on the grid, where the pointer is from the face's corner
+    if (!pts.length && at && p.step) {
+      const el = document.createElement('div');
+      el.className = 'dim-label tool-tag';
+      el.textContent = `${fmt(at.x)}, ${fmt(at.y)} mm`;
+      const label = new CSS2DObject(el);
+      label.position.copy(toWorld(p, at)).addScaledVector(p.normal, 4 * wpp);
+      label.center.set(-0.15, 1.3);
+      v.toolLayer.add(label);
     }
     // the length of the side being drawn
     const last = pts[pts.length - 1];
@@ -214,7 +246,7 @@ export function createDrawTool(app: App): BuildTool {
       const s = shape.get();
       const then = mode.get() === 'cut' ? `cut ${fmt(height.get())} mm into the part` : `raised ${fmt(height.get())} mm`;
       if (!pts.length) {
-        const where = 'Click on the ground or on a flat face';
+        const where = app.workPlane ? `Click on the grid on ${app.workPlane.label}` : 'Click on the ground or on a flat face';
         return s === 'outline' ? `${where} to start an outline (${then}). Esc stops.`
           : s === 'rect' ? `${where} for one corner of the rectangle. Esc stops.`
           : `${where} for the middle of the circle. Esc stops.`;
