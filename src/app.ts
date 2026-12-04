@@ -24,6 +24,7 @@ import { loadSettings, saveSettings, type Settings } from './settings';
 import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
 import { toast } from './ui/dom';
+import { openPrint, savedPrintSettings } from './ui/print-dialog';
 import { storage } from './storage';
 import type { BuildTool, ToolKind } from './tools/tool';
 import { createEdgesTool } from './tools/edges-tool';
@@ -156,6 +157,8 @@ export class App {
           this.setQuantity(q);
           this.setCostOpen(true);
         },
+        showPrint: (settings, items) => openPrint(this, { settings, items }),
+        printDefaults: () => savedPrintSettings(),
       },
       () => this.settings,
     );
@@ -1250,6 +1253,16 @@ export class App {
       download(blob, name);
     }
     toast(`Exported ${bodies.length} bod${bodies.length === 1 ? 'y' : 'ies'} as ${format.toUpperCase()}.`);
+  }
+
+  /** Saves a file the user made: a download on the website; inside Claude, a zip they confirm. */
+  async saveFile(name: string, blob: Blob): Promise<boolean> {
+    if (__ARTIFACT__) {
+      const zip = zipStore([{ name, data: new Uint8Array(await blob.arrayBuffer()) }]);
+      return saveToViewer(`${name.replace(/\.[^.]+$/, '')}.zip`, zip);
+    }
+    download(blob, name);
+    return true;
   }
 
   async save() {

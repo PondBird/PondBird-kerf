@@ -25,6 +25,10 @@ import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCab
 import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
 import { addMeshingGear, autoConnect, drillHole, roundEdges } from '../core/build';
 import { alignBodies, type AlignHow, type Box as AlignBox } from '../core/features';
+import { DEFAULT_PRINT, FILAMENTS, PRINTERS, QUALITIES, type PrintSettings } from '../core/print/printers';
+import { defaultItems, preparePrint } from '../core/print/job';
+import { printableBodies, type PrintItem } from '../core/print/layout';
+import { durationText } from '../core/print/gcode';
 
 export interface ToolContext {
   store: Store;
@@ -39,6 +43,10 @@ export interface ToolContext {
   showRun?(): void;
   /** Opens the Cost and carbon panel at a batch size. */
   showCost?(quantity: number): void;
+  /** Opens the 3D print window with these settings and parts. */
+  showPrint?(settings: PrintSettings, items: PrintItem[]): void;
+  /** The print settings the user last chose. */
+  printDefaults?(): Partial<PrintSettings>;
 }
 
 type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
@@ -218,6 +226,19 @@ export const schemas = {
     quantity: z.number().int().min(1).max(1_000_000).describe('Batch size: how many assemblies are made together. One-off costs (CNC programming and setups, a mould tool) are shared across the batch and bought parts get quantity price breaks. Default 1.').optional(),
     show: z.boolean().describe('Also open the Cost and carbon panel in the user\'s view, at the nearest of 1, 10, 100 or 1000. Use it when the user asks what the design costs.').optional(),
   }),
+  prepare_print: z.object({
+    ids: z.array(z.string()).describe('Top-level bodies to print. Default: the plastic bodies, or every body when none is plastic. Library components and screws are never printed.').optional(),
+    copies: z.number().int().min(1).max(50).describe('How many of each body. Default 1.').optional(),
+    printer: z.enum(PRINTERS.map((p) => p.id) as [string, ...string[]]).describe('The user\'s printer. Default: the last one chosen in Kerf, or a Bambu Lab A1 (256 mm). generic is a 220 mm Marlin printer.').optional(),
+    filament: z.enum(FILAMENTS.map((f) => f.id) as [string, ...string[]]).describe('Default: from the bodies\' plastic, or PLA.').optional(),
+    quality: z.enum(QUALITIES.map((q) => q.id) as [string, ...string[]]).describe('Layer height: draft 0.28, standard 0.2, fine 0.12 mm').optional(),
+    infill: z.number().min(0).max(1).describe('Infill, 0 to 1. Default 0.15; 0.25 to 0.4 for parts that take load, 1 for solid.').optional(),
+    walls: z.number().int().min(1).max(6).describe('Wall loops. Default 2; 3 or 4 for strength.').optional(),
+    supports: z.enum(['auto', 'none']).optional(),
+    adhesion: z.enum(['skirt', 'brim']).describe('brim helps tall or small-footed parts stay down').optional(),
+    orient: z.enum(['best', 'as-is']).describe('best (default): Kerf turns each part onto the face that needs the least support and grips the bed best; as-is: print as modelled').optional(),
+    show: z.boolean().describe('Open the 3D print window in the user\'s view with these settings, where they can preview layers and download the G-code or 3MF. Default true.').optional(),
+  }),
   drill_hole: z.object({
     body: z.string().describe('Top-level body to drill (a part inside a body drills that body)'),
     side: FaceSel.shape.side.describe('Which flat face to drill into, by the world direction its outward normal points'),
@@ -287,6 +308,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   capture_view: 'Renders the current design from a standard view and returns the image. Call it after building or changing geometry to check visually that it matches the intent, and whenever the user asks you to look at or review the design.',
   select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
+  prepare_print: 'Gets the design ready to 3D print, as a slicer would: turns each body onto the face that needs the least support and grips the bed best, packs the copies onto the build plate of the chosen printer (more plates if they do not fit; bodies bigger than the printer are reported), slices every plate into walls, top and bottom skins, infill, supports and a skirt or brim, and works out print time, filament (grams and metres) and filament cost. Returns per part how it is turned, its support area and footprint, per plate the time and filament, and warnings (a part too big, overhangs with supports off, a small footprint on a tall part, a material that warps on an open printer). With show it opens the 3D print window, where the user previews the layers and downloads G-code (Marlin, Prusa and Klipper printers) or a 3MF of the plate (Bambu Studio, PrusaSlicer, Orca, Cura). Times are estimates; a slicer tuned for the printer will differ a little.',
   drill_hole: 'Drills a hole into a flat face of a body and cuts it in one step: a clearance, tapped, counterbored or countersunk hole for a metric screw, or a plain hole of any diameter. Goes right through to where it comes out of the part unless a depth is given, and the hole is square to the face. A body that is already a Cut gets the hole added to it (its id stays); a plain part becomes a Cut with a new id, which is returned. Prefer this to creating a hole part and combining it by hand.',
   round_edges: 'Rounds (fillets) or bevels (chamfers) straight edges of a body by a rule: all of them, the top or bottom ones, the upright ones, or only the outside ones. A plain box or cylinder with every edge rounded uses its own setting, which also rounds the corners. The rounds follow the body when its sizes change. Returns how many edges were changed. Round edges after cutting holes and pockets, so the pocket edges are rounded too, or before, to round only the outside.',
   connect_parts: 'Connects one body to another by their round features, as a person would assemble them: a gear or pulley onto a motor shaft (the bore resized to grip the shaft, or to turn freely on it), a pin or shaft into a hole, or two gears of the same module set at the right centre distance with a tooth in a gap so they mesh. The mover is turned and moved onto the target\'s axis. Returns what it connected and any warning (a bore too small, a short shaft). Run mode then turns what a motor drives.',
@@ -840,6 +862,50 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
               ...(i.fix ? { fix: `${i.fix.label}: ${i.fix.change}` } : {}),
             })),
           })),
+        });
+      }
+
+      case 'prepare_print': {
+        const doc = store.doc;
+        const printable = printableBodies(doc);
+        if (!printable.length) return fail('Nothing to print', 'The design has no bodies that can be printed. Library components, screws and cables are bought, not printed.');
+        const def = defaultItems(doc);
+        const ids = input.ids ? [...new Set((input.ids as string[]).map((i) => topLevelOf(doc, i)))] : def.items.map((i) => i.id);
+        const skipped = ids.filter((id) => !printable.includes(id));
+        const items: PrintItem[] = ids.filter((id) => printable.includes(id)).map((id) => ({ id, copies: input.copies ?? 1, orient: input.orient ?? 'best' }));
+        if (!items.length) return fail('Nothing to print', `${skipped.map((id) => getNode(doc, id).name).join(', ')} cannot be printed: library components, screws and cables are bought, and cutting tools are not parts.`);
+        const settings: PrintSettings = {
+          ...DEFAULT_PRINT, ...ctx.printDefaults?.(),
+          ...(def.filament ? { filament: def.filament } : {}),
+          ...Object.fromEntries(Object.entries({
+            printer: input.printer, filament: input.filament, quality: input.quality, infill: input.infill,
+            walls: input.walls, supports: input.supports, adhesion: input.adhesion,
+          }).filter(([, v]) => v !== undefined)),
+        };
+        const job = await preparePrint(doc, engine, items, settings, { signal });
+        if (input.show !== false) ctx.showPrint?.(settings, items);
+        const t = job.total;
+        const said = job.layout.plates.length
+          ? `${job.layout.plates.flat().length} part${job.layout.plates.flat().length === 1 ? '' : 's'} on ${job.layout.plates.length} plate${job.layout.plates.length === 1 ? '' : 's'} of the ${job.printer.name}: about ${durationText(t.seconds)} and ${Math.round(t.grams)} g of ${job.filament.name} (${formatMoney(t.cost)}).`
+          : `Nothing fits on the ${job.printer.name}.`;
+        return ok(said, {
+          printer: { id: job.printer.id, name: job.printer.name, build_volume_mm: job.printer.bed, files: job.printer.flavor === 'bambu' ? '3MF for Bambu Studio' : 'G-code, or a 3MF for its slicer', how_to_print: job.printer.howToPrint },
+          filament: job.filament.name,
+          settings: { layer_mm: QUALITIES.find((q) => q.id === settings.quality)?.layer, infill: settings.infill, walls: settings.walls, supports: settings.supports, adhesion: settings.adhesion },
+          plates: job.layout.plates.map((pl, i) => ({
+            parts: pl.map((p) => ({
+              id: p.body, name: p.copy ? `${p.name} (${p.copy + 1})` : p.name, turned: p.how,
+              size_mm: p.size.map((v) => r(v, 1)), support_mm2: Math.round(p.support), on_bed_mm2: Math.round(p.base),
+            })),
+            ...(job.plates[i] ? {
+              time: durationText(job.plates[i].stats.seconds), minutes: Math.round(job.plates[i].stats.seconds / 60),
+              filament_g: r(job.plates[i].stats.grams, 1), filament_m: r(job.plates[i].stats.filament / 1000, 2), layers: job.plates[i].stats.layers,
+            } : {}),
+          })),
+          total: { time: durationText(t.seconds), minutes: Math.round(t.seconds / 60), filament_g: r(t.grams, 1), filament_m: r(t.filament / 1000, 2), filament_cost_usd: r(t.cost, 2) },
+          too_big: job.layout.tooBig.map((b) => ({ id: b.body, name: b.name, size_mm: b.size.map((v) => r(v, 1)) })),
+          ...(skipped.length ? { not_printed: skipped.map((id) => getNode(doc, id).name) } : {}),
+          warnings: job.warnings,
         });
       }
 

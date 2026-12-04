@@ -17,6 +17,7 @@ import { openStart } from './ui/start';
 import { mountGuide } from './ui/guide';
 import { openHelp } from './ui/help';
 import { openDesigns } from './ui/designs-dialog';
+import { openPrint } from './ui/print-dialog';
 import { BACKEND } from '@backend';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
@@ -50,6 +51,7 @@ async function start() {
     { label: 'Open file…', hint: 'Ctrl+O', action: () => app.open() },
     { label: 'Save to file', hint: 'Ctrl+S', action: () => app.save() },
     'sep',
+    { label: '3D print…', hint: 'Ctrl+P', action: () => openPrint(app) },
     { label: 'Export STL', hint: 'printing', action: () => app.exportAs('stl') },
     { label: 'Export 3MF', hint: 'printing', action: () => app.exportAs('3mf') },
     { label: 'Export OBJ', action: () => app.exportAs('obj') },
@@ -265,6 +267,7 @@ async function start() {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); app.save(); return; }
     if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); app.open(); return; }
+    if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); if (!document.querySelector('dialog[open]')) openPrint(app); return; }
     if (isTyping(e)) return;
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.store.redo(); else app.store.undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); app.store.redo(); return; }

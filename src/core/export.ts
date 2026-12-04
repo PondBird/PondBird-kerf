@@ -134,10 +134,25 @@ export function zipStore(files: { name: string; data: Uint8Array }[]): Uint8Arra
 const xmlEsc = (s: string) => s.replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]!));
 
 export function to3MF(doc: Doc, bodies: ExportBody[]): Blob {
+  return package3MF(doc.name, bodies.map((b) => ({ name: b.name, ...indexedWorldMesh(doc, b) })));
+}
+
+/** A print plate as 3MF: solids already placed on the bed (corner at 0, 0, bed at z = 0). */
+export function toPlate3MF(title: string, parts: Array<{ name: string; solid: Manifold }>): Blob {
+  return package3MF(title, parts.map((p) => {
+    const mesh = p.solid.getMesh();
+    const n = mesh.numProp, P = mesh.vertProperties;
+    const verts: number[] = [];
+    for (let i = 0; i < P.length; i += n) verts.push(P[i], P[i + 1], P[i + 2]);
+    return { name: p.name, verts, tris: Array.from(mesh.triVerts) };
+  }));
+}
+
+function package3MF(title: string, meshes: Array<{ name: string; verts: number[]; tris: number[] }>): Blob {
   const objects: string[] = [];
   const items: string[] = [];
-  bodies.forEach((b, i) => {
-    const { verts, tris } = indexedWorldMesh(doc, b);
+  meshes.forEach((b, i) => {
+    const { verts, tris } = b;
     const vx: string[] = [];
     for (let k = 0; k < verts.length; k += 3) vx.push(`<vertex x="${+verts[k].toFixed(5)}" y="${+verts[k + 1].toFixed(5)}" z="${+verts[k + 2].toFixed(5)}"/>`);
     const tx: string[] = [];
@@ -147,7 +162,7 @@ export function to3MF(doc: Doc, bodies: ExportBody[]): Blob {
   });
   const model = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
-<metadata name="Title">${xmlEsc(doc.name)}</metadata>
+<metadata name="Title">${xmlEsc(title)}</metadata>
 <metadata name="Application">Kerf</metadata>
 <resources>${objects.join('')}</resources>
 <build>${items.join('')}</build>

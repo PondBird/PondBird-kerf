@@ -5,6 +5,7 @@ import { ICONS } from './icons';
 import { h, menuButton, svgIcon } from './dom';
 import { openLibrary } from './library';
 import { openShapes } from './shapes';
+import { openPrint } from './print-dialog';
 import type { ToolKind } from '../tools/tool';
 import type { AlignHow } from '../core/features';
 
@@ -101,6 +102,7 @@ export function createToolbar(app: App) {
     group('Arrange', move, rotate, align, toolBtns.connect, routeBtns[0]),
     group('Edit', editBtns.duplicate, editBtns.ungroup, editBtns.del),
     group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
+    group('Make', tool('printer3d', '3D print', 'Lay the parts out for your 3D printer, preview the layers and download the file to print (Ctrl+P)', () => openPrint(app))),
   );
 
   // ---- simulate mode

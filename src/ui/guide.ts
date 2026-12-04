@@ -88,7 +88,7 @@ export const GUIDES: Guide[] = [
     title: 'Make a key tag',
     summary: 'A first part in five steps: a shape, its size, a hole, rounded edges and your name.',
     icon: 'learn',
-    finish: 'That is a real part: File, Export STL gives a file you can 3D print. Try the next guide to make something move.',
+    finish: 'That is a real part: 3D print, at the right of the toolbar, lays it out for your printer and gives you the file to print. Try the next guide to make something move.',
     steps: [
       {
         title: 'Add a box',
