@@ -4,6 +4,9 @@ import { SHAPE_LABEL } from '../core/doc';
 import { ICONS } from './icons';
 import { h, menuButton, svgIcon } from './dom';
 import { openLibrary } from './library';
+import { openShapes } from './shapes';
+import type { ToolKind } from '../tools/tool';
+import type { AlignHow } from '../core/features';
 
 type IconName = keyof typeof ICONS;
 
@@ -22,15 +25,7 @@ export function createToolbar(app: App) {
 
   // ---- design mode
   const shapeBtn = (shape: ShapeType, icon: IconName, title: string) => tool(icon, SHAPE_LABEL[shape].replace('Spur gear', 'Gear'), title, () => app.addShape(shape));
-  const more = tool('plus', 'More', 'More shapes');
-  menuButton(more, () => [
-    { label: 'Cone', action: () => app.addShape('cone') },
-    { label: 'Sphere', action: () => app.addShape('sphere') },
-    { label: 'Torus', action: () => app.addShape('torus') },
-    'sep',
-    { label: 'Extrusion (custom outline)', action: () => app.addShape('extrude') },
-    { label: 'Revolve (turned profile)', action: () => app.addShape('revolve') },
-  ]);
+  const shapes = tool('plus', 'Shapes', 'More shapes: wedges, stars, text, hollow boxes, beams and more', () => openShapes(app));
   const pattern = tool('pattern', 'Pattern', 'Repeat the selected bodies');
   menuButton(pattern, () => [
     { label: 'Linear pattern', hint: 'rows and grids', action: () => app.patternSelected('linear') },
@@ -41,12 +36,39 @@ export function createToolbar(app: App) {
     app.viewport.setPushPull(!app.viewport.pushPull);
     update();
   });
+  const toolBtns: Record<ToolKind, HTMLButtonElement> = {
+    draw: tool('draw', 'Draw', 'Draw an outline, rectangle or circle on the ground or a face, then raise it or cut it in (D)', () => app.startTool('draw')),
+    drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
+    edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (E)', () => app.startTool('edges')),
+    connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole, or mesh two gears (C)', () => app.startTool('connect')),
+  };
+  const align = tool('align', 'Align', 'Line the selected bodies up with the first one you selected');
+  menuButton(align, () => {
+    const many = app.store.selection.filter((id) => app.store.doc.order.includes(id)).length >= 2;
+    const a = (label: string, hint: string, moves: Array<{ axis: number; how: AlignHow }>) => ({ label, hint, disabled: !many, action: () => app.alignSelected(moves, label) });
+    return [
+      a('Centre inside', 'middles in line, from above', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }]),
+      a('Centre on all axes', 'middle on middle', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'centre' }]),
+      a('Stack on top', 'centred, sitting on it', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'after' }]),
+      a('Put beside it', 'to the right, touching', [{ axis: 0, how: 'after' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'min' }]),
+      'sep',
+      a('Left sides flush', 'X min', [{ axis: 0, how: 'min' }]),
+      a('Right sides flush', 'X max', [{ axis: 0, how: 'max' }]),
+      a('Fronts flush', 'Y min', [{ axis: 1, how: 'min' }]),
+      a('Backs flush', 'Y max', [{ axis: 1, how: 'max' }]),
+      a('Bottoms flush', 'Z min', [{ axis: 2, how: 'min' }]),
+      a('Tops flush', 'Z max', [{ axis: 2, how: 'max' }]),
+      'sep',
+      { label: 'Drop to the ground', hint: 'selected bodies', disabled: !app.store.selection.length, action: () => app.dropSelected() },
+    ];
+  });
   const move = tool('move', 'Move', 'Move the selected part (G)', () => setGizmo('translate'));
   const rotate = tool('rotate', 'Rotate', 'Rotate the selected part (R)', () => setGizmo('rotate'));
   const measure = tool('measure', 'Measure', 'Measure between two points (M)', () => app.viewport.setMeasuring(!measuring()));
   const setGizmo = (mode: 'translate' | 'rotate') => {
     app.viewport.setMeasuring(false);
-    const was = app.viewport.pushPull;
+    const was = app.viewport.pushPull || !!app.tool;
+    app.stopTool();
     app.viewport.setPushPull(false);
     app.viewport.setGizmoMode(app.viewport.gizmoMode === mode && !was ? null : mode);
     update();
@@ -70,14 +92,14 @@ export function createToolbar(app: App) {
       shapeBtn('box', 'box', 'Box or plate'),
       shapeBtn('cylinder', 'cylinder', 'Cylinder'),
       shapeBtn('tube', 'tube', 'Tube'),
-      shapeBtn('hole', 'hole', 'Standard metric hole: select a body first to place it through that body'),
-      shapeBtn('slot', 'slot', 'Slot'),
-      shapeBtn('gear', 'gear', 'Involute spur gear'),
-      more,
-      tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app)),
-      routeBtns[0]),
+      shapeBtn('gear', 'gear', 'Involute spur gear. With a motor selected it goes on the shaft; with a gear selected it meshes with it'),
+      shapes,
+      toolBtns.draw,
+      tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
+    group('Shape', pushPull, toolBtns.drill, toolBtns.edges),
     group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, pattern),
-    group('Edit', pushPull, move, rotate, editBtns.duplicate, editBtns.ungroup, editBtns.del),
+    group('Arrange', move, rotate, align, toolBtns.connect, routeBtns[0]),
+    group('Edit', editBtns.duplicate, editBtns.ungroup, editBtns.del),
     group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
   );
 
@@ -120,7 +142,8 @@ export function createToolbar(app: App) {
     editBtns.del.disabled = sel.length === 0;
     const one = sel.length === 1 ? app.store.doc.nodes[sel[0]] : null;
     editBtns.ungroup.disabled = !one || one.kind === 'part';
-    const plain = !!app.viewport && !app.viewport.pushPull && !measuring();
+    const plain = !!app.viewport && !app.viewport.pushPull && !measuring() && !app.tool;
+    for (const [k, b] of Object.entries(toolBtns)) b.setAttribute('aria-pressed', String(app.tool?.kind === k));
     pushPull.setAttribute('aria-pressed', String(!!app.viewport?.pushPull));
     move.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'translate'));
     rotate.setAttribute('aria-pressed', String(plain && app.viewport.gizmoMode === 'rotate'));

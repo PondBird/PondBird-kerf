@@ -44,6 +44,76 @@ function lexLess(a: V, b: V): boolean {
   return false;
 }
 
+/**
+ * Which triangles are facets of a curved surface (a cylinder, or a rounded
+ * edge) rather than part of a flat face. Triangles are grouped into flat
+ * patches; a patch that meets its neighbour at a small angle is a facet when
+ * it is about as narrow as that neighbour. A flat face beside a rounded edge
+ * also meets a facet at a small angle (the round is tangent to it), but it is
+ * many times wider than the facet, so it stays flat and keeps its other edges.
+ */
+function markCurved(
+  nt: number, tri: (t: number) => [number, number, number], normals: V[], pos: V[],
+  edgeTris: Map<string, number[]>, cosCurved: number, cosSharp: number,
+): Uint8Array {
+  // flat patches: neighbours facing the same way
+  const patch = new Int32Array(nt).fill(-1);
+  const adj: number[][] = Array.from({ length: nt }, () => []);
+  for (const ts of edgeTris.values()) {
+    if (ts.length !== 2) continue;
+    adj[ts[0]].push(ts[1]);
+    adj[ts[1]].push(ts[0]);
+  }
+  let np = 0;
+  for (let t = 0; t < nt; t++) {
+    if (patch[t] >= 0) continue;
+    const stack = [t];
+    patch[t] = np;
+    while (stack.length) {
+      const u = stack.pop()!;
+      for (const w of adj[u]) {
+        if (patch[w] < 0 && dot(normals[u], normals[w]) >= cosCurved) { patch[w] = np; stack.push(w); }
+      }
+    }
+    np++;
+  }
+  const area = new Float64Array(np);
+  for (let t = 0; t < nt; t++) {
+    const [i, j, k] = tri(t);
+    area[patch[t]] += 0.5 * len(cross(sub(pos[j], pos[i]), sub(pos[k], pos[i])));
+  }
+  // how long each patch runs beside each neighbour it meets at a small angle
+  const beside = new Map<number, Map<number, number>>();
+  for (const [k, ts] of edgeTris) {
+    if (ts.length !== 2) continue;
+    const [a, b] = [patch[ts[0]], patch[ts[1]]];
+    if (a === b) continue;
+    const c = dot(normals[ts[0]], normals[ts[1]]);
+    if (!(c < cosCurved && c > cosSharp)) continue;
+    const [ia, ib] = k.split(',').map(Number);
+    const l = len(sub(pos[ia], pos[ib]));
+    for (const [x, y] of [[a, b], [b, a]]) {
+      let m = beside.get(x);
+      if (!m) beside.set(x, (m = new Map()));
+      m.set(y, (m.get(y) ?? 0) + l);
+    }
+  }
+  const width = (p: number) => {
+    const m = beside.get(p);
+    let run = 0;
+    if (m) for (const l of m.values()) run = Math.max(run, l);
+    return run > 0 ? area[p] / run : Infinity;
+  };
+  const isCurved = new Uint8Array(np);
+  for (const [p, m] of beside) {
+    const w = width(p);
+    for (const q of m.keys()) if (w < 4 * width(q)) { isCurved[p] = 1; break; }
+  }
+  const out = new Uint8Array(nt);
+  for (let t = 0; t < nt; t++) out[t] = isCurved[patch[t]];
+  return out;
+}
+
 /** Every straight edge between two flat faces, merged end to end. */
 export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
   const mesh = solid.getMesh();
@@ -81,12 +151,7 @@ export function sharpEdges(solid: Manifold, minLength = 0.05): SharpEdge[] {
   }
   const cosSharp = Math.cos((SHARP_DEG * Math.PI) / 180);
   const cosCurved = Math.cos((CURVED_DEG * Math.PI) / 180);
-  const curved = new Uint8Array(nt);
-  for (const ts of edgeTris.values()) {
-    if (ts.length !== 2) continue;
-    const c = dot(normals[ts[0]], normals[ts[1]]);
-    if (c < cosCurved && c > cosSharp) { curved[ts[0]] = 1; curved[ts[1]] = 1; }
-  }
+  const curved = markCurved(nt, tri, normals, pos, edgeTris, cosCurved, cosSharp);
   // pieces of sharp edges, grouped by the pair of face directions and the line they lie on
   const groups = new Map<string, { a: V; b: V; n1: V; n2: V; convex: boolean }[]>();
   for (const [k, ts] of edgeTris) {

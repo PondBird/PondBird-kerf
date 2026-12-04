@@ -74,6 +74,35 @@ const PUSH_PULL_HINT = 'Drag a flat face. The end faces of boxes, cylinders, gea
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
+/** A body under the pointer, for a building tool. */
+export interface ToolHit {
+  /** The top-level body. */
+  id: string;
+  /** World space. */
+  point: Vector3;
+  normal: Vector3;
+  /** The body's own frame. */
+  local: Vector3;
+  localNormal: Vector3;
+  /** The flat face under the pointer, in the body's own frame. */
+  face: PlanarFace | null;
+  /** The body's world matrix. */
+  matrix: Matrix4;
+}
+
+/** A building tool: it gets the view's clicks and pointer moves while it is on. */
+export interface PickTool {
+  cursor: string;
+  move(e: PointerEvent, hit: ToolHit | null): void;
+  click(e: PointerEvent, hit: ToolHit | null): void;
+  dblclick?(e: MouseEvent): void;
+  leave?(): void;
+  /** Bodies the tool can pick; the rest are looked through. */
+  accepts?(id: string): boolean;
+  /** Called when another mode (measure, push/pull) took over. */
+  ended?(): void;
+}
+
 export class Viewport {
   readonly renderer: WebGLRenderer;
   readonly scene = new Scene();
@@ -152,7 +181,7 @@ export class Viewport {
     this.scene.add(this.ground);
 
     this.buildGrid(400);
-    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup);
+    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -181,13 +210,17 @@ export class Viewport {
     el.addEventListener('pointerup', (e) => this.onPointerUp(e));
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
     el.addEventListener('pointerleave', () => {
+      this.tool?.leave?.();
       this.setHover(null);
       if (this.mountPick) {
         this.mountPick.last = null;
         this.updateMountGhost();
       }
     });
-    el.addEventListener('dblclick', () => { if (!this.pushPull) this.fitSelection(); });
+    el.addEventListener('dblclick', (e) => {
+      if (this.tool) this.tool.dblclick?.(e);
+      else if (!this.pushPull) this.fitSelection();
+    });
     // push/pull listens on the container in the capture phase, so a drag on a face
     // starts before the orbit controls see the pointer
     container.addEventListener('pointerdown', (e) => this.onPushPullDown(e), true);
@@ -404,7 +437,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick || this.routePick) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick || this.routePick || this.tool) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -450,6 +483,7 @@ export class Viewport {
     const position: Vec3 = [r(p.x), r(p.y), r(p.z)];
     const rotation: Vec3 = [r(e.x * MathUtils.RAD2DEG), r(e.y * MathUtils.RAD2DEG), r(e.z * MathUtils.RAD2DEG)];
     this.store.apply(this.gizmoMode === 'rotate' ? 'Rotate' : 'Move', (d) => setWorldTransform(d, id, position, rotation));
+    this.onMoved?.(id);
   }
 
   setGizmoMode(mode: GizmoMode) {
@@ -530,6 +564,7 @@ export class Viewport {
   // ---------------------------------------------------------------- measure
 
   setMeasuring(on: boolean) {
+    if (on) this.endTool();
     if (on && this.pushPull) this.setPushPull(false);
     this.measuring = on;
     this.measurePts = [];
@@ -629,6 +664,10 @@ export class Viewport {
     if (!down || e.button !== 0) return;
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return; // it was a drag
     if ((this.gizmo as any).dragging || (this.gizmo as any).axis) return;
+    if (this.tool) {
+      this.tool.click(e, this.toolHit(e));
+      return;
+    }
     if (this.mountPick) {
       const t = this.mountTargetAt(e);
       if (t) this.mountPick.onPick(t.target);
@@ -667,6 +706,10 @@ export class Viewport {
     const now = performance.now();
     if (now - this.lastMove < 40) return;
     this.lastMove = now;
+    if (this.tool) {
+      this.tool.move(e, this.toolHit(e));
+      return;
+    }
     if (this.facePick) {
       this.showHoverFace(this.faceUnder(e));
       return;
@@ -712,6 +755,7 @@ export class Viewport {
 
   /** Push/pull mode: drag a flat face to resize the part it belongs to, or extrude it. */
   setPushPull(on: boolean) {
+    if (on) this.endTool();
     if (on && this.measuring) this.setMeasuring(false);
     this.cancelPushPull();
     this.pushPull = on;
@@ -905,6 +949,102 @@ export class Viewport {
     label.position.copy(end).addScaledVector(d.normal, tick * 5);
     this.ppGroup.add(line, label);
     this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- building tools
+
+  /** The building tool in use (round edges, drill, draw, connect), which gets every click and move. */
+  tool: PickTool | null = null;
+  /** Where a tool draws its highlights and previews; cleared when the tool ends. */
+  readonly toolLayer = new Group();
+
+  setTool(tool: PickTool | null) {
+    if (this.tool === tool) return;
+    this.tool = null;
+    this.clearGroup(this.toolLayer);
+    if (tool) {
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+      this.setHover(null);
+    }
+    this.tool = tool;
+    this.renderer.domElement.style.cursor = tool?.cursor ?? '';
+    this.attachGizmo();
+    this.updateDimensions();
+    this.invalidate();
+  }
+
+  /** Ends the tool because something else started. */
+  endTool() {
+    const t = this.tool;
+    if (!t) return;
+    this.setTool(null);
+    t.ended?.();
+  }
+
+  setCursor(c: string) {
+    this.renderer.domElement.style.cursor = c;
+  }
+
+  clearToolLayer() {
+    this.clearGroup(this.toolLayer);
+    this.invalidate();
+  }
+
+  /** What is under the pointer for a building tool: the body, the point and the face there. */
+  toolHit(e: { offsetX: number; offsetY: number }): ToolHit | null {
+    const t = this.tool;
+    const hit = this.raycast(e).find((x) => {
+      const id = x.object.userData.id as string | undefined;
+      return id && this.bodies.has(id) && !this.bodies.get(id)!.isCutter && (!t?.accepts || t.accepts(id));
+    });
+    if (!hit?.face) return null;
+    const id = hit.object.userData.id as string;
+    const b = this.bodies.get(id)!;
+    const matrix = b.group.matrixWorld.clone();
+    const inv = matrix.clone().invert();
+    const local = hit.point.clone().applyMatrix4(inv);
+    const localNormal = hit.face.normal.clone().normalize();
+    const face = faceAt(this.facesOf(id), local, localNormal) ?? null;
+    const normal = (face ? face.normal : localNormal).clone().transformDirection(matrix).normalize();
+    return { id, point: hit.point.clone(), normal, local, localNormal: face ? face.normal.clone() : localNormal, face, matrix };
+  }
+
+  /** Where the pointer's ray meets a plane, or null when it runs along it or points away. */
+  rayOnPlane(e: { offsetX: number; offsetY: number }, origin: Vector3, normal: Vector3): Vector3 | null {
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    const { origin: o, direction: d } = this.raycaster.ray;
+    const den = d.dot(normal);
+    if (Math.abs(den) < 1e-6) return null;
+    const t = origin.clone().sub(o).dot(normal) / den;
+    return t > 0 || this.camera instanceof OrthographicCamera ? o.clone().addScaledVector(d, t) : null;
+  }
+
+  /** How thick a body is under a point on its surface, going straight in against the normal (world space). */
+  thicknessAt(id: string, point: Vector3, normal: Vector3): number | null {
+    const b = this.bodies.get(id);
+    if (!b) return null;
+    const mat = b.mesh.material as Material;
+    const side = mat.side;
+    mat.side = DoubleSide;
+    try {
+      const dir = normal.clone().normalize().negate();
+      const rc = new Raycaster(point.clone().addScaledVector(dir, -0.02), dir);
+      for (const x of rc.intersectObject(b.mesh, false)) {
+        if (x.distance < 0.1 || !x.face) continue;
+        const fn = x.face.normal.clone().transformDirection(b.mesh.matrixWorld);
+        if (fn.dot(dir) > 0.05) return x.distance - 0.02;
+      }
+      return null;
+    } finally {
+      mat.side = side;
+    }
+  }
+
+  /** A body's world matrix as drawn. */
+  bodyMatrix(id: string): Matrix4 | null {
+    const b = this.bodies.get(id);
+    return b ? b.group.matrixWorld.clone() : null;
   }
 
   // ---------------------------------------------------------------- route picking
@@ -1137,6 +1277,8 @@ export class Viewport {
   private result: { id: string; mesh: Mesh; source: SimResult; scale: number } | null = null;
   facePick: 'fixed' | 'load' | null = null;
   onFacePick?: (kind: 'fixed' | 'load', face: PlanarFace) => void;
+  /** After a body is dropped with the move or rotate handles. */
+  onMoved?: (id: string) => void;
 
   /** Flat faces of a top-level body in its local frame, cached by geometry. */
   facesOf(id: string): PlanarFace[] {
@@ -1196,7 +1338,7 @@ export class Viewport {
     return faceAt(this.facesOf(this.simBody), local, hit.face.normal) ?? null;
   }
 
-  private faceMesh(face: PlanarFace, color: Color, opacity: number): Mesh {
+  faceMesh(face: PlanarFace, color: Color, opacity: number): Mesh {
     const g = new BufferGeometry();
     g.setAttribute('position', new Float32BufferAttribute(face.tris, 3));
     const m = new Mesh(g, new MeshBasicMaterial({
@@ -1328,13 +1470,13 @@ export class Viewport {
 
   // ---------------------------------------------------------------- camera
 
-  private toScreen(v: Vector3): Vector2 {
+  toScreen(v: Vector3): Vector2 {
     const p = v.clone().project(this.camera);
     const r = this.renderer.domElement;
     return new Vector2((p.x + 1) / 2 * r.clientWidth, (1 - p.y) / 2 * r.clientHeight);
   }
 
-  private worldPerPixel(at: Vector3): number {
+  worldPerPixel(at: Vector3): number {
     const h = this.renderer.domElement.clientHeight || 1;
     if (this.camera instanceof OrthographicCamera) return (this.camera.top - this.camera.bottom) / this.camera.zoom / h;
     const dist = this.camera.position.distanceTo(at);

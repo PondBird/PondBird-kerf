@@ -27,6 +27,12 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 
 **Design**
 - Solid modelling on the Manifold kernel: box/plate, cylinder, tube, cone, sphere, torus, slot, standard metric holes (M1.6 to M24, ISO 273 close/normal/loose clearance, tap drill, counterbore, countersink), involute spur gears, custom extrusions and revolves.
+- More shapes in a picture gallery (Shapes): wedge, pyramid, hexagon and other polygons, star, raised text, L angle, U channel, box section, T and I beams, and hollow boxes, cups, trays and tubes with a wall thickness and an open top.
+- Draw (`D`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Raise it into a new block or cut it in as a pocket or a hole through, with rounded corners if you like.
+- Drill (`H`): click a face and the hole is cut there, square to the face: clearance, tapped, counterbored or countersunk holes for M2 to M12 screws, or any diameter. It previews the hole, snaps to the face's middle and to whole millimetres, says how far it is from the middle, and goes right through unless you set a depth.
+- Round (`E`): round or bevel any straight edge of any body. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
+- Align: centre one part inside another, stack it on top, put it beside, make sides flush, or drop parts to the ground.
+- Connect (`C`) and automatic snapping: put a gear, pulley or wheel on a motor shaft (its bore is sized to grip the shaft, or to turn freely), a pin into a hole, or mesh two gears of the same module at the right centre distance with a tooth in a gap. Kerf does this by itself as you build: add a Gear with a motor selected and it goes on the shaft, add a Gear with a gear selected and it meshes, add a motor with a gear selected and the gear goes on its shaft, and drag a gear or shaft close to its partner and it snaps into place when you let go (one undo puts it back). A selected gear also has Add a meshing gear, for any ratio.
 - Join, cut and intersect; linear, grid, circular and mirror patterns. Everything stays editable in the parts tree.
 - Push/pull (`P`): drag a flat face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in.
 - A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
@@ -39,6 +45,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - My designs: every design is kept as you work (each change is saved within half a second, and at once when the tab is hidden or closed). Starting a template or opening a file adds a new design instead of replacing the one on screen. On the website designs live in your browser; in the Claude version they are saved to your Claude account, private to you, and follow you to any device.
 - Undo and redo, `.kerf` files, and export to STL, 3MF, OBJ and GLB.
 - A start screen with templates, a Help panel (press `?`) and step-by-step hints in the status bar.
+- Guided first builds for beginners: make a key tag (a shape, its size, a hole, rounded edges and your name), and put a gear on a motor and run it. Each step ticks itself off when you do it, however you do it, with Show me and Do it for me if you are stuck.
 
 **Run**
 - Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it.
@@ -51,7 +58,7 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Solved in a Web Worker so the app stays responsive.
 
 **Assistant**
-- Claude works directly on the model through 21 tools: create and edit parts, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
+- Claude works directly on the model through 26 tools: create and edit parts, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
@@ -80,6 +87,10 @@ Limits to keep in mind:
 | F | Fit selection (or everything) |
 | Esc | Cancel a push/pull drag, stop push/pull, picking or measuring, clear selection |
 | W | Route a wire, tube or hose |
+| D | Draw an outline, rectangle or circle |
+| H | Drill a hole where you click |
+| E | Round or bevel edges |
+| C | Connect a gear, pin or shaft to what it goes on |
 | Space | Pause or play the motion (Run tab) |
 | ? | Help |
 

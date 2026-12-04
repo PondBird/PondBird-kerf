@@ -5,7 +5,7 @@ import {
   addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
-import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, RunSettings, ShapeType, SimResolution, Vec3 } from './core/types';
+import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, getComponent, insertComponent } from './core/components';
@@ -25,6 +25,17 @@ import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
 import { toast } from './ui/dom';
 import { storage } from './storage';
+import type { BuildTool, ToolKind } from './tools/tool';
+import { createEdgesTool } from './tools/edges-tool';
+import { createDrillTool } from './tools/drill-tool';
+import { createDrawTool } from './tools/draw-tool';
+import { createConnectTool } from './tools/connect-tool';
+import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
+import { addMeshingGear, autoConnect, nearSnap, snapDropped } from './core/build';
+
+const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
+  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool,
+};
 
 export type Mode = 'design' | 'run' | 'simulate';
 
@@ -73,6 +84,9 @@ export class App {
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
+  /** The building tool in use: round edges, drill, draw or connect. */
+  tool: BuildTool | null = null;
+  private tools = new Map<ToolKind, BuildTool>();
   /** Picking the ends of a cable with Route. */
   routing: { cable: string; first: RoutePoint | null; back: Mode | null } | null = null;
   /** The cable type Route uses next. */
@@ -153,8 +167,10 @@ export class App {
     this.viewport.snap = { move: this.settings.snapMove, angle: this.settings.snapAngle };
     this.viewport.applySnap();
     this.viewport.onFacePick = (kind, face) => (kind === 'fixed' ? this.addFixed(face) : this.addLoad(face));
+    this.viewport.onMoved = (id) => this.snapDropped(id);
     this.store.subscribe((e) => {
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
+      if (e.doc || e.selection) this.tool?.refresh?.();
       if (e.doc) this.evaluate();
       if (e.doc) this.refreshRun();
       if (e.doc || e.selection) this.refreshSimView();
@@ -393,6 +409,7 @@ export class App {
   setMode(mode: Mode) {
     if (this.mode === mode) return;
     this.cancelMount();
+    this.stopTool();
     if (mode === 'simulate') this.cancelRoute();
     this.mode = mode;
     this.setFacePick(null);
@@ -606,16 +623,28 @@ export class App {
   // ------------------------------------------------------------------ modelling
 
   /** Adds a shape next to the existing parts, on top of the selected body, or through it for a hole. */
-  addShape(shape: ShapeType) {
+  addShape(shape: ShapeType, preset?: { params?: ShapeParams; name?: string }) {
     const doc = this.store.doc;
     const sel = this.store.selection.filter((id) => doc.order.includes(id));
     const target = sel.length === 1 ? sel[0] : null;
+    // a gear added to a gear meshes with it; one added to a motor goes on its shaft
+    const targetFeatures = shape === 'gear' && target && !preset ? roundFeatures(doc, target) : [];
+    const targetGear = targetFeatures.find((f) => f.kind === 'gear');
+    if (targetGear && !doc.nodes[target!].parent) {
+      const z = targetGear.gear!.teeth;
+      this.addMeshingGear(target!, z < 30 ? 2 * z : Math.max(10, Math.round(z / 2)));
+      return;
+    }
+    const onShaft = targetFeatures.some((f) => f.kind === 'shaft' && /shaft/i.test(f.label));
+    let connected: ReturnType<typeof autoConnect> | null = null;
     const targetBox = target ? this.worldBox(target) : null;
     const scene = this.viewport.sceneBounds();
     let selectAfter: string[] = [];
     const id = this.tryApply(`Add ${shape}`, (d) => {
-      const params = shape === 'hole' && targetBox ? { depth: Math.ceil(targetBox.getSize(new Vector3()).z + 2) } : undefined;
-      const nid = addPart(d, { shape, params });
+      // a gear for a small motor: finer teeth, so it suits the shaft
+      const params = shape === 'hole' && targetBox ? { ...preset?.params, depth: Math.ceil(targetBox.getSize(new Vector3()).z + 2) }
+        : onShaft ? { module: 1, teeth: 15, thickness: 6, ...preset?.params } : preset?.params;
+      const nid = addPart(d, { shape, params, name: preset?.name });
       const local = this.engine.localSolid(d, nid);
       if (!local) return nid;
       const b = local.boundingBox();
@@ -636,12 +665,20 @@ export class App {
       }
       const r = (v: number) => Number(v.toFixed(3));
       setWorldTransform(d, nid, [r(pos.x), r(pos.y), r(pos.z)]);
+      if (onShaft) {
+        try { connected = autoConnect(d, nid, target!, 'grip'); } catch { /* left on top */ }
+      }
       return nid;
     });
     if (!id) return;
     this.store.select(selectAfter);
     if (shape === 'hole' && selectAfter.length === 2) {
       this.setStatus(`Hole placed through ${doc.nodes[target!]?.name}. Move it into place, then choose Cut.`);
+    }
+    if (connected) {
+      const c = connected as ReturnType<typeof autoConnect>;
+      this.setStatus(`${c.message} Select the gear and use Add a meshing gear, or add a Gear with it selected, to drive another.`);
+      if (c.warning) toast(c.warning, 'info', 8000);
     }
   }
 
@@ -654,12 +691,24 @@ export class App {
     const sel = this.store.selection.filter((s) => doc.order.includes(s));
     const targetBox = sel.length === 1 ? this.worldBox(sel[0]) : null;
     const scene = this.viewport.sceneBounds();
+    // a motor added with a gear, pulley or wheel selected: its shaft goes into the selected part's bore
+    const targetBore = sel.length === 1 && !doc.nodes[sel[0]].component
+      && roundFeatures(doc, sel[0]).some((f) => f.kind === 'bore' || f.kind === 'gear');
+    let connected: ReturnType<typeof autoConnect> | null = null;
     const nid = this.tryApply('Add component', (d) => {
       const top = insertComponent(d, id, options);
       const m = this.engine.worldSolid(d, top);
       if (!m) return top;
       const b = m.boundingBox();
       m.delete();
+      if (targetBore && roundFeatures(d, top).some((f) => f.kind === 'shaft' && /shaft/i.test(f.label))) {
+        const c = targetBox!.getCenter(new Vector3());
+        dropAt(d, top, b, c.x, c.y, targetBox!.max.z);
+        try {
+          connected = autoConnect(d, top, sel[0], 'grip');
+          return top;
+        } catch { /* nothing fits: leave it on top */ }
+      }
       if (targetBox) {
         const c = targetBox.getCenter(new Vector3());
         dropAt(d, top, b, c.x, c.y, targetBox.max.z);
@@ -672,7 +721,135 @@ export class App {
     if (!nid) return;
     this.store.select([nid]);
     this.viewport.fitAll();
+    if (connected) {
+      const c = connected as ReturnType<typeof autoConnect>;
+      this.setStatus(c.message);
+      toast(c.warning ?? c.message, 'info', c.warning ? 8000 : 5000);
+      return;
+    }
     this.setStatus(`Added ${this.store.doc.nodes[nid].name}. Its parts are listed under it in Parts: select one to change its size.`);
+  }
+
+  // ------------------------------------------------------------------ building tools
+
+  /** Starts a building tool, or stops it when it is already on. */
+  startTool(kind: ToolKind) {
+    if (this.tool?.kind === kind) return this.stopTool();
+    if (this.mode !== 'design') this.setMode('design');
+    this.stopTool();
+    this.cancelRoute();
+    this.cancelMount();
+    let tool = this.tools.get(kind);
+    if (!tool) {
+      tool = TOOLS[kind](this);
+      tool.ended = () => {
+        if (this.tool !== tool) return;
+        tool!.stop();
+        this.tool = null;
+        this.setStatus('');
+      };
+      this.tools.set(kind, tool);
+    }
+    this.tool = tool;
+    this.viewport.setTool(tool);
+    tool.refresh?.();
+    this.setStatus(tool.hint());
+  }
+
+  stopTool() {
+    const t = this.tool;
+    if (!t) return;
+    this.tool = null;
+    t.stop();
+    this.viewport.setTool(null);
+    this.setStatus('');
+  }
+
+  /** Esc while a tool is on: steps back, or ends the tool. */
+  toolEscape() {
+    if (!this.tool) return;
+    if (!this.tool.back?.()) this.stopTool();
+  }
+
+  /**
+   * Lines up the selected bodies with the first one selected: centred on it,
+   * sides flush, or stacked on top. `axes` are 0, 1, 2 for X, Y, Z.
+   */
+  alignSelected(moves: Array<{ axis: number; how: AlignHow }>, label = 'Align') {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((id) => doc.order.includes(id));
+    if (sel.length < 2) {
+      toast('Select the body to line up with first, then Shift-click the ones to move.');
+      return;
+    }
+    const boxes = new Map<string, AlignBox>();
+    for (const id of sel) {
+      const b = this.worldBox(id);
+      if (b) boxes.set(id, { min: [b.min.x, b.min.y, b.min.z], max: [b.max.x, b.max.y, b.max.z] });
+    }
+    let moved = 0;
+    const ok = this.tryApply(label, (d) => { moved = alignBodies(d, boxes, sel[0], sel.slice(1), moves); return true; });
+    if (!ok) return;
+    const ref = doc.nodes[sel[0]]?.name ?? 'the first body';
+    this.setStatus(moved ? `Lined ${moved === 1 ? this.store.doc.nodes[sel[1]].name : `${moved} bodies`} up with ${ref}.` : `Already lined up with ${ref}.`);
+  }
+
+  /** Connects the second selected body to the first by their best-matching shaft, hole or gear. */
+  connectSelected(fit: Fit) {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((id) => doc.order.includes(id));
+    if (sel.length !== 2) {
+      toast('Select two bodies: first the one that stays put, then (Shift-click) the one to move.');
+      return;
+    }
+    let res: ReturnType<typeof autoConnect> | undefined;
+    const ok = this.tryApply('Connect', (d) => { res = autoConnect(d, sel[1], sel[0], fit); return true; });
+    if (!ok || !res) return;
+    this.setStatus(res.message);
+    toast(res.warning ?? res.message, 'info', res.warning ? 8000 : 5000);
+  }
+
+  /**
+   * After a body is dropped: if it is close to a gear it could mesh with, or a
+   * shaft it could go on, connect them. One undo puts it back where it was dropped.
+   */
+  snapDropped(id: string) {
+    if (!this.settings.autoConnect) return;
+    let res: ReturnType<typeof snapDropped> = null;
+    try {
+      // a trial run first, so nothing is added to the undo history when nothing is close
+      if (!nearSnap(this.store.doc, id)) return;
+      this.store.apply('Snap together', (d) => { res = snapDropped(d, id); });
+    } catch (e) {
+      toast(`Could not connect them: ${(e as Error).message}`, 'info', 6000);
+      return;
+    }
+    if (!res) return;
+    const r = res as NonNullable<ReturnType<typeof snapDropped>>;
+    this.setStatus(`${r.message} Ctrl+Z puts it back where you dropped it.`);
+    toast(r.warning ?? `${r.snap.kind === 'mesh' ? 'Meshed' : 'Connected'}: ${r.message}`, 'info', r.warning ? 8000 : 4000);
+  }
+
+  /** Adds a gear that meshes with the selected one. */
+  addMeshingGear(gear: string, teeth: number) {
+    let res: ReturnType<typeof addMeshingGear> | undefined;
+    const ok = this.tryApply('Add a meshing gear', (d) => { res = addMeshingGear(d, gear, teeth, { side: this.freeSide(gear) }); return true; });
+    if (!ok || !res) return;
+    this.store.select([res.id]);
+    this.setStatus(`${res.result.message} Ratio ${teeth}:${(this.store.doc.nodes[gear] as { params?: { teeth?: number } }).params?.teeth ?? '?'}.`);
+    if (res.result.warning) toast(res.result.warning, 'info', 7000);
+  }
+
+  /** The direction from a body towards the emptiest side of the design, for placing something beside it. */
+  private freeSide(id: string): Vec3 {
+    const box = this.worldBox(id);
+    const all = this.viewport.sceneBounds();
+    if (!box || all.isEmpty()) return [1, 0, 0];
+    const c = box.getCenter(new Vector3()), sc = all.getCenter(new Vector3());
+    const d = c.clone().sub(sc);
+    d.z = 0;
+    if (d.lengthSq() < 1) return [1, 0, 0];
+    return Math.abs(d.x) >= Math.abs(d.y) ? [Math.sign(d.x), 0, 0] : [0, Math.sign(d.y), 0];
   }
 
   // ------------------------------------------------------------------ mount
@@ -687,6 +864,8 @@ export class App {
     const spec = mountSpecFor(component, options);
     if (!def || !spec) return;
     if (this.mode !== 'design') this.setMode('design');
+    this.stopTool();
+    this.cancelRoute();
     const engine = new GeometryEngine();
     let geometry;
     try {
@@ -794,6 +973,7 @@ export class App {
     const back = this.mode === 'run' ? 'run' : null;
     if (this.mode !== 'design') this.setMode('design');
     this.cancelMount();
+    this.stopTool();
     this.routing = { cable: this.cable, first: null, back };
     this.viewport.setRoutePick((p) => this.routePick(p));
     this.setStatus(this.routeHint());
@@ -954,6 +1134,29 @@ export class App {
       if (b) box.union(b);
     }
     return box.isEmpty() ? null : box;
+  }
+
+  /** Moves the selected bodies straight down (or up) so they stand on the ground. */
+  dropSelected() {
+    const doc = this.store.doc;
+    const sel = this.store.selection.filter((id) => doc.order.includes(id));
+    if (!sel.length) return;
+    const lifts = new Map<string, number>();
+    for (const id of sel) {
+      const b = this.worldBox(id);
+      if (b && Math.abs(b.min.z) > 1e-6) lifts.set(id, -b.min.z);
+    }
+    if (!lifts.size) {
+      this.setStatus('Already on the ground.');
+      return;
+    }
+    this.tryApply('Drop to the ground', (d) => {
+      for (const [id, dz] of lifts) {
+        const n = d.nodes[id];
+        n.position = [n.position[0], n.position[1], Math.round((n.position[2] + dz) * 1e4) / 1e4];
+      }
+      return true;
+    });
   }
 
   deleteSelected() {

@@ -3,12 +3,13 @@ import { TEMPLATES } from '../templates';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
 import { openDesigns, whereSaved } from './designs-dialog';
+import { guideButtons } from './guide';
 
 /** The four ideas a new user needs, shared by the start screen and Help. */
 export function quickGuide(): HTMLElement {
   const steps: [string, string][] = [
-    ['Add shapes', 'Pick a box, cylinder, hole or gear from the toolbar, then type exact sizes in Properties. Fields take sums and units: 25.4*2, 1in.'],
-    ['Build the part', 'Select bodies and use Join or Cut. A hole added while a body is selected goes straight through it; move it, then Cut.'],
+    ['Add shapes', 'Pick a box, cylinder or gear from the toolbar, or Shapes for many more, then type exact sizes in Properties. Draw sketches your own outline.'],
+    ['Shape it', 'Drill puts a hole wherever you click a face. Round softens edges. Join and Cut combine bodies; Connect puts a gear on a motor shaft.'],
     ['Test its strength', 'Open the Simulate tab, click the faces that are held and the face that is pushed, and run. You get stress colours and a safety factor.'],
     ['Or just ask', 'Describe the part to the Assistant. It builds it in front of you, checks it, and can run the stress test too.'],
   ];
@@ -53,6 +54,8 @@ export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
         TEMPLATES.map((t) => card(t.icon, t.name, t.summary, choose(() => app.newDesign(t.build())))),
         card('folder', 'Open a file', 'A design file saved from Kerf.', choose(() => app.open()))),
       h('section', { class: 'start-guide', 'aria-label': 'How Kerf works' },
+        h('h3', {}, 'New to 3D design? Follow a guide'),
+        h('div', { class: 'guide-picks' }, guideButtons(app, close)),
         h('h3', {}, 'How it works'),
         quickGuide(),
         h('p', { class: 'muted small' }, `${whereSaved(app)} Press ? at any time for help.`))));

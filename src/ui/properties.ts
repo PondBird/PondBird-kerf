@@ -3,7 +3,10 @@ import type { AxisDir, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } fro
 import { SHAPE_KEYS, SHAPE_LABEL, getNode, topLevelOf, updateNode, worldTransform } from '../core/doc';
 import { AXIS_DIRS, FACE_NAME, OPPOSITE, PROCESSES, PROCESS_LABEL, makeOf, type DfmReport } from '../core/dfm';
 import { MATERIALS, getMaterial } from '../core/materials';
-import { HOLE_SIZES } from '../core/holes';
+import { CUSTOM_HOLE, HOLE_SIZES } from '../core/holes';
+import { SECTION_KINDS } from '../core/types';
+import { SECTION_LABEL } from '../core/doc';
+import { roundFeatures } from '../core/features';
 import { evalLength, evalNumber, fmt } from '../core/expr';
 import { massProperties } from '../core/analysis';
 import { componentOptions, getComponent } from '../core/components';
@@ -19,9 +22,23 @@ const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
   minor_diameter: 'Section diameter', length: 'Length', size: 'Size', fit: 'Fit', head: 'Head',
   module: 'Module', teeth: 'Teeth', thickness: 'Face width', pressure_angle: 'Pressure angle',
   bore_diameter: 'Bore', points: 'Outline', holes: 'Openings', angle: 'Sweep angle',
+  sides: 'Sides', text: 'Text', letter_height: 'Letter height', section: 'Section',
+  chamfer: 'Bevel edges', wall: 'Hollow: wall', open_top: 'Open top',
 };
 
-const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', pressure_angle: '°', angle: '°', module: 'mm' };
+/** Labels that read better for one shape. */
+const SHAPE_PARAM_LABEL: Partial<Record<string, Partial<Record<keyof ShapeParams, string>>>> = {
+  box: { corner_radius: 'Round corners', edge_radius: 'Round edges' },
+  cylinder: { edge_radius: 'Round ends' },
+  extrude: { corner_radius: 'Round corners', height: 'Height' },
+  polygon: { corner_radius: 'Round corners', diameter: 'Across corners' },
+  star: { sides: 'Points', outer_diameter: 'Tip diameter', inner_diameter: 'Inner diameter', height: 'Thickness' },
+  text: { height: 'Raised by' },
+  section: { width: 'Width', height: 'Height', thickness: 'Thickness', corner_radius: 'Inside radius' },
+  hole: { diameter: 'Diameter' },
+};
+
+const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', sides: '', pressure_angle: '°', angle: '°', module: 'mm' };
 
 let fieldSeq = 0;
 
@@ -110,9 +127,34 @@ export function createProperties(app: App) {
     const out: HTMLElement[] = [];
     for (const key of SHAPE_KEYS[n.shape]) {
       const v = n.params[key];
-      const label = PARAM_LABEL[key] ?? key;
+      const label = SHAPE_PARAM_LABEL[n.shape]?.[key] ?? PARAM_LABEL[key] ?? key;
       const set = (val: unknown) => edit(n.id, `Change ${label.toLowerCase()}`, { params: { [key]: val } as ShapeParams });
-      if (key === 'size') out.push(selectField(key, label, String(v), HOLE_SIZES.map((s) => ({ value: s, label: s })), set));
+      const custom = n.params.size === CUSTOM_HOLE;
+      if (n.shape === 'hole' && custom && (key === 'fit' || key === 'head')) continue;
+      if (n.shape === 'hole' && !custom && key === 'diameter') continue;
+      if (key === 'open_top') {
+        if (!((n.params.wall ?? 0) > 0)) continue;
+        const id = `f${++fieldSeq}`;
+        out.push(h('label', { class: 'check field', for: id },
+          h('input', { id, type: 'checkbox', checked: !!v, dataset: { key }, onchange: (e: Event) => set((e.target as HTMLInputElement).checked) }), label));
+        continue;
+      }
+      if (key === 'text') {
+        const id = `f${++fieldSeq}`;
+        const input = h('input', { id, type: 'text', value: String(v ?? ''), dataset: { key }, autocomplete: 'off', maxlength: 60 });
+        input.addEventListener('change', () => { if (input.value.trim()) set(input.value); });
+        input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+        out.push(h('div', { class: 'field wide' }, h('label', { for: id }, label), input));
+        continue;
+      }
+      if (key === 'section') {
+        out.push(selectField(key, label, String(v), SECTION_KINDS.map((k) => ({ value: k, label: SECTION_LABEL[k] ?? k })), set));
+        continue;
+      }
+      if (key === 'size') out.push(selectField(key, label, String(v), HOLE_SIZES.map((s) => ({ value: s, label: s === CUSTOM_HOLE ? 'Any size' : s })), (val) => {
+        // a hole of any size has no screw head
+        edit(n.id, 'Change size', { params: (val === CUSTOM_HOLE ? { size: val, head: 'none', diameter: n.params.diameter ?? 6 } : { size: val }) as ShapeParams });
+      }));
       else if (key === 'fit') out.push(selectField(key, label, String(v), [
         { value: 'close', label: 'Close clearance' }, { value: 'normal', label: 'Normal clearance' },
         { value: 'loose', label: 'Loose clearance' }, { value: 'tap', label: 'Tapped (tap drill)' }], set));
@@ -122,9 +164,67 @@ export function createProperties(app: App) {
       else if (key === 'holes') continue;
       else if (typeof v === 'number') {
         const unit = UNIT[key] ?? 'mm';
-        out.push(numberField(key, label, v, unit, set, { integer: key === 'teeth', lengths: unit === 'mm' }));
+        out.push(numberField(key, label, v, unit, set, { integer: key === 'teeth' || key === 'sides', lengths: unit === 'mm' }));
       }
     }
+    return out;
+  }
+
+  /** Rounded and bevelled edges added with the Round tool. */
+  function edgesSection(n: DocNode): HTMLElement | null {
+    const list = n.edges ?? [];
+    if ((n.parent && !list.length) || n.route || n.clip || n.component || n.hardware) return null;
+    const out = h('div', { class: 'comp-section edges-section' }, h('h3', {}, 'Edges'));
+    // edges rounded before the body was cut or joined stay on the part they were rounded on
+    const inner = n.kind === 'combine' ? getNode(app.store.doc, n.children[0]) : null;
+    if (!list.length && inner?.edges?.length) {
+      out.append(h('p', { class: 'muted small' }, `${inner.edges.length} rounded edge${inner.edges.length === 1 ? ' is' : 's are'} on ${inner.name}, from before it was ${n.kind === 'combine' && n.op === 'subtract' ? 'cut' : 'combined'}.`),
+        h('div', { class: 'btn-row' },
+          h('button', { class: 'btn small', type: 'button', onclick: () => app.store.select([inner.id]) }, `Change them on ${inner.name}`),
+          h('button', { class: 'btn small', type: 'button', onclick: () => app.startTool('edges') }, svgIcon(ICONS.fillet, 14), 'Round more…')));
+      return out;
+    }
+    if (!list.length) {
+      out.append(h('p', { class: 'muted small' }, 'Round or bevel this body’s edges to soften them and make it stronger.'),
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => app.startTool('edges') }, svgIcon(ICONS.fillet, 14), 'Round edges…')));
+      return out;
+    }
+    const setEdges = (label: string, fn: (edges: NonNullable<DocNode['edges']>) => NonNullable<DocNode['edges']>) =>
+      app.tryApply(label, (d) => { const x = d.nodes[n.id]; const next = fn([...(x.edges ?? [])]); if (next.length) x.edges = next; else delete x.edges; });
+    // edges of one kind and size are listed together
+    const groups = new Map<string, number[]>();
+    list.forEach((e, i) => { const k = `${e.kind}:${e.size}`; groups.set(k, [...(groups.get(k) ?? []), i]); });
+    const ul = h('ul', { class: 'edge-list' });
+    for (const [k, idx] of groups) {
+      const [kind, size] = k.split(':');
+      const what = `${idx.length} ${kind === 'round' ? 'rounded' : 'bevelled'} edge${idx.length === 1 ? '' : 's'}`;
+      ul.append(h('li', {},
+        numberField(`edge-${k}`, capital(what), Number(size), 'mm', (v) => {
+          if (!(v > 0)) return;
+          setEdges('Change edge size', (all) => all.map((e, i) => (idx.includes(i) ? { ...e, size: v } : e)));
+        }),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Remove the ${what}`, title: 'Make these edges sharp again',
+          onclick: () => setEdges('Remove rounded edges', (all) => all.filter((_e, i) => !idx.includes(i))) }, svgIcon(ICONS.trash, 14))));
+    }
+    out.append(ul, h('div', { class: 'btn-row' },
+      h('button', { class: 'btn small', type: 'button', onclick: () => app.startTool('edges') }, svgIcon(ICONS.fillet, 14), 'Round more…')));
+    return out;
+  }
+
+  /** Gears: add one that meshes, or put this one on a shaft. */
+  function gearSection(n: DocNode): HTMLElement | null {
+    if (n.parent || n.component || n.hardware) return null;
+    const g = roundFeatures(app.store.doc, n.id).find((f) => f.kind === 'gear');
+    if (!g) return null;
+    let teeth = Math.max(8, Math.round(g.gear!.teeth * 2));
+    const out = h('div', { class: 'comp-section gear-section' }, h('h3', {}, 'Gear'),
+      h('p', { class: 'muted small' }, `Module ${fmt(g.gear!.module, 2)}: a gear meshes only with gears of the same module.`));
+    const add = h('button', { class: 'btn small', type: 'button', onclick: () => app.addMeshingGear(n.id, teeth) }, svgIcon(ICONS.gear, 14), 'Add a meshing gear');
+    out.append(h('div', { class: 'grid2' },
+      numberField('mesh-teeth', 'Its teeth', teeth, '', (v) => { teeth = v; }, { integer: true, lengths: false })),
+    h('div', { class: 'btn-row' }, add,
+      h('button', { class: 'btn small', type: 'button', title: 'Click this gear’s bore, then a shaft', onclick: () => app.startTool('connect') }, svgIcon(ICONS.connect, 14), 'Put on a shaft…')),
+    h('p', { class: 'muted small' }, `${teeth} teeth turns at ${fmt(g.gear!.teeth / teeth, 2)}× this gear’s speed. Change the number, then add it.`));
     return out;
   }
 
@@ -320,12 +420,32 @@ export function createProperties(app: App) {
     }
     if (sel.length > 1) {
       title.textContent = `${sel.length} selected`;
+      const first = getNode(doc, sel[0]).name;
+      const bodies = sel.filter((id) => doc.order.includes(id));
+      const a = (label: string, title: string, moves: Parameters<typeof app.alignSelected>[0]) =>
+        h('button', { class: 'btn small', type: 'button', title, onclick: () => app.alignSelected(moves, label) }, label);
       body.append(
-        h('p', { class: 'muted' }, `The first one, ${getNode(doc, sel[0]).name}, is the target: Cut removes the others from it.`),
+        h('p', { class: 'muted' }, `The first one, ${first}, is the target: Cut removes the others from it, and the others line up with it.`),
         h('div', { class: 'btn-row' },
           h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('union') }, 'Join'),
           h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('subtract') }, 'Cut'),
           h('button', { class: 'btn', type: 'button', onclick: () => app.combineSelected('intersect') }, 'Intersect')));
+      if (bodies.length >= 2) {
+        body.append(h('div', { class: 'comp-section' }, h('h3', {}, `Line up with ${first}`),
+          h('div', { class: 'btn-row wrap' },
+            a('Centre inside', 'Middles in line, seen from above', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }]),
+            a('Centre on all axes', 'Middle on middle', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'centre' }]),
+            a('Stack on top', 'Centred, sitting on it', [{ axis: 0, how: 'centre' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'after' }]),
+            a('Put beside it', 'To the right, touching, on the same level', [{ axis: 0, how: 'after' }, { axis: 1, how: 'centre' }, { axis: 2, how: 'min' }])),
+          h('p', { class: 'muted small' }, 'More ways to line up are under Align in the toolbar.')));
+      }
+      if (bodies.length === 2) {
+        body.append(h('div', { class: 'comp-section' }, h('h3', {}, 'Connect'),
+          h('p', { class: 'muted small' }, `Moves ${getNode(doc, bodies[1]).name} onto ${first} by a shaft and hole, or meshes two gears.`),
+          h('div', { class: 'btn-row wrap' },
+            h('button', { class: 'btn small', type: 'button', onclick: () => app.connectSelected('grip') }, 'Connect: grips'),
+            h('button', { class: 'btn small', type: 'button', onclick: () => app.connectSelected('free') }, 'Connect: turns freely'))));
+      }
       return;
     }
     const n = getNode(doc, sel[0]);
@@ -368,6 +488,10 @@ export function createProperties(app: App) {
 
     const comp = componentSection(n);
     if (comp) body.append(comp);
+    const gear = gearSection(n);
+    if (gear) body.append(gear);
+    const edges = edgesSection(n);
+    if (edges) body.append(edges);
 
     const t = worldTransform(doc, n.id);
     // a cable follows its ends: it is moved by routing it again

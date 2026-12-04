@@ -1,0 +1,424 @@
+/**
+ * One-step building operations behind the beginner tools: drill a hole into a
+ * face, raise or cut a drawn outline, round a body's edges by a simple rule
+ * ("every edge", "the top edges"), add a gear that meshes with another, and
+ * connect two bodies by the round features that suit each other best.
+ *
+ * Each runs inside an edit: it changes the document it is given.
+ */
+import { BufferGeometry, DoubleSide, Float32BufferAttribute, Matrix4, Mesh, MeshBasicMaterial, Quaternion, Raycaster, Vector3 } from 'three';
+import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './types';
+import { addPart, combine, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
+import type { GeometryEngine } from './kernel';
+import { sharpEdges } from './edges';
+import { CUSTOM_HOLE, holeGeometry } from './holes';
+import { connect, roundFeatures, type ConnectResult, type Fit, type RoundFeature } from './features';
+
+const V = (v: Vec3) => new Vector3(v[0], v[1], v[2]);
+const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
+const fmt = (v: number) => String(Math.round(v * 100) / 100);
+
+/** A matrix whose +Z is `n`, with +X along `x` (or any direction at right angles to n). */
+export function frameFor(origin: Vector3, n: Vector3, x?: Vector3): Matrix4 {
+  const Z = n.clone().normalize();
+  let X = x ? x.clone().addScaledVector(Z, -x.dot(Z)) : new Vector3();
+  if (X.lengthSq() < 1e-9) {
+    const ref = Math.abs(Z.x) > 0.9 ? new Vector3(0, 1, 0) : new Vector3(1, 0, 0);
+    X = ref.addScaledVector(Z, -ref.dot(Z));
+  }
+  X.normalize();
+  const Y = new Vector3().crossVectors(Z, X);
+  return new Matrix4().makeBasis(X, Y, Z).setPosition(origin);
+}
+
+/** Places a new top-level node at a world frame. */
+function place(doc: Doc, id: string, m: Matrix4) {
+  const t = decompose(m);
+  setWorldTransform(doc, id, t.position.map(r4) as Vec3, t.rotation);
+}
+
+/**
+ * Cuts tools away from a top-level body. A body that is already a Cut takes
+ * the tools as more cutters, so one plate with ten holes stays one Cut.
+ * Returns the body's id afterwards.
+ */
+export function cutInto(doc: Doc, body: string, tools: string[]): string {
+  const n = getNode(doc, body);
+  if (n.parent) throw new Error('Only a whole body can be cut.');
+  if (n.kind === 'combine' && n.op === 'subtract') {
+    const inv = worldMatrix(doc, body).invert();
+    for (const t of tools) {
+      const tn = getNode(doc, t);
+      if (tn.parent) throw new Error('Only a whole body can be used to cut.');
+      const local = decompose(inv.clone().multiply(worldMatrix(doc, t)));
+      tn.position = local.position;
+      tn.rotation = local.rotation;
+      tn.parent = body;
+      tn.visible = true;
+      doc.order = doc.order.filter((o) => o !== t);
+      n.children.push(t);
+    }
+    return body;
+  }
+  return combine(doc, 'subtract', body, tools);
+}
+
+/** The triangles of a solid, for ray casts. */
+function meshOf(engine: GeometryEngine, doc: Doc, id: string): Mesh | null {
+  const m = engine.worldSolid(doc, id);
+  if (!m) return null;
+  try {
+    const mesh = m.getMesh();
+    const pos: number[] = [];
+    for (let i = 0; i < mesh.triVerts.length; i++) {
+      const v = mesh.triVerts[i] * mesh.numProp;
+      pos.push(mesh.vertProperties[v], mesh.vertProperties[v + 1], mesh.vertProperties[v + 2]);
+    }
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(pos, 3));
+    g.computeVertexNormals();
+    return new Mesh(g, new MeshBasicMaterial({ side: DoubleSide }));
+  } finally {
+    m.delete();
+  }
+}
+
+/**
+ * How thick a body is under a point on its surface, going straight in
+ * (against the outward normal) to where the ray comes out again.
+ */
+export function thicknessAt(engine: GeometryEngine, doc: Doc, body: string, point: Vec3, normal: Vec3): number | null {
+  const mesh = meshOf(engine, doc, body);
+  if (!mesh) return null;
+  try {
+    const n = V(normal).normalize();
+    const start = V(point).addScaledVector(n, 0.02);
+    const dir = n.clone().negate();
+    const hits = new Raycaster(start, dir).intersectObject(mesh, false);
+    // the first place the ray leaves the material, past the surface it went in at
+    for (const h of hits) {
+      if (h.distance < 0.1 || !h.face) continue;
+      const fn = h.face.normal.clone();
+      if (fn.dot(dir) > 0.05) return h.distance - 0.02;
+    }
+    return null;
+  } finally {
+    mesh.geometry.dispose();
+    (mesh.material as MeshBasicMaterial).dispose();
+  }
+}
+
+export interface DrillSpec {
+  body: string;
+  /** Where on the surface, and the surface's outward normal, in world space. */
+  point: Vec3;
+  normal: Vec3;
+  /** A metric size (M3, M4…) or CUSTOM with `diameter`. */
+  size: string;
+  diameter?: number;
+  fit?: HoleFit;
+  head?: HoleHead;
+  /** A depth in mm, or 'through' to come out the other side. */
+  depth: number | 'through';
+}
+
+export interface DrillResult {
+  hole: string;
+  body: string;
+  depth: number;
+  message: string;
+}
+
+/** Drills a hole into a body's face and cuts it, in one step. */
+export function drillHole(doc: Doc, engine: GeometryEngine, spec: DrillSpec): DrillResult {
+  const body = topLevelOf(doc, spec.body);
+  const fit = spec.fit ?? 'normal';
+  const head = spec.head ?? 'none';
+  const g = holeGeometry(spec.size, fit, head, spec.diameter);
+  const n = V(spec.normal).normalize();
+  let depth: number;
+  if (spec.depth === 'through') {
+    const t = thicknessAt(engine, doc, body, spec.point, spec.normal);
+    if (t === null) throw new Error('Could not find the other side of the part there. Give the hole a depth instead.');
+    depth = t;
+  } else {
+    if (!(spec.depth > 0)) throw new Error('The hole needs a depth greater than 0.');
+    depth = spec.depth;
+  }
+  if (g.headDepth >= depth - 0.2 && head !== 'none') throw new Error(`The part is only ${fmt(depth)} mm thick there: too thin for a ${head}. Choose no head, or a smaller screw.`);
+  // a plain hole pokes out a little at both ends so no skin is left; a counterbore or
+  // countersink starts at the surface so its depth is right
+  const over = head === 'none' ? 0.5 : 0;
+  const under = spec.depth === 'through' ? 0.5 : 0;
+  const top = V(spec.point).addScaledVector(n, over);
+  const length = over + depth + under;
+  const centre = top.clone().addScaledVector(n, -length / 2);
+  const params = { size: spec.size, fit, head, depth: r4(length), ...(spec.size === CUSTOM_HOLE ? { diameter: spec.diameter } : {}) };
+  const hole = addPart(doc, { shape: 'hole', params });
+  place(doc, hole, frameFor(centre, n));
+  const result = cutInto(doc, body, [hole]);
+  const what = spec.size === CUSTOM_HOLE ? `Ø${fmt(g.diameter)} mm hole` : `${spec.size} hole (Ø${fmt(g.diameter)} mm)`;
+  const how = spec.depth === 'through' ? `through ${fmt(depth)} mm` : `${fmt(depth)} mm deep`;
+  return { hole, body: result, depth, message: `Drilled a ${what} ${how} into ${getNode(doc, result).name}.` };
+}
+
+export interface OutlineSpec {
+  /** The sketch plane: a point on it, its normal (the way a raised outline grows) and the drawing's X direction. */
+  origin: Vec3;
+  normal: Vec3;
+  xAxis: Vec3;
+  /** The outline in plane coordinates, mm. */
+  points: Vec2[];
+  height: number;
+  /** Raise it as a new body, or cut it into `body`. */
+  mode: 'add' | 'cut';
+  body?: string;
+  corner_radius?: number;
+  name?: string;
+}
+
+/** Turns a drawn outline into a solid: raised from the plane, or cut into the body it was drawn on. */
+export function buildOutline(doc: Doc, spec: OutlineSpec): { id: string; body: string | null } {
+  if (spec.points.length < 3) throw new Error('An outline needs at least 3 points.');
+  if (!(spec.height > 0)) throw new Error('The height must be greater than 0.');
+  // the part's origin at the middle of the outline, so its sizes read naturally
+  const xs = spec.points.map((p) => p[0]), ys = spec.points.map((p) => p[1]);
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const points = spec.points.map(([x, y]) => [r4(x - cx), r4(y - cy)] as Vec2);
+  const frame = frameFor(V(spec.origin), V(spec.normal), V(spec.xAxis));
+  const X = new Vector3().setFromMatrixColumn(frame, 0), Y = new Vector3().setFromMatrixColumn(frame, 1), Z = new Vector3().setFromMatrixColumn(frame, 2);
+  const cut = spec.mode === 'cut';
+  if (cut && !spec.body) throw new Error('Draw on a part to cut the outline into it.');
+  const height = cut ? spec.height + 0.5 : spec.height;
+  // raised: from the plane up; cut: from just above the surface down into the part
+  const mid = cut ? (0.5 - spec.height) / 2 : spec.height / 2;
+  const origin = V(spec.origin).addScaledVector(X, cx).addScaledVector(Y, cy).addScaledVector(Z, mid);
+  frame.setPosition(origin);
+  const id = addPart(doc, {
+    shape: 'extrude',
+    name: spec.name ?? (cut ? 'Pocket' : 'Drawn shape'),
+    params: { points, holes: [], height: r4(height), corner_radius: spec.corner_radius ?? 0, wall: 0, open_top: false },
+  });
+  place(doc, id, frame);
+  if (cut) return { id, body: cutInto(doc, topLevelOf(doc, spec.body!), [id]) };
+  return { id, body: null };
+}
+
+/** Which edges "Round all" and its friends pick. Up and down are the world's, wherever the body is turned. */
+export type EdgeRule = 'all' | 'top' | 'bottom' | 'upright' | 'outside';
+
+/** Edge modifiers for a rule, in the body's own frame. */
+export function edgesByRule(doc: Doc, engine: GeometryEngine, body: string, rule: EdgeRule, kind: EdgeMod['kind'], size: number): EdgeMod[] {
+  const solid = engine.localSolid(doc, body);
+  if (!solid) return [];
+  // the world's up, in the body's frame
+  const up = new Vector3(0, 0, 1).applyQuaternion(new Quaternion().setFromRotationMatrix(worldMatrix(doc, body)).invert());
+  const dotUp = (n: Vec3) => n[0] * up.x + n[1] * up.y + n[2] * up.z;
+  const out: EdgeMod[] = [];
+  for (const e of sharpEdges(solid)) {
+    // an edge too short for the size would break the shape around it
+    if (e.length < size * 0.9) continue;
+    const dir = V(e.b).sub(V(e.a)).normalize();
+    const ok =
+      rule === 'all' ? true
+      : rule === 'outside' ? e.convex
+      : rule === 'top' ? Math.max(dotUp(e.n1), dotUp(e.n2)) > 0.98
+      : rule === 'bottom' ? Math.min(dotUp(e.n1), dotUp(e.n2)) < -0.98
+      : Math.abs(dir.dot(up)) > 0.98;
+    if (!ok) continue;
+    const at = V(e.a).add(V(e.b)).multiplyScalar(0.5);
+    out.push({ kind, size, n1: e.n1, n2: e.n2, at: [r4(at.x), r4(at.y), r4(at.z)] });
+  }
+  return out;
+}
+
+/** Adds edge modifiers to a body, replacing any already on the same edges. Returns how many were added. */
+export function addEdges(doc: Doc, body: string, mods: EdgeMod[]): number {
+  const n = getNode(doc, body);
+  const same = (a: EdgeMod, b: EdgeMod) =>
+    Math.hypot(a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]) < 0.5 &&
+    ((Math.abs(a.n1[0] - b.n1[0]) + Math.abs(a.n1[1] - b.n1[1]) + Math.abs(a.n1[2] - b.n1[2]) < 0.05 &&
+      Math.abs(a.n2[0] - b.n2[0]) + Math.abs(a.n2[1] - b.n2[1]) + Math.abs(a.n2[2] - b.n2[2]) < 0.05) ||
+     (Math.abs(a.n1[0] - b.n2[0]) + Math.abs(a.n1[1] - b.n2[1]) + Math.abs(a.n1[2] - b.n2[2]) < 0.05 &&
+      Math.abs(a.n2[0] - b.n1[0]) + Math.abs(a.n2[1] - b.n1[1]) + Math.abs(a.n2[2] - b.n1[2]) < 0.05));
+  const kept = (n.edges ?? []).filter((old) => !mods.some((m) => same(old, m)));
+  n.edges = [...kept, ...mods];
+  return mods.length;
+}
+
+/**
+ * Rounds or bevels edges of a body by a rule. A plain box or cylinder gets
+ * its own all-edges setting (which rounds the corners as well); anything else
+ * gets an edge modifier for each edge.
+ */
+export function roundEdges(doc: Doc, engine: GeometryEngine, body: string, rule: EdgeRule, kind: EdgeMod['kind'], size: number): string {
+  if (!(size > 0)) throw new Error('The size must be greater than 0.');
+  const n = getNode(doc, body);
+  if (rule === 'all' && n.kind === 'part' && !n.edges?.length && (n.shape === 'box' || n.shape === 'cylinder')) {
+    const p = n.params;
+    const smallest = n.shape === 'box' ? Math.min(p.width!, p.depth!, p.height!) : Math.min(p.diameter!, p.height!);
+    if (size * 2 > smallest - 0.01) throw new Error(`That is too big for this ${n.shape}: at most ${fmt((smallest - 0.02) / 2)} mm.`);
+    n.params = kind === 'round'
+      ? { ...p, edge_radius: size, chamfer: 0, ...(n.shape === 'box' ? { corner_radius: 0 } : {}) }
+      : { ...p, chamfer: size, edge_radius: 0 };
+    return `${kind === 'round' ? 'Rounded' : 'Bevelled'} every edge of ${n.name} by ${fmt(size)} mm.`;
+  }
+  const mods = edgesByRule(doc, engine, body, rule, kind, size);
+  if (!mods.length) throw new Error(rule === 'all' ? `${n.name} has no straight edges to ${kind === 'round' ? 'round' : 'bevel'}.` : `${n.name} has no ${rule === 'upright' ? 'upright' : rule} edges long enough for that size.`);
+  addEdges(doc, body, mods);
+  const which = rule === 'all' ? '' : rule === 'outside' ? ' outside' : rule === 'upright' ? ' upright' : ` ${rule}`;
+  return `${kind === 'round' ? 'Rounded' : 'Bevelled'} ${mods.length}${which} edge${mods.length === 1 ? '' : 's'} of ${n.name} by ${fmt(size)} mm.`;
+}
+
+/**
+ * Adds a gear that meshes with a gear in the design: the same module and
+ * thickness, set at the right distance on the side away from the other parts.
+ */
+export function addMeshingGear(doc: Doc, gearBody: string, teeth: number, opts: { side?: Vec3 } = {}): { id: string; result: ConnectResult } {
+  const g = roundFeatures(doc, gearBody).find((f) => f.kind === 'gear');
+  if (!g) throw new Error('Select a gear first.');
+  if (!Number.isInteger(teeth) || teeth < 6 || teeth > 300) throw new Error('A gear needs a whole number of teeth from 6 to 300.');
+  const part = getNode(doc, g.node) as PartNode;
+  const m = g.gear!.module;
+  const a = (m * (g.gear!.teeth + teeth)) / 2;
+  const id = addPart(doc, {
+    shape: 'gear',
+    name: `Gear z${teeth}`,
+    params: { module: m, teeth, thickness: part.params.thickness, pressure_angle: part.params.pressure_angle, bore_diameter: Math.min(part.params.bore_diameter ?? 0, m * teeth * 0.6) },
+    material: part.material,
+  });
+  // start it roughly in place, then let Connect set the distance and the phase
+  const d = V(g.dir).normalize();
+  let side = opts.side ? V(opts.side) : new Vector3(1, 0, 0);
+  side.addScaledVector(d, -side.dot(d));
+  if (side.lengthSq() < 1e-6) side = new Vector3().setFromMatrixColumn(frameFor(new Vector3(), d), 0);
+  side.normalize();
+  const centre = V(g.origin).addScaledVector(side, a);
+  place(doc, id, frameFor(centre, d));
+  const mine = roundFeatures(doc, id).find((f) => f.kind === 'gear')!;
+  return { id, result: connect(doc, mine, g) };
+}
+
+/** How well two features go together: lower is better, Infinity when they do not. */
+function pairScore(a: RoundFeature, b: RoundFeature): number {
+  if (a.kind === 'gear' && b.kind === 'gear') return a.gear!.module === b.gear!.module ? 0 : Infinity;
+  const kinds = new Set([a.kind, b.kind]);
+  if (kinds.has('shaft') && (kinds.has('bore') || kinds.has('gear'))) {
+    const shaft = a.kind === 'shaft' ? a : b;
+    const other = a.kind === 'shaft' ? b : a;
+    // a gear goes on by its bore; any bore is a fair match, the closer in size the better
+    const r = other.kind === 'gear' ? 0 : other.radius;
+    return 1 + Math.abs(r - shaft.radius) / Math.max(shaft.radius, 0.5);
+  }
+  return Infinity;
+}
+
+/**
+ * Connects two bodies by the features that suit each other best: a gear's
+ * bore onto a motor's shaft, a pin into a hole, two gears of the same module
+ * into mesh. `mover` is the body that moves.
+ */
+export function autoConnect(doc: Doc, mover: string, target: string, fit?: Fit): ConnectResult {
+  const A = roundFeatures(doc, topLevelOf(doc, mover));
+  const B = roundFeatures(doc, topLevelOf(doc, target));
+  let best: [RoundFeature, RoundFeature] | null = null;
+  let bestScore = Infinity;
+  for (const a of A) for (const b of B) {
+    let s = pairScore(a, b);
+    // a motor's own shaft, not a boss on its housing
+    if ((a.kind === 'shaft' && /shaft/i.test(a.label)) || (b.kind === 'shaft' && /shaft/i.test(b.label))) s -= 2;
+    if (s < bestScore) { bestScore = s; best = [a, b]; }
+  }
+  if (!best) {
+    const names = (fs: RoundFeature[]) => fs.length ? fs.map((f) => f.kind).join(', ') : 'no round features';
+    throw new Error(`Nothing to connect: ${getNode(doc, mover).name} has ${names(A)} and ${getNode(doc, target).name} has ${names(B)}. Connect joins a shaft to a hole or bore, or two gears of the same size of tooth.`);
+  }
+  // a gear going onto a shaft is moved by its bore
+  let [ma, tb] = best;
+  if (ma.kind === 'gear' && tb.kind === 'shaft') ma = A.find((f) => f.kind === 'bore' && f.node === ma.node) ?? ma;
+  if (tb.kind === 'gear' && ma.kind === 'shaft') tb = B.find((f) => f.kind === 'bore' && f.node === tb.node) ?? tb;
+  return connect(doc, ma, tb, fit);
+}
+
+// ---------------------------------------------------------------------------
+// Snapping parts together when they are dropped close
+// ---------------------------------------------------------------------------
+
+export interface Snap {
+  mover: RoundFeature;
+  target: RoundFeature;
+  kind: 'mesh' | 'shaft';
+}
+
+const centreOf = (f: RoundFeature) => {
+  const d = new Vector3(...f.dir).normalize();
+  return new Vector3(...f.origin).addScaledVector(d, (f.t0 + f.t1) / 2);
+};
+
+/** How two features sit: how parallel, how far apart sideways, and how much they overlap along the axis. */
+function relation(a: RoundFeature, b: RoundFeature) {
+  const da = new Vector3(...a.dir).normalize(), db = new Vector3(...b.dir).normalize();
+  const parallel = Math.abs(da.dot(db));
+  const off = centreOf(a).sub(centreOf(b));
+  const sideways = off.clone().addScaledVector(db, -off.dot(db)).length();
+  const ob = new Vector3(...b.origin);
+  const ends = [a.t0, a.t1].map((t) => new Vector3(...a.origin).addScaledVector(da, t).sub(ob).dot(db));
+  const overlap = Math.min(Math.max(...ends), Math.max(b.t0, b.t1)) - Math.max(Math.min(...ends), Math.min(b.t0, b.t1));
+  return { parallel, sideways, overlap };
+}
+
+/**
+ * The connection a body was dropped close to, if any: a gear near another gear
+ * of the same module, roughly the right distance apart, or a bore, gear or pin
+ * near a shaft or hole it could go on. Returns null when nothing is close or
+ * the body is already exactly connected to something (it is being fine-tuned).
+ */
+export function nearSnap(doc: Doc, body: string): Snap | null {
+  const top = topLevelOf(doc, body);
+  if (doc.nodes[top]?.parent) return null;
+  const mine = roundFeatures(doc, top);
+  if (!mine.length) return null;
+  const others = roundFeatures(doc).filter((f) => f.body !== top);
+  const COS = Math.cos((20 * Math.PI) / 180);
+  let best: Snap | null = null;
+  let bestScore = Infinity;
+  for (const a of mine) {
+    for (const b of others) {
+      const rel = relation(a, b);
+      if (rel.parallel < COS) continue;
+      const exact = rel.parallel > 1 - 1e-6;
+      if (a.kind === 'gear' && b.kind === 'gear') {
+        if (Math.abs(a.gear!.module - b.gear!.module) > 1e-6 || rel.overlap < -2) continue;
+        const ideal = (a.gear!.module * (a.gear!.teeth + b.gear!.teeth)) / 2;
+        const err = Math.abs(rel.sideways - ideal);
+        if (exact && err < 0.01) return null;
+        if (err > Math.max(3 * a.gear!.module, 0.25 * ideal)) continue;
+        const score = err / ideal;
+        if (score < bestScore) { bestScore = score; best = { mover: a, target: b, kind: 'mesh' }; }
+        continue;
+      }
+      // a bore (or a gear's bore) on a shaft, or a shaft into a bore
+      const shaft = a.kind === 'shaft' ? a : b.kind === 'shaft' ? b : null;
+      const other = shaft === a ? b : a;
+      if (!shaft || other.kind === 'shaft' || other.kind === 'gear') continue;
+      if (exact && rel.sideways < 0.01 && Math.abs(other.radius - shaft.radius) < 0.6) return null;
+      const isShaft = /shaft/i.test(shaft.label);
+      const reach = Math.max(3, 1.5 * other.radius);
+      // a real shaft may be a little short of the part; any other cylinder has to go into it
+      if (rel.sideways > reach || rel.overlap < (isShaft ? -3 : 0.5)) continue;
+      // the closer and the nearer in size the better; a motor's own shaft before a boss on its housing
+      const size = Math.abs(other.radius - shaft.radius) / Math.max(other.radius, shaft.radius, 0.5);
+      const score = rel.sideways / reach + 0.5 * size + (isShaft ? 0 : 0.5) + 0.2;
+      if (score < bestScore) { bestScore = score; best = { mover: a, target: b, kind: 'shaft' }; }
+    }
+  }
+  return best;
+}
+
+/** Snaps a dropped body onto what it was dropped close to. Returns null if nothing was close. */
+export function snapDropped(doc: Doc, body: string): (ConnectResult & { snap: Snap }) | null {
+  const snap = nearSnap(doc, body);
+  if (!snap) return null;
+  const grip = snap.kind === 'shaft' && /shaft/i.test((snap.mover.kind === 'shaft' ? snap.mover : snap.target).label);
+  return { ...connect(doc, snap.mover, snap.target, grip ? 'grip' : undefined), snap };
+}

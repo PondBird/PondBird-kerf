@@ -433,6 +433,7 @@ export function addPart(doc: Doc, spec: AddPartSpec): string {
 
 function defaultName(shape: ShapeType, p: ShapeParams): string {
   if (shape === 'hole') {
+    if (p.size === 'CUSTOM') return `Ø${Number(p.diameter) || 0} mm hole`;
     const fit = p.fit === 'tap' ? 'tapped' : 'clearance';
     const head = p.head === 'counterbore' ? ', counterbored' : p.head === 'countersink' ? ', countersunk' : '';
     return `${p.size} ${fit} hole${head}`;

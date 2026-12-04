@@ -14,6 +14,7 @@ import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
+import { mountGuide } from './ui/guide';
 import { openHelp } from './ui/help';
 import { openDesigns } from './ui/designs-dialog';
 import { BACKEND } from '@backend';
@@ -134,11 +135,21 @@ async function start() {
   const routeBar = h('div', { class: 'route-bar', role: 'group', 'aria-label': 'Route', hidden: true },
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  // the settings of the building tool in use (round edges, drill, draw, connect)
+  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', connect: 'connect' } as const;
+  const toolHost = h('div', { class: 'tool-bar-slot' });
+  const toolTitle = h('strong', {});
+  const toolIcon = h('span', { class: 'tool-bar-icon' });
+  const toolBar = h('div', { class: 'route-bar tool-bar', role: 'group', 'aria-label': 'Tool settings', hidden: true },
+    toolIcon, toolTitle, toolHost,
+    h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.stopTool() }, 'Done'));
+  let shownTool: unknown = null;
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, toolBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
   app.mount(viewportEl);
+  mountGuide(app, stage);
   app.viewport.onMeasure = (text) => app.setStatus(text ?? '');
 
   let assistantOpen = storage.get('kerf.assistant') !== 'closed';
@@ -180,6 +191,13 @@ async function start() {
     legend.render();
     orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
     routeBar.hidden = !app.routing;
+    toolBar.hidden = !app.tool;
+    if (app.tool && shownTool !== app.tool) {
+      toolIcon.replaceChildren(svgIcon(ICONS[TOOL_ICON[app.tool.kind]], 16));
+      toolTitle.textContent = app.tool.label;
+      toolHost.replaceChildren(app.tool.bar);
+    }
+    shownTool = app.tool;
     if (app.routing) {
       const c = cableType(app.routing.cable);
       if (cableSelect.value !== c.id) cableSelect.value = c.id;
@@ -187,7 +205,7 @@ async function start() {
     }
     const sel = app.store.selection;
     emptyCard.hidden = isSim || isRun || doc.order.length > 0;
-    status.textContent = app.status || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
+    status.textContent = app.status || app.tool?.hint() || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
     const problems = app.dfmProblems();
     dfmBtn.hidden = !problems.length || isSim || isRun;
     dfmBtn.classList.toggle('bad', problems.some((p) => p.severity === 'error'));
@@ -252,13 +270,15 @@ async function start() {
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); app.store.redo(); return; }
     if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); app.duplicateSelected(); return; }
     if (mod || e.altKey) return;
+    if (app.tool && e.key !== 'Escape' && app.tool.key?.(e)) { e.preventDefault(); return; }
     switch (e.key) {
       case 'Delete':
       case 'Backspace':
         if (app.mode === 'design') app.deleteSelected();
         break;
       case 'Escape':
-        if (app.routing) app.cancelRoute();
+        if (app.tool) app.toolEscape();
+        else if (app.routing) app.cancelRoute();
         else if (app.mounting) app.cancelMount();
         else if (app.facePick) app.setFacePick(null);
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
@@ -272,7 +292,8 @@ async function start() {
         if (app.mounting) { app.viewport.mountTurn(); break; }
         if (app.mode !== 'design') break;
         const mode = e.key.toLowerCase() === 'g' ? 'translate' : 'rotate';
-        const was = app.viewport.pushPull || app.viewport.measuring;
+        const was = app.viewport.pushPull || app.viewport.measuring || !!app.tool;
+        app.stopTool();
         app.viewport.setMeasuring(false);
         app.viewport.setPushPull(false);
         app.viewport.setGizmoMode(app.viewport.gizmoMode === mode && !was ? null : mode);
@@ -281,6 +302,18 @@ async function start() {
       }
       case 'p': case 'P':
         if (app.mode === 'design') { app.viewport.setPushPull(!app.viewport.pushPull); render(); }
+        break;
+      case 'e': case 'E':
+        if (app.mode === 'design') app.startTool('edges');
+        break;
+      case 'h': case 'H':
+        if (app.mode === 'design') app.startTool('drill');
+        break;
+      case 'd': case 'D':
+        if (app.mode === 'design') app.startTool('draw');
+        break;
+      case 'c': case 'C':
+        if (app.mode === 'design') app.startTool('connect');
         break;
       case 'w': case 'W':
         if (app.mode === 'simulate') break;

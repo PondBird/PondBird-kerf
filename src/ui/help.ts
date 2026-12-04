@@ -2,6 +2,7 @@ import type { App } from '../app';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
 import { openStart, quickGuide } from './start';
+import { guideButtons } from './guide';
 
 const MOUSE: [string, string][] = [
   ['Orbit', 'Drag with the left mouse button, or one finger'],
@@ -11,6 +12,7 @@ const MOUSE: [string, string][] = [
   ['Select several', 'Shift-click'],
   ['Zoom to a part', 'Double-click it'],
   ['Resize or extrude a face', 'Press P, then drag the face'],
+  ['Stop a tool', 'Esc, or Done in the bar at the top'],
 ];
 
 const KEYS: [string, string][] = [
@@ -25,6 +27,10 @@ const KEYS: [string, string][] = [
   ['P', 'Push/pull: drag a flat face to resize or extrude it'],
   ['M', 'Measure between two points'],
   ['W', 'Route a wire, tube or hose: click where it starts, then where it ends'],
+  ['D', 'Draw an outline, rectangle or circle on the ground or a face'],
+  ['H', 'Drill: click a face to put a hole there'],
+  ['E', 'Round or bevel edges'],
+  ['C', 'Connect: click a gear, pin or shaft, then what it goes on'],
   ['Space', 'Run mode: pause or play the motion'],
   ['R / F while mounting', 'Turn the component 90°, or put it on the far side of the plate'],
   ['F', 'Fit the selection, or everything'],
@@ -44,6 +50,12 @@ const TIPS: [string, string][] = [
   ['Wires and hoses', 'Route (W) lays a cable for you. Click a battery and then a motor to wire them: the red and black wires run side by side, and Run powers that motor from the battery. For an air tube or hydraulic hose, pick it in the bar at the top, then click its two ports. The cable keeps 10 mm from hot motors and 5 mm from anything that turns, never bends tighter than it allows, and gets nylon clips on nearby flat faces. Move a part later and choose Route again in Properties.'],
   ['Cost and carbon', 'The price at the bottom right is an estimate of what one assembly costs to make, and its carbon footprint. Click it for the breakdown: pick a batch size, see what each part costs and why, how long until it can be built, and where the carbon comes from. Change a part\'s material or how it is made and the figures update. These are typical prices, not quotes: Check stock opens Octopart for current stock and prices.'],
   ['Run', 'The Run tab turns your motors, servos and fans. A part touching a motor shaft turns with it, gears that mesh turn each other, and a part centred on a turning axle turns with the axle. Batteries that touch form a pack wired in series; pick a pack as a motor\'s power to see how its voltage and the load change the speed and current.'],
+  ['Drilling', 'Drill (H) shows the hole before you click: it snaps to the middle of the face and to whole millimetres, and says how far it is from the middle. Pick a screw size for a clearance, tapped, counterbored or countersunk hole, or Any size for a pin, shaft or cable. It goes right through unless you set a depth, and you can change it later in Properties.'],
+  ['Rounding edges', 'Round (E) highlights the edge under the mouse; click to round it, or use All edges, Top edges or Upright edges for the selected body. Switch to Bevel for a flat chamfer. Rounded edges are listed in Properties, where you can change their size or remove them.'],
+  ['Drawing', 'Draw (D) works on the ground or on any flat face. Click points for an outline (Shift keeps lines at 15° steps; click the first point, double-click or press Enter to finish), or drag a rectangle or circle. Raise makes a new block; Cut in makes a pocket or a hole through.'],
+  ['Centring and stacking', 'Select the body to line up with first, then Shift-click the others and open Align: Centre inside, Stack on top, Put beside it, or make sides flush. Drop to the ground puts parts back on the grid.'],
+  ['Connecting', 'Connect (C) shows rings on round features under the mouse. Click a gear, pulley or pin, then a motor shaft, a hole or another gear: it lines them up, sizes the hole to grip (or to turn freely), and meshes gears at the right distance. A selected gear also has Add a meshing gear in Properties.'],
+  ['Snapping together', 'Kerf connects parts for you. Add a Gear with a motor selected and it goes on the motor shaft; add a Gear with a gear selected and the new one meshes with it; add a motor with a gear selected and the gear goes on its shaft. Drag a gear near another gear, or a gear or pulley near a shaft, and it snaps into place when you let go. Ctrl+Z puts it back where you dropped it; Settings turns snapping off.'],
   ['Exact positions', 'Every number field takes sums and units: 25.4*2, 1in, 40 + 2*3. Sizes are in millimetres.'],
   ['Patterns', 'Pattern repeats the selection in a row, a grid, a circle (bolt circles) or a mirror image.'],
   ['Stress tests', 'Fix the faces that are bolted or resting on something, push on the face that carries the load, and run. Red is the highest stress. A safety factor under 1.5 means the part is close to yielding.'],
@@ -62,6 +74,8 @@ export function openHelp(app: App) {
         h('div', { class: 'btn-row' },
           h('button', { class: 'btn small', type: 'button', onclick: () => { dlg.close(); openStart(app); } }, svgIcon(ICONS.template, 15), 'Templates and new design'),
           __ARTIFACT__ ? null : h('a', { class: 'btn small', href: '../' }, svgIcon(ICONS.home, 15), 'Kerf home page'))),
+      h('section', {}, h('h3', {}, 'Guides'), h('p', { class: 'muted small' }, 'Short step-by-step builds. Each step ticks itself off when you do it, and has Show me and Do it for me if you get stuck.'),
+        h('div', { class: 'guide-picks' }, guideButtons(app, () => dlg.close()))),
       h('section', {}, h('h3', {}, 'Moving around'), table(MOUSE, 'mouse')),
       h('section', {}, h('h3', {}, 'Keyboard shortcuts'), table(KEYS, 'keys')),
       h('section', {}, h('h3', {}, 'Tips'), h('dl', { class: 'tips' }, TIPS.flatMap(([t, d]) => [h('dt', {}, t), h('dd', {}, d)])))));

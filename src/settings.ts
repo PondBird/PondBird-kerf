@@ -9,6 +9,8 @@ export interface Settings {
   tier: ModelTier;
   snapMove: number;
   snapAngle: number;
+  /** Snap gears into mesh and bores onto shafts when a part is dropped close. */
+  autoConnect: boolean;
 }
 
 const KEY = 'kerf.settings';
@@ -20,6 +22,7 @@ export const DEFAULT_SETTINGS: Settings = {
   tier: 'default',
   snapMove: 1,
   snapAngle: 15,
+  autoConnect: true,
 };
 
 export function loadSettings(): Settings {

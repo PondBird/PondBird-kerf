@@ -23,6 +23,8 @@ import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
 import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
+import { addMeshingGear, autoConnect, drillHole, roundEdges } from '../core/build';
+import { alignBodies, type AlignHow, type Box as AlignBox } from '../core/features';
 
 export interface ToolContext {
   store: Store;
@@ -59,30 +61,37 @@ const vec3 = (d: string) => z.array(z.number()).length(3).describe(d);
 const vec2 = z.array(z.number()).length(2);
 
 const ParamsSchema = z.strictObject({
-  width: num('box: size along X; slot: width (also the end radius × 2)').optional(),
-  depth: num('box: size along Y; hole: length of the hole along its axis').optional(),
-  height: num('box, cylinder, tube, cone, slot, extrude: size along Z').optional(),
-  corner_radius: num('box: radius of the 4 vertical edges (plate corners). 0 for sharp').optional(),
+  width: num('box, wedge, pyramid: size along X; slot: width (also the end radius × 2); section: outline width').optional(),
+  depth: num('box, wedge, pyramid: size along Y; hole: length of the hole along its axis').optional(),
+  height: num('box, cylinder, tube, cone, slot, extrude, wedge, pyramid, polygon, star: size along Z; text: how far the letters stand up; section: outline height').optional(),
+  corner_radius: num('box: radius of the 4 vertical edges (plate corners); extrude, polygon: rounds every corner of the outline; section: inside corner radius. 0 for sharp').optional(),
   edge_radius: num('box: radius applied to all 12 edges. 0 for sharp').optional(),
-  diameter: num('cylinder, sphere').optional(),
-  outer_diameter: num('tube').optional(),
-  inner_diameter: num('tube').optional(),
+  diameter: num('cylinder, sphere; polygon: across the corners; hole: the diameter when size is CUSTOM').optional(),
+  outer_diameter: num('tube; star: across the tips').optional(),
+  inner_diameter: num('tube; star: across the notches').optional(),
   bottom_diameter: num('cone: diameter at -Z end (0 for a point)').optional(),
   top_diameter: num('cone: diameter at +Z end (0 for a point)').optional(),
   major_diameter: num('torus: diameter of the ring centreline').optional(),
   minor_diameter: num('torus: diameter of the ring cross-section').optional(),
-  length: num('slot: overall end-to-end length along X').optional(),
-  size: z.enum(HOLE_SIZES as [string, ...string[]]).describe('hole: metric fastener size').optional(),
+  length: num('slot: overall end-to-end length along X; section: length along X').optional(),
+  size: z.enum(HOLE_SIZES as [string, ...string[]]).describe('hole: metric fastener size, or CUSTOM for a plain hole of any diameter').optional(),
   fit: z.enum(['close', 'normal', 'loose', 'tap']).describe('hole: ISO 273 clearance fit, or tap for a tap-drill hole').optional(),
   head: z.enum(['none', 'counterbore', 'countersink']).describe('hole: recess at the +Z end').optional(),
   module: num('gear: module in mm (pitch diameter = module × teeth)').optional(),
   teeth: z.number().int().describe('gear: number of teeth').optional(),
-  thickness: num('gear: face width along Z').optional(),
+  thickness: num('gear: face width along Z; section: wall thickness').optional(),
   pressure_angle: num('gear: pressure angle in degrees, usually 20').optional(),
   bore_diameter: num('gear: centre bore, 0 for none').optional(),
   points: z.array(vec2).describe('extrude: [x, y] outline in the part\'s XY plane. revolve: [radius, z] outline, radius ≥ 0').optional(),
   holes: z.array(z.array(vec2)).describe('extrude: inner [x, y] outlines to leave open').optional(),
   angle: num('revolve: sweep in degrees, default 360').optional(),
+  sides: z.number().int().describe('polygon: number of sides (6 for a hexagon); star: number of points').optional(),
+  text: z.string().describe('text: the words, set in capitals (A-Z, 0-9 and common punctuation)').optional(),
+  letter_height: num('text: height of the capital letters').optional(),
+  section: z.enum(['angle', 'channel', 'box', 'tee', 'ibeam']).describe('section: L angle, U channel, box (square tube), T or I beam. Its outline is width (Y) × height (Z), run along X for length').optional(),
+  chamfer: num('box: bevel on all 12 edges; cylinder: bevel on both end edges. 0 for none').optional(),
+  wall: num('box, cylinder, polygon, extrude: make it hollow with walls this thick. 0 for solid').optional(),
+  open_top: z.boolean().describe('with wall > 0: leave the +Z end open, like a tray, cup or enclosure').optional(),
 });
 
 const FaceSel = z.object({
@@ -209,6 +218,41 @@ export const schemas = {
     quantity: z.number().int().min(1).max(1_000_000).describe('Batch size: how many assemblies are made together. One-off costs (CNC programming and setups, a mould tool) are shared across the batch and bought parts get quantity price breaks. Default 1.').optional(),
     show: z.boolean().describe('Also open the Cost and carbon panel in the user\'s view, at the nearest of 1, 10, 100 or 1000. Use it when the user asks what the design costs.').optional(),
   }),
+  drill_hole: z.object({
+    body: z.string().describe('Top-level body to drill (a part inside a body drills that body)'),
+    side: FaceSel.shape.side.describe('Which flat face to drill into, by the world direction its outward normal points'),
+    at: FaceSel.shape.at,
+    point: vec3('Where on that face, world mm (projected onto the face). Omit for the middle of the face.').optional(),
+    size: z.enum(HOLE_SIZES as [string, ...string[]]).describe('A metric screw size (M3 is a clearance hole for an M3 screw), or CUSTOM with diameter for a pin, shaft, cable or bearing hole'),
+    diameter: num('CUSTOM holes: the diameter in mm').optional(),
+    fit: z.enum(['close', 'normal', 'loose', 'tap']).describe('Screw sizes: clearance fit, or tap for a hole to thread. Default normal.').optional(),
+    head: z.enum(['none', 'counterbore', 'countersink']).describe('Screw sizes: a recess for the screw head. Default none.').optional(),
+    depth: num('Blind hole depth in mm. Omit to go right through (to where the drill comes out of the part).').optional(),
+  }),
+  round_edges: z.object({
+    id: z.string().describe('Top-level body'),
+    which: z.enum(['all', 'top', 'bottom', 'upright', 'outside']).describe('all: every straight edge; top/bottom: edges around faces that face up/down in the world; upright: vertical edges (a box\'s corners); outside: convex edges only, leaving inside corners sharp'),
+    size: num('Round: radius in mm. Bevel: how far it cuts across each face.'),
+    kind: z.enum(['round', 'chamfer']).describe('round (default) or chamfer (a flat bevel)').optional(),
+    clear: z.boolean().describe('Remove every rounded or bevelled edge from the body first').optional(),
+  }),
+  connect_parts: z.object({
+    mover: z.string().describe('Top-level body to move: a gear, pulley, wheel, pin or anything with a bore or shaft'),
+    target: z.string().describe('Top-level body it connects to: a motor (its shaft), a part with a hole, or another gear'),
+    fit: z.enum(['grip', 'free', 'keep']).describe('grip (default): size the bore to the shaft so they turn together; free: leave a 0.3 mm gap so it turns or slides on the shaft; keep: change no sizes').optional(),
+  }),
+  align_bodies: z.object({
+    reference: z.string().describe('Top-level body to line up with; it does not move'),
+    ids: z.array(z.string()).min(1).describe('Top-level bodies to move'),
+    x: z.enum(['min', 'centre', 'max', 'after', 'before']).describe('Along X: min/max put those sides flush, centre lines up the middles, after/before puts it just past the reference\'s +X/−X side, touching').optional(),
+    y: z.enum(['min', 'centre', 'max', 'after', 'before']).describe('Along Y, the same way').optional(),
+    z: z.enum(['min', 'centre', 'max', 'after', 'before']).describe('Along Z: after stacks it on top, before puts it underneath').optional(),
+  }),
+  add_meshing_gear: z.object({
+    gear: z.string().describe('A spur gear body in the design'),
+    teeth: z.number().int().min(6).max(300).describe('Teeth on the new gear; same module and face width, so they mesh'),
+    side: z.enum(['+x', '-x', '+y', '-y', '+z', '-z']).describe('Which way from the gear to put it. Default: away from the rest of the design.').optional(),
+  }),
   run_mechanism: z.object({
     drives: z.array(z.object({
       id: z.string().describe('Body id of a motor, stepper, servo or fan from the component catalogue'),
@@ -243,6 +287,11 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   capture_view: 'Renders the current design from a standard view and returns the image. Call it after building or changing geometry to check visually that it matches the intent, and whenever the user asks you to look at or review the design.',
   select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
+  drill_hole: 'Drills a hole into a flat face of a body and cuts it in one step: a clearance, tapped, counterbored or countersunk hole for a metric screw, or a plain hole of any diameter. Goes right through to where it comes out of the part unless a depth is given, and the hole is square to the face. A body that is already a Cut gets the hole added to it (its id stays); a plain part becomes a Cut with a new id, which is returned. Prefer this to creating a hole part and combining it by hand.',
+  round_edges: 'Rounds (fillets) or bevels (chamfers) straight edges of a body by a rule: all of them, the top or bottom ones, the upright ones, or only the outside ones. A plain box or cylinder with every edge rounded uses its own setting, which also rounds the corners. The rounds follow the body when its sizes change. Returns how many edges were changed. Round edges after cutting holes and pockets, so the pocket edges are rounded too, or before, to round only the outside.',
+  connect_parts: 'Connects one body to another by their round features, as a person would assemble them: a gear or pulley onto a motor shaft (the bore resized to grip the shaft, or to turn freely on it), a pin or shaft into a hole, or two gears of the same module set at the right centre distance with a tooth in a gap so they mesh. The mover is turned and moved onto the target\'s axis. Returns what it connected and any warning (a bore too small, a short shaft). Run mode then turns what a motor drives.',
+  align_bodies: 'Lines bodies up with a reference body by their bounding boxes: centred inside it (x and y centre), flush on a side, stacked on top (z after, with x and y centre), or put beside it. Use it to centre one object within another or line parts up before joining them.',
+  add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
   mount_component: 'Fastens a library component (motor, servo, bearing, fan, board, extrusion) to a flat face of a plate the way it would really be fixed: places it square on the face, measures the plate thickness, cuts the clearance holes, openings, cut-outs and bearing pockets into the plate, picks stock screw lengths for the plate and the thread depth (counterboring when the plate is too thick), and adds the screws, washers, nuts and standoffs as bodies. Returns the plate\'s id afterwards (a plain plate becomes a cut body with a new id), the fasteners, what was cut, warnings (holes off the edge, a plate thinner than a bearing) and suggestions that fit it (gearboxes, couplings, gear stages) to apply with change_component. Prefer this to placing a component and cutting holes by hand.',
   check_manufacturing: 'Checks bodies for problems with the way each will be made: FDM 3D printing, CNC machining or injection moulding (plastics default to printing, everything else to machining; library components and fasteners are not checked). Finds walls thinner than the process allows (and, for moulding, too thick), holes deeper than a drill or a mould\'s core pin reaches, sharp inside corners a round milling cutter cannot make, faces a 3-axis mill or a mould cannot reach (undercuts, closed cavities), walls with no draft for moulding, overhangs that need support when printing, and parts too big for a printer. Returns per body a summary, the thinnest wall, machining setups or print support area, and issues with an id, severity, explanation and, where Kerf can make the change, a fix (shrink a cutting tool, move a hole, round corners, shorten a hole, turn the part for printing or the mould). Can set the process and direction first, and apply fixes by issue id. The same checks run live in the app.',
@@ -537,6 +586,75 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           loads: loads.map((l) => ({ ...describeFace(l.face, W), force_N: l.force })),
           resolution: store.doc.sim!.resolution,
         });
+      }
+
+      case 'drill_hole': {
+        const doc = store.doc;
+        const on = topLevelOf(doc, input.body);
+        const solid = engine.localSolid(doc, on);
+        if (!solid) throw new Error(`${getNode(doc, on).name} has no geometry`);
+        const W = worldMatrix(doc, on);
+        const face = describeFace(faceBySide(planarFaces(solid), W, input.side as Side, input.at), W);
+        let point = face.center;
+        if (input.point) {
+          const [px, py, pz] = input.point as Vec3;
+          const [nx, ny, nz] = face.normal;
+          const k = (px - face.center[0]) * nx + (py - face.center[1]) * ny + (pz - face.center[2]) * nz;
+          point = [px - k * nx, py - k * ny, pz - k * nz];
+        }
+        const res = store.apply(`Drill a hole in ${getNode(doc, on).name}`, (d) => drillHole(d, engine, {
+          body: on, point, normal: face.normal, size: input.size, diameter: input.diameter,
+          fit: input.fit, head: input.head, depth: input.depth ?? 'through',
+        }));
+        return ok(res.message, { id: res.body, body_id: res.body, hole_id: res.hole, depth_mm: r(res.depth, 3), at: point.map((v) => r(v, 3)), body: describeNode(store.doc, engine, res.body, true) });
+      }
+
+      case 'round_edges': {
+        const id = topLevelOf(store.doc, input.id);
+        const msg = store.apply(`${(input.kind ?? 'round') === 'round' ? 'Round' : 'Bevel'} edges of ${getNode(store.doc, id).name}`, (d) => {
+          if (input.clear) {
+            delete d.nodes[id].edges;
+            const n = d.nodes[id];
+            if (n.kind === 'part') n.params = { ...n.params, ...(n.params.edge_radius ? { edge_radius: 0 } : {}), ...(n.params.chamfer ? { chamfer: 0 } : {}) };
+          }
+          return roundEdges(d, engine, id, input.which, input.kind ?? 'round', input.size);
+        });
+        const err = errorOf(store.doc, engine, id);
+        if (err) {
+          store.undo();
+          throw new Error(`${err} Try a smaller size.`);
+        }
+        return ok(msg, { id, body: describeNode(store.doc, engine, id, true) });
+      }
+
+      case 'connect_parts': {
+        const doc = store.doc;
+        const mover = topLevelOf(doc, input.mover), target = topLevelOf(doc, input.target);
+        const res = store.apply(`Connect ${getNode(doc, mover).name}`, (d) => autoConnect(d, mover, target, input.fit ?? 'grip'));
+        return ok(res.message, { ...res, mover: describeNode(store.doc, engine, mover, true) });
+      }
+
+      case 'align_bodies': {
+        const doc = store.doc;
+        const ref = topLevelOf(doc, input.reference);
+        const ids = (input.ids as string[]).map((i) => topLevelOf(doc, i));
+        const moves = (['x', 'y', 'z'] as const).flatMap((a, axis) => (input[a] ? [{ axis, how: input[a] as AlignHow }] : []));
+        if (!moves.length) throw new Error('Say how to line them up along at least one of x, y and z.');
+        const boxes = new Map<string, AlignBox>();
+        for (const id of [ref, ...ids]) {
+          const b = worldBox(doc, engine, id);
+          if (b) boxes.set(id, { min: b.min, max: b.max });
+        }
+        const moved = store.apply('Align', (d) => alignBodies(d, boxes, ref, ids, moves));
+        return ok(`Lined ${moved} bod${moved === 1 ? 'y' : 'ies'} up with ${getNode(doc, ref).name}.`, { moved: ids.map((id) => describeNode(store.doc, engine, id, true)) });
+      }
+
+      case 'add_meshing_gear': {
+        const doc = store.doc;
+        const gear = topLevelOf(doc, input.gear);
+        const sideVec: Record<string, Vec3> = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
+        const res = store.apply('Add a meshing gear', (d) => addMeshingGear(d, gear, input.teeth, { side: input.side ? sideVec[input.side] : undefined }));
+        return ok(res.result.message, { id: res.id, ...res.result, gear: describeNode(store.doc, engine, res.id, true) });
       }
 
       case 'run_mechanism': {
