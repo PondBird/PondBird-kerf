@@ -5,6 +5,7 @@
  */
 import type { ModelTier } from './ai/types';
 import { toast } from './ui/dom';
+import type { Db } from './designs';
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
@@ -126,5 +127,25 @@ export async function saveToViewer(filename: string, data: Blob | Uint8Array | s
     else if (code === 'too_large') toast('The file is too large to save here.', 'error');
     else toast('The file could not be saved here.', 'error');
     return false;
+  }
+}
+
+interface UserCapability {
+  id(): Promise<string | null>;
+}
+
+/**
+ * The viewer's own private space for designs: their Claude account is their
+ * Kerf account. Null outside Claude, when they are signed out, or when this
+ * view does not offer storage.
+ */
+export async function getUserSpace(): Promise<{ db: Db; userId: string } | null> {
+  const [db, user] = await Promise.all([capability<Db>('db'), capability<UserCapability>('user')]);
+  if (!db || !user) return null;
+  try {
+    const userId = await user.id();
+    return userId ? { db, userId } : null;
+  } catch {
+    return null;
   }
 }

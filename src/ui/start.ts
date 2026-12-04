@@ -2,6 +2,7 @@ import type { App } from '../app';
 import { TEMPLATES } from '../templates';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
+import { openDesigns, whereSaved } from './designs-dialog';
 
 /** The four ideas a new user needs, shared by the start screen and Help. */
 export function quickGuide(): HTMLElement {
@@ -15,8 +16,9 @@ export function quickGuide(): HTMLElement {
 }
 
 /**
- * Where a design starts: blank, a template, or a file. Shown on the first visit
- * and from File, New design.
+ * Where a design starts: blank, a template, a file, or one saved before. Shown
+ * on the first visit and from File, New design. A new design never replaces
+ * the one on screen: that one stays in My designs.
  */
 export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
   const close = () => dlg.close();
@@ -29,6 +31,16 @@ export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
       h('span', { class: 'start-icon' }, svgIcon(ICONS[icon], 22)),
       h('span', { class: 'start-text' }, h('strong', {}, title), h('span', {}, text)));
 
+  // shown once there are designs saved before
+  const mine = card('designs', 'My designs', 'Carry on with a design you saved before.', choose(() => openDesigns(app)), 'mine');
+  mine.hidden = true;
+  void app.listDesigns().then((list) => {
+    const others = list.filter((m) => m.id !== app.designId).length;
+    if (!others) return;
+    mine.hidden = false;
+    (mine.querySelector('.start-text span') as HTMLElement).textContent = `Carry on with one of ${others === 1 ? 'the design' : `the ${others} designs`} you saved before.`;
+  }, () => undefined);
+
   const dlg = h('dialog', { class: 'dialog start', 'aria-labelledby': 'start-title', onclose: () => dlg.remove() },
     h('div', { class: 'dialog-head' },
       h('h2', { id: 'start-title' }, opts.firstVisit ? 'Welcome to Kerf' : 'Start a design'),
@@ -36,14 +48,15 @@ export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
     h('div', { class: 'start-body' },
       h('section', { class: 'start-choices', 'aria-label': 'Ways to start' },
         h('h3', {}, 'Start from'),
-        card('blank', 'Blank design', 'An empty workspace.', choose(() => app.startDesign(null)), 'blank'),
-        TEMPLATES.map((t) => card(t.icon, t.name, t.summary, choose(() => app.startDesign(t.build())))),
+        mine,
+        card('blank', 'Blank design', 'An empty workspace.', choose(() => app.newDesign(null)), 'blank'),
+        TEMPLATES.map((t) => card(t.icon, t.name, t.summary, choose(() => app.newDesign(t.build())))),
         card('folder', 'Open a file', 'A design file saved from Kerf.', choose(() => app.open()))),
       h('section', { class: 'start-guide', 'aria-label': 'How Kerf works' },
         h('h3', {}, 'How it works'),
         quickGuide(),
-        h('p', { class: 'muted small' }, 'Designs save automatically in this browser. Use File, Save to file to keep a copy. Press ? at any time for help.'))));
+        h('p', { class: 'muted small' }, `${whereSaved(app)} Press ? at any time for help.`))));
   document.body.append(dlg);
   dlg.showModal();
-  (dlg.querySelector('.start-card') as HTMLElement | null)?.focus();
+  (dlg.querySelector('.start-card:not([hidden])') as HTMLElement | null)?.focus();
 }

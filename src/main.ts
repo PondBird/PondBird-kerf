@@ -15,6 +15,7 @@ import { createAssistant } from './ui/assistant';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
 import { openHelp } from './ui/help';
+import { openDesigns } from './ui/designs-dialog';
 import { BACKEND } from '@backend';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
@@ -43,6 +44,8 @@ async function start() {
   const fileBtn = h('button', { class: 'top-btn', type: 'button' }, 'File', svgIcon(ICONS.chevron, 14));
   menuButton(fileBtn, () => [
     { label: 'New design or template…', action: () => openStart(app) },
+    { label: 'My designs…', action: () => openDesigns(app) },
+    'sep',
     { label: 'Open file…', hint: 'Ctrl+O', action: () => app.open() },
     { label: 'Save to file', hint: 'Ctrl+S', action: () => app.save() },
     'sep',
@@ -51,6 +54,9 @@ async function start() {
     { label: 'Export OBJ', action: () => app.exportAs('obj') },
     { label: 'Export GLB', hint: 'web, AR', action: () => app.exportAs('glb') },
   ]);
+  // whether the design is saved; it opens My designs
+  const saveText = h('span', { class: 'save-text' });
+  const saveBadge = h('button', { class: 'save-badge', type: 'button', onclick: () => openDesigns(app) }, svgIcon(ICONS.cloud, 15), saveText);
   const undoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.undo() }, svgIcon(ICONS.undo, 18));
   const redoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.redo() }, svgIcon(ICONS.redo, 18));
   const MODE_TAB = { design: ['box', 'Design'], run: ['motor', 'Run'], simulate: ['stress', 'Simulate'] } as const;
@@ -67,7 +73,7 @@ async function start() {
     __ARTIFACT__
       ? h('span', { class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf')
       : h('a', { class: 'brand', href: '../', title: 'Kerf home page' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), 'Kerf'),
-    h('div', { class: 'doc' }, docName, fileBtn),
+    h('div', { class: 'doc' }, docName, fileBtn, saveBadge),
     h('div', { class: 'top-history' }, undoBtn, redoBtn),
     h('nav', { class: 'mode-tabs', role: 'tablist', 'aria-label': 'Workspace' }, modeTabs),
     h('div', { class: 'top-right' }, assistantToggle, helpBtn, settingsBtn));
@@ -159,6 +165,7 @@ async function start() {
     undoBtn.setAttribute('aria-label', undoBtn.title);
     redoBtn.title = app.store.canRedo ? `Redo ${app.store.redoLabel} (Ctrl+Shift+Z)` : 'Nothing to redo';
     redoBtn.setAttribute('aria-label', redoBtn.title);
+    renderSave();
     for (const t of modeTabs) t.setAttribute('aria-selected', String(t.dataset.mode === app.mode));
     const isSim = app.mode === 'simulate';
     const isRun = app.mode === 'run';
@@ -193,6 +200,22 @@ async function start() {
     }
     costPanel.render();
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
+  }
+  function renderSave() {
+    const { state, where, message } = app.saveInfo;
+    const place = where === 'claude' ? 'your Claude account' : 'this browser';
+    const [text, title] = {
+      saved: ['Saved', `Saved to ${place}. Click to see all your designs.`],
+      pending: ['Saving…', `Saving to ${place} in a moment.`],
+      saving: ['Saving…', `Saving to ${place}.`],
+      connecting: ['Loading…', 'Loading your designs from your Claude account.'],
+      failed: ['Not saved', `${message} Click to see your designs.`],
+      off: ['Not saved', message],
+    }[state];
+    saveBadge.className = `save-badge ${state}`;
+    saveText.textContent = text;
+    saveBadge.title = title;
+    saveBadge.setAttribute('aria-label', `${text}. ${title}`);
   }
   function simHint() {
     const sim = app.store.doc.sim;
@@ -284,18 +307,24 @@ async function start() {
   });
 
   window.addEventListener('beforeunload', () => app.cancelSim());
-  // Links from the home page can name a template: app/?template=shelf-bracket.
-  // Otherwise a first visit gets the welcome screen and later visits reopen the autosaved design.
+  // Links from the home page can name a template: app/?template=shelf-bracket. It opens as a
+  // new design; the one that was open stays in My designs. Otherwise a first visit gets the
+  // welcome screen and later visits reopen the design that was open last.
   // (Inside Claude the page address belongs to the viewer, so it is left alone.)
   const wanted = __ARTIFACT__ ? undefined : TEMPLATES.find((t) => t.id === new URLSearchParams(location.search).get('template'));
   if (wanted) history.replaceState(null, '', location.pathname + location.hash);
-  if (wanted) {
+  void app.ready.then(async () => {
+    if (wanted) {
+      storage.set('kerf.seen', '1');
+      await app.newDesign(wanted.build());
+      return;
+    }
+    if (app.store.doc.order.length || storage.get('kerf.seen')) return;
+    // inside Claude this browser may forget; designs in the account say they have been here
+    if (__ARTIFACT__ && (await app.listDesigns().catch(() => [])).length) return;
     storage.set('kerf.seen', '1');
-    app.startDesign(wanted.build());
-  } else if (!app.store.doc.order.length && !storage.get('kerf.seen')) {
-    storage.set('kerf.seen', '1');
-    openStart(app, { firstVisit: true });
-  }
+    if (!document.querySelector('dialog[open]')) openStart(app, { firstVisit: true });
+  });
   (window as unknown as { kerf: App }).kerf = app;
 }
 

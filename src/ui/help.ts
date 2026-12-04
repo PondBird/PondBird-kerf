@@ -33,6 +33,9 @@ const KEYS: [string, string][] = [
 ];
 
 const TIPS: [string, string][] = [
+  ['Saving', __ARTIFACT__
+    ? 'Kerf saves each design to your Claude account as you work, private to you, so it is there whenever you open Kerf in Claude on any device. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list.'
+    : 'Kerf saves each design in this browser as you work. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To move a design to another computer, use File, Save to file.'],
   ['Cutting', 'Select the body you want to keep first, then shift-click the parts to cut away, and choose Cut. Holes and slots stay editable inside the result.'],
   ['Push/pull', 'Press P, then drag a flat face. The ends of boxes, cylinders, slots, gears and holes change that part\'s size and the opposite face stays put. Any other flat face grows a new extrusion, or cuts a pocket if you push it in. Hold Alt to always extrude, Shift for 0.1 mm steps.'],
   ['Components', 'Components in the toolbar adds motors, steppers, servos, bearings, screws, nuts, T-slot extrusion, boards, fans and batteries at their datasheet sizes. With a body selected, the component goes on top of it. Its parts stay editable in the Parts list.'],

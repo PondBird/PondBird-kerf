@@ -18,13 +18,13 @@ import { QUANTITIES, costCsv, estimateCost, type CostReport } from './core/cost'
 import { Viewport, type RoutePoint } from './viewport/viewport';
 import { createBackend } from '@backend';
 import type { AssistantBackend } from './ai/types';
-import { saveToViewer } from './claude';
+import { getUserSpace, saveToViewer } from './claude';
+import { BrowserDesigns, ClaudeDesigns, newDesignId, type DesignMeta, type DesignStore } from './designs';
 import { loadSettings, saveSettings, type Settings } from './settings';
 import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
 import { toast } from './ui/dom';
 import { storage } from './storage';
-import { confirmDialog } from './ui/confirm';
 
 export type Mode = 'design' | 'run' | 'simulate';
 
@@ -48,18 +48,17 @@ interface SimState {
   deformed: boolean;
 }
 
-const AUTOSAVE_KEY = 'kerf.autosave';
-
-function loadAutosave(): Doc | null {
-  try {
-    const raw = storage.get(AUTOSAVE_KEY);
-    if (!raw) return null;
-    const doc = JSON.parse(raw) as Doc;
-    return doc && doc.version === 1 && doc.nodes && doc.order ? doc : null;
-  } catch {
-    return null;
-  }
+/** How the open design is kept, for the indicator in the top bar. */
+export interface SaveInfo {
+  state: 'saved' | 'saving' | 'pending' | 'failed' | 'off' | 'connecting';
+  /** Where designs are kept: this browser, or the viewer's Claude account. */
+  where: 'browser' | 'claude';
+  /** What went wrong, for 'failed' and 'off'. */
+  message: string;
 }
+
+/** Saves this long after the last change, and at once when the page is hidden or closed. */
+const SAVE_DELAY = 400;
 
 export class App {
   readonly store: Store;
@@ -92,10 +91,38 @@ export class App {
   costOpen = storage.get('kerf.cost') === 'open';
   private costMemo: { doc: Doc; q: number; dfm: boolean; evaluated: EvalResult | null; report: CostReport } | null = null;
   private listeners = new Set<() => void>();
+  /** Where designs are saved: this browser, or (inside Claude) the viewer's Claude account. */
+  designs: DesignStore;
+  private local = new BrowserDesigns();
+  /** The open design's id in the list. */
+  designId: string;
+  saveInfo: SaveInfo;
+  /** The document as last saved; anything else on screen is waiting to be saved. */
+  private savedDoc: Doc | null;
+  /** Whether the open design is in the list yet. A blank design joins it once something is added. */
+  private listed = false;
   private saveTimer = 0;
+  private saving: Promise<void> | null = null;
+  /** Resolves once the list of designs is known (inside Claude, after the viewer's account answers). */
+  ready: Promise<void> = Promise.resolve();
 
   constructor() {
-    this.store = new Store(loadAutosave() ?? createDoc());
+    this.designs = this.local;
+    // inside Claude the list comes from the viewer's account, once it answers
+    const last = __ARTIFACT__ ? null : this.local.current();
+    const doc = last ? this.local.loadNow(last) : null;
+    this.designId = doc ? last! : newDesignId();
+    this.listed = !!doc;
+    this.store = new Store(doc ?? createDoc());
+    this.savedDoc = this.store.doc;
+    this.saveInfo = {
+      state: __ARTIFACT__ ? 'connecting' : this.local.works ? 'saved' : 'off',
+      where: 'browser',
+      message: this.local.works ? '' : 'This browser is not letting Kerf store anything (private browsing, or storage switched off), so designs are lost when the page closes. Use File, Save to file to keep a copy.',
+    };
+    if (!__ARTIFACT__) this.local.watch((id) => this.changedElsewhere(id));
+    window.addEventListener('pagehide', () => void this.flushSave());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this.flushSave(); });
     this.assistant = createBackend(
       {
         store: this.store,
@@ -139,6 +166,7 @@ export class App {
     this.evaluate();
     this.viewport.fitAll();
     this.scheduleDfm();
+    if (__ARTIFACT__) this.ready = this.connectAccount();
   }
 
   onChange(fn: () => void) {
@@ -166,12 +194,178 @@ export class App {
     }
   }
 
+  // ------------------------------------------------------------------ saving
+
+  /** Changed since the last save, and worth keeping: a blank design is not added to the list. */
+  private get unsaved(): boolean {
+    return this.store.doc !== this.savedDoc && (this.listed || this.store.doc.order.length > 0);
+  }
+
   private scheduleSave() {
+    if (!this.unsaved) return;
     clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => {
-      // if storage is full or blocked, the design still lives in memory
-      storage.set(AUTOSAVE_KEY, JSON.stringify(this.store.doc));
-    }, 500);
+    if (this.saveInfo.state !== 'off' && this.saveInfo.state !== 'connecting') this.setSave('pending');
+    this.saveTimer = window.setTimeout(() => void this.flushSave(), SAVE_DELAY);
+  }
+
+  private setSave(state: SaveInfo['state'], message = '') {
+    if (this.saveInfo.state === state && this.saveInfo.message === message && this.saveInfo.where === this.designs.where) return;
+    this.saveInfo = { state, where: this.designs.where, message };
+    this.emit();
+  }
+
+  /** Saves the open design now if it changed. Inside Claude it also keeps a copy in this browser while the save is under way. */
+  flushSave(): Promise<void> {
+    clearTimeout(this.saveTimer);
+    // while the account is connecting, what changes is saved as soon as it answers
+    if (this.saveInfo.state === 'off' || this.saveInfo.state === 'connecting') return Promise.resolve();
+    if (!this.unsaved) {
+      if (this.saveInfo.state === 'pending') this.setSave('saved');
+      return this.saving ?? Promise.resolve();
+    }
+    const doc = this.store.doc;
+    const id = this.designId;
+    const store = this.designs;
+    if (store === this.local) {
+      // synchronous, so it finishes even while the page is closing
+      try {
+        this.local.saveNow(id, doc);
+        this.local.setCurrent(id);
+        this.savedDoc = doc;
+        this.listed = true;
+        this.setSave('saved');
+      } catch (e) {
+        this.setSave('failed', e instanceof Error ? e.message : String(e));
+      }
+      return Promise.resolve();
+    }
+    this.setSave('saving');
+    const run = (async () => {
+      if (this.saving) await this.saving.catch(() => undefined);
+      try {
+        await store.save(id, doc);
+        if (id === this.designId) {
+          this.savedDoc = doc;
+          this.listed = true;
+          this.setSave(this.store.doc === doc ? 'saved' : 'pending');
+        }
+      } catch (e) {
+        if (id === this.designId) this.setSave('failed', e instanceof Error ? e.message : String(e));
+      }
+    })();
+    this.saving = run;
+    void run.finally(() => { if (this.saving === run) this.saving = null; });
+    return run;
+  }
+
+  /** Inside Claude: the viewer's Claude account holds their designs, so they follow them to any device. */
+  private async connectAccount(): Promise<void> {
+    const blank = this.store.doc;
+    const space = await getUserSpace();
+    // nothing was done while waiting: open the design they had open last, or the latest
+    const reopen = async (store: DesignStore, list: DesignMeta[]) => {
+      if (this.store.doc !== blank) return;
+      const want = list.find((m) => m.id === store.current()) ?? list[0];
+      const doc = want ? await store.load(want.id).catch(() => null) : null;
+      if (!doc || this.store.doc !== blank) return;
+      this.designId = want!.id;
+      this.listed = true;
+      this.savedDoc = doc;
+      this.loadDoc(doc);
+    };
+    if (!space) {
+      // signed out, or this view has no storage: this browser, if it will keep anything
+      this.saveInfo = this.local.works
+        ? { state: 'saved', where: 'browser', message: '' }
+        : { state: 'off', where: 'browser', message: 'Designs cannot be saved in this view. Open Kerf in Claude in a web browser while signed in, or use File, Save to file to keep a copy.' };
+      if (this.local.works) await reopen(this.local, await this.local.list());
+      this.emit();
+      this.scheduleSave();
+      return;
+    }
+    const cloud = new ClaudeDesigns(space.db, space.userId);
+    let list: DesignMeta[];
+    try {
+      list = await cloud.list();
+    } catch {
+      this.designs = cloud;
+      this.saveInfo = { state: 'failed', where: 'claude', message: 'Your saved designs could not be loaded just now. Reload the page to try again; until then, changes are not saved.' };
+      this.emit();
+      return;
+    }
+    this.designs = cloud;
+    cloud.watch((id) => this.changedElsewhere(id));
+    await reopen(cloud, list);
+    cloud.setCurrent(this.designId);
+    this.saveInfo = { state: 'saved', where: 'claude', message: '' };
+    this.emit();
+    // anything done while the account was answering
+    this.scheduleSave();
+  }
+
+  /** Another tab or device saved a design. If it is the open one and nothing here is waiting to be saved, show their version. */
+  private async changedElsewhere(id: string) {
+    if (id !== this.designId || this.store.doc !== this.savedDoc) return;
+    const doc = await this.designs.load(id).catch(() => null);
+    if (!doc || id !== this.designId || this.store.doc !== this.savedDoc) return;
+    this.savedDoc = doc;
+    const keep = this.store.selection.filter((s) => doc.nodes[s]);
+    this.resetResults();
+    this.store.load(doc);
+    this.store.select(keep);
+    toast('This design was changed in another window, so it now shows those changes.');
+  }
+
+  listDesigns(): Promise<DesignMeta[]> {
+    return this.designs.list();
+  }
+
+  /** Opens a new design, leaving the one on screen saved in the list. Templates, files and blank designs all start this way. */
+  async newDesign(doc: Doc | null, opts: { quiet?: boolean } = {}) {
+    const leaving = this.hasWork ? this.store.doc.name : null;
+    await this.flushSave();
+    this.setMode('design');
+    this.designId = newDesignId();
+    this.listed = false;
+    const next = doc ?? createDoc();
+    // a template or file is saved straight away; a blank design once something is added
+    this.savedDoc = doc ? null : next;
+    this.loadDoc(next);
+    this.designs.setCurrent(this.designId);
+    if (doc) void this.flushSave();
+    else if (this.saveInfo.state === 'pending' || this.saveInfo.state === 'failed') this.setSave('saved');
+    if (leaving && !opts.quiet && this.saveInfo.state !== 'off') toast(`"${leaving}" is saved. Find it again in File, My designs.`);
+  }
+
+  async openDesign(id: string): Promise<boolean> {
+    if (id === this.designId) return true;
+    await this.flushSave();
+    const doc = await this.designs.load(id).catch(() => null);
+    if (!doc) {
+      toast('That design could not be opened. It may have been deleted in another window.', 'error');
+      return false;
+    }
+    this.setMode('design');
+    this.designId = id;
+    this.listed = true;
+    this.savedDoc = doc;
+    this.loadDoc(doc);
+    this.designs.setCurrent(id);
+    this.setSave('saved');
+    return true;
+  }
+
+  async deleteDesign(id: string) {
+    await this.designs.remove(id);
+    if (id === this.designId) {
+      this.designId = newDesignId();
+      this.listed = false;
+      const blank = createDoc();
+      this.savedDoc = blank;
+      this.loadDoc(blank);
+      this.designs.setCurrent(this.designId);
+      this.setSave('saved');
+    }
   }
 
   /** Returns false if the browser would not store them (they still apply for this visit). */
@@ -876,8 +1070,8 @@ export class App {
         const data = JSON.parse(await file.text());
         const doc = data?.format === 'kerf' ? data.doc : data;
         if (!doc || doc.version !== 1 || typeof doc.nodes !== 'object' || !Array.isArray(doc.order)) throw new Error('bad');
-        this.loadDoc(doc as Doc);
-        toast(`Opened ${doc.name}.`);
+        await this.newDesign(doc as Doc, { quiet: true });
+        toast(`Opened ${doc.name}. It is now in My designs.`);
       } catch {
         toast('That file is not a Kerf design.', 'error');
       }
@@ -885,31 +1079,24 @@ export class App {
     input.click();
   }
 
-  loadDoc(doc: Doc) {
+  private resetResults() {
     this.sim.result = null;
     this.sim.outdated = false;
     this.sim.error = null;
     this.viewport.showResults(null);
+  }
+
+  /** Shows a document in place of the current one. Use newDesign or openDesign, which also keep the list of designs. */
+  private loadDoc(doc: Doc) {
+    this.resetResults();
     this.store.load(doc);
     this.assistant.reset();
     this.viewport.fitAll();
   }
 
-  /** True when there is something on screen that replacing the design would lose. */
+  /** True when there is something on screen. */
   get hasWork(): boolean {
     return Object.keys(this.store.doc.nodes).length > 0;
-  }
-
-  /** Replaces the design with a blank one or a template, asking first if there is work to lose. */
-  async startDesign(doc: Doc | null): Promise<boolean> {
-    if (this.hasWork && !(await confirmDialog({
-      title: 'Replace the current design?',
-      message: `"${this.store.doc.name}" will be replaced. Choose File, Save to file first if you want to keep a copy.`,
-      confirm: 'Replace it',
-    }))) return false;
-    this.setMode('design');
-    this.loadDoc(doc ?? createDoc());
-    return true;
   }
 
   rename(name: string) {
