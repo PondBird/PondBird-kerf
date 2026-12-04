@@ -2,10 +2,11 @@ import { Box3, Vector3 } from 'three';
 import { Store } from './core/store';
 import { GeometryEngine, kernel, type EvalResult } from './core/kernel';
 import {
-  addPart, combine, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
+  addPart, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
+import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, getComponent, insertComponent } from './core/components';
@@ -31,12 +32,13 @@ import { createEdgesTool } from './tools/edges-tool';
 import { createDrillTool } from './tools/drill-tool';
 import { createDrawTool } from './tools/draw-tool';
 import { createConnectTool } from './tools/connect-tool';
+import { createCombineTool } from './tools/combine-tool';
 import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
 import { addMeshingGear, autoConnect, nearSnap, snapDropped } from './core/build';
 import { workPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
-  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool,
+  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool, combine: createCombineTool,
 };
 
 export type Mode = 'design' | 'run' | 'simulate';
@@ -783,8 +785,8 @@ export class App {
   // ------------------------------------------------------------------ building tools
 
   /** Starts a building tool, or stops it when it is already on. */
-  startTool(kind: ToolKind) {
-    if (this.tool?.kind === kind) return this.stopTool();
+  startTool(kind: ToolKind, opts?: Record<string, unknown>) {
+    if (this.tool?.kind === kind && !opts) return this.stopTool();
     if (this.mode !== 'design') this.setMode('design');
     this.stopTool();
     this.cancelRoute();
@@ -800,6 +802,7 @@ export class App {
       };
       this.tools.set(kind, tool);
     }
+    if (opts) Object.assign(tool, opts);
     this.tool = tool;
     this.viewport.setTool(tool);
     tool.refresh?.();
@@ -1156,10 +1159,21 @@ export class App {
         : 'Select two or more bodies (shift-click to add to the selection).');
       return;
     }
+    this.combineBodies(op, sel);
+  }
+
+  /** Joins, cuts or intersects bodies (the first is the one cut from) and says how it went. */
+  combineBodies(op: CombineOp, ids: string[]): string | null {
     const doc = this.store.doc;
-    const label = op === 'union' ? 'Join' : op === 'subtract' ? `Cut ${getNode(doc, sel[0]).name}` : 'Intersect';
-    const id = this.tryApply(label, (d) => combine(d, op, sel[0], sel.slice(1)));
-    if (id) this.store.select([id]);
+    const label = op === 'union' ? 'Join' : op === 'subtract' ? `Cut ${getNode(doc, ids[0]).name}` : 'Intersect';
+    let res: CombineResult | undefined;
+    const id = this.tryApply(label, (d) => { res = combineBodies(d, this.engine, op, ids); return res.id; });
+    if (!id || !res) return null;
+    this.store.select([id]);
+    this.setStatus(res.message);
+    if (res.warning) toast(res.warning, 'info', 9000);
+    else toast(res.message, 'info', 4000);
+    return id;
   }
 
   patternSelected(type: PatternSpec['type']) {

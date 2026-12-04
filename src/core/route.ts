@@ -813,6 +813,18 @@ export function planCable(scene: RouteScene, cable: CableType, a: EndPoint, b: E
     stampBody(f, s, r + gap, isOwn);
   }
   for (const s of scene.swept) stampSwept(f, s, r + GAP.moving);
+  if (min[2] < floor) {
+    // an end down at the floor: room under it to leave, but the cable may not run along under the floor
+    const reach = Math.max(3 * cable.od, r + GAP.part + 2 * h, 6);
+    const low = [a.point, b.point].filter((p) => p[2] < floor + cable.od + GAP.part);
+    for (let c = 0; c < f.size; c++) {
+      const q = f.centre(c);
+      if (q[2] >= floor) continue;
+      if (low.some((p) => Math.hypot(q[0] - p[0], q[1] - p[1]) <= reach)) continue;
+      f.slack[c] = -1e4;
+      f.other[c] = -1e4;
+    }
+  }
 
   const zone = Math.max(30, 3 * cable.od);
   const ends = [a.point, b.point];
@@ -1173,6 +1185,36 @@ function terminalsOf(scene: RouteScene, doc: Doc, id: string): { kind: 'battery'
   }
   void doc;
   return null;
+}
+
+/** A wire Run draws from a battery pack to a motor it powers. */
+export interface RunLink { driver: string; battery: string; plus: boolean; minus: boolean }
+
+/**
+ * The way Run draws the wires from battery packs to the motors they power,
+ * when the design has no routed wires for them: around the parts in between,
+ * as a 22 AWG wire would go. A path is null when no way round was found.
+ */
+export function runWirePaths(doc: Doc, engine: GeometryEngine, links: RunLink[]): { plus: Vec3[] | null; minus: Vec3[] | null }[] {
+  if (!links.length) return [];
+  const scene = routeScene(doc, engine);
+  const cable = cableType(DEFAULT_CABLE);
+  const plan = (a: EndPoint | undefined, b: EndPoint | undefined) => {
+    if (!a || !b) return null;
+    try {
+      return planCable(scene, cable, a, b).path;
+    } catch {
+      return null;
+    }
+  };
+  return links.map((l) => {
+    const bat = terminalsOf(scene, doc, l.battery);
+    const drv = terminalsOf(scene, doc, l.driver);
+    return {
+      plus: l.plus ? plan(bat?.plus, drv?.plus) : null,
+      minus: l.minus ? plan(bat?.minus, drv?.minus) : null,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -9,11 +9,11 @@ import type { PickTool } from '../viewport/viewport';
 import { storage } from '../storage';
 import { h } from '../ui/dom';
 
-export type ToolKind = 'edges' | 'drill' | 'draw' | 'connect';
+export type ToolKind = 'edges' | 'drill' | 'draw' | 'connect' | 'combine';
 
 export interface BuildTool extends PickTool {
   readonly kind: ToolKind;
-  readonly label: string;
+  label: string;
   /** The settings bar shown above the view. */
   readonly bar: HTMLElement;
   /** What to do next, for the status bar. */

@@ -144,7 +144,8 @@ async function start() {
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
   // the settings of the building tool in use (round edges, drill, draw, connect)
-  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', connect: 'connect' } as const;
+  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', connect: 'connect', combine: 'union' } as const;
+  let shownLabel = '';
   const toolHost = h('div', { class: 'tool-bar-slot' });
   const toolTitle = h('strong', {});
   const toolIcon = h('span', { class: 'tool-bar-icon' });
@@ -210,10 +211,12 @@ async function start() {
     if (wp) gridText.textContent = `Grid on ${wp.label}, ${wp.step} mm squares`;
     for (const b of views.querySelectorAll<HTMLButtonElement>('[data-view]')) b.setAttribute('aria-pressed', String(!!wp && b.dataset.view === wp.view));
     toolBar.hidden = !app.tool;
-    if (app.tool && shownTool !== app.tool) {
-      toolIcon.replaceChildren(svgIcon(ICONS[TOOL_ICON[app.tool.kind]], 16));
+    if (app.tool && (shownTool !== app.tool || shownLabel !== app.tool.label)) {
+      const op = app.tool.kind === 'combine' ? (app.tool as { op?: 'union' | 'subtract' | 'intersect' }).op : undefined;
+      toolIcon.replaceChildren(svgIcon(ICONS[op ?? TOOL_ICON[app.tool.kind]], 16));
       toolTitle.textContent = app.tool.label;
       toolHost.replaceChildren(app.tool.bar);
+      shownLabel = app.tool.label;
     }
     shownTool = app.tool;
     if (app.routing) {

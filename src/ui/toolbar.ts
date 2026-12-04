@@ -7,6 +7,7 @@ import { openLibrary } from './library';
 import { openShapes } from './shapes';
 import { openPrint } from './print-dialog';
 import type { ToolKind } from '../tools/tool';
+import { startCombine } from '../tools/combine-tool';
 import type { AlignHow } from '../core/features';
 
 type IconName = keyof typeof ICONS;
@@ -37,7 +38,7 @@ export function createToolbar(app: App) {
     app.viewport.setPushPull(!app.viewport.pushPull);
     update();
   });
-  const toolBtns: Record<ToolKind, HTMLButtonElement> = {
+  const toolBtns: Record<Exclude<ToolKind, 'combine'>, HTMLButtonElement> = {
     draw: tool('draw', 'Draw', 'Draw an outline, rectangle or circle on the ground or a face, then raise it or cut it in (D)', () => app.startTool('draw')),
     drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
     edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (E)', () => app.startTool('edges')),
@@ -79,9 +80,9 @@ export function createToolbar(app: App) {
   const toggleRoute = () => (app.routing ? app.cancelRoute() : app.startRoute());
   const routeBtns = [tool('route', 'Route', routeTitle, toggleRoute), tool('route', 'Wire up', 'Route the wires from a battery to a motor: click the battery, then the motor (W)', toggleRoute)];
   const combineBtns = {
-    union: tool('union', 'Join', 'Join the selected bodies into one', () => app.combineSelected('union')),
-    subtract: tool('subtract', 'Cut', 'Cut the other selected bodies away from the first one', () => app.combineSelected('subtract')),
-    intersect: tool('intersect', 'Intersect', 'Keep only where the selected bodies overlap', () => app.combineSelected('intersect')),
+    union: tool('union', 'Join', 'Join bodies into one solid: select two or more, or select one and click the next (J)', () => startCombine(app, 'union')),
+    subtract: tool('subtract', 'Cut', 'Cut bodies away from the first one: select them, or select one and click the cutters', () => startCombine(app, 'subtract')),
+    intersect: tool('intersect', 'Intersect', 'Keep only where two bodies overlap', () => startCombine(app, 'intersect')),
   };
   const editBtns = {
     duplicate: tool('copy', 'Duplicate', 'Duplicate (Ctrl+D)', () => app.duplicateSelected()),
@@ -138,7 +139,7 @@ export function createToolbar(app: App) {
     playBtn.replaceChildren(svgIcon(ICONS[app.run.playing ? 'pause' : 'play'], 16), app.run.playing ? 'Pause' : 'Play');
     playBtn.title = 'Space';
     const sel = app.store.selection;
-    for (const b of Object.values(combineBtns)) b.disabled = sel.length < 2;
+    for (const [op, b] of Object.entries(combineBtns)) b.setAttribute('aria-pressed', String(app.tool?.kind === 'combine' && (app.tool as { op?: string }).op === op));
     pattern.disabled = sel.length === 0;
     editBtns.duplicate.disabled = sel.length === 0;
     editBtns.del.disabled = sel.length === 0;

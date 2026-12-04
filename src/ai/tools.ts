@@ -5,9 +5,10 @@ import type { GeometryEngine } from '../core/kernel';
 import type { Doc, PatternSpec, ShapeParams, Vec3 } from '../core/types';
 import { SHAPE_TYPES, isGroup } from '../core/types';
 import {
-  addPart, combine, createPattern, deleteNodes, duplicate, getNode, ungroup, updateNode, worldTransform, SHAPE_KEYS,
+  addPart, createPattern, deleteNodes, duplicate, getNode, ungroup, updateNode, worldTransform, SHAPE_KEYS,
 } from '../core/doc';
 import { MATERIALS } from '../core/materials';
+import { combineBodies, type CombineResult } from '../core/join';
 import { clearance, findInterference, massProperties } from '../core/analysis';
 import { HOLE_SIZES } from '../core/holes';
 import { getMaterial } from '../core/materials';
@@ -298,7 +299,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   create_part: 'Adds a new solid part. Use it for every new feature, including cutting tools (holes, pockets, slots) that you will subtract afterwards. Returns the new id and its world bounding box. Shapes are centred on their local origin except extrude and revolve, whose outline coordinates are used as given.',
   add_component: 'Inserts a ready-made component (DC motor, stepper, servo, bearing, screw, nut, washer, T-slot extrusion, Arduino, Raspberry Pi, fan, battery) at its datasheet size, as one combined body whose parts stay editable. The catalogue in your instructions lists the ids, options and where each component\'s origin is. Returns the new body\'s id and world bounding box.',
   update_part: 'Changes an existing part, combined body or pattern: rename, edit dimensions, move or rotate (world coordinates, even for parts inside a group), change material, show or hide, switch a combined body\'s operation, or edit a pattern. Use this instead of deleting and re-creating, so the user keeps a clean history.',
-  combine: 'Joins, cuts or intersects bodies into one combined body. The inputs stay editable inside it. Use subtract to make holes, pockets and slots: target_id is the body being cut, tool_ids are the cutters. All bodies must be at the same level of the tree.',
+  combine: 'Joins, cuts or intersects bodies into one combined body. The inputs stay editable inside it. Use subtract to make holes, pockets and slots: target_id is the body being cut, tool_ids are the cutters. Bodies at different levels of the tree are combined as the whole top-level bodies they belong to. A union closes gaps under 0.5 mm along x, y or z by moving the tools to touch, and the result has a warning when the bodies do not touch (the body is then several separate pieces) or a cutter misses the target.',
   create_pattern: 'Repeats bodies: linear (rows/grids), circular (bolt circles, spokes) or mirror (symmetric features). The result is one body that can be used as a tool in combine. Create the single source feature in its first position before patterning it.',
   duplicate_part: 'Copies a part or group, optionally offset. Prefer create_pattern for regular arrays.',
   delete_parts: 'Deletes parts and everything inside them. Only delete what the user asked for or what you created in this conversation and no longer need.',
@@ -484,15 +485,17 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
 
       case 'combine': {
         const doc = store.doc;
-        const verb = input.operation === 'union' ? 'Joined' : input.operation === 'subtract' ? 'Cut' : 'Intersected';
-        const id = store.apply(`${verb} ${getNode(doc, input.target_id).name}`, (d) => combine(d, input.operation, input.target_id, input.tool_ids, input.name));
+        const verb = input.operation === 'union' ? 'Join' : input.operation === 'subtract' ? 'Cut' : 'Intersect';
+        let res: CombineResult | undefined;
+        const id = store.apply(`${verb} ${getNode(doc, input.target_id).name}`, (d) => {
+          res = combineBodies(d, engine, input.operation, [input.target_id, ...(input.tool_ids ?? [])], input.name);
+          return res.id;
+        });
         const info = describeNode(store.doc, engine, id, true);
         const local = engine.localSolid(store.doc, id);
         if (local) info.volume_mm3 = r(local.volume(), 1);
-        const summary = input.operation === 'subtract'
-          ? `Cut ${names(store.doc, input.tool_ids)} from ${getNode(store.doc, input.target_id).name}`
-          : `${verb} ${names(store.doc, [input.target_id, ...input.tool_ids])}`;
-        return ok(summary, info);
+        if (res!.warning) info.warning = res!.warning;
+        return ok(res!.message, info);
       }
 
       case 'create_pattern': {

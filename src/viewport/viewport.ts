@@ -730,6 +730,12 @@ export class Viewport {
     this.setHover(hit ? (hit.object.userData.id as string) : null);
   }
 
+  /** Lights up a body's outline, as when the pointer is over it; for tools that pick whole bodies. */
+  hoverBody(id: string | null) {
+    this.setHover(id);
+    this.renderer.domElement.style.cursor = this.tool ? (id ? 'pointer' : 'default') : this.renderer.domElement.style.cursor;
+  }
+
   private setHover(id: string | null) {
     if (this.hovered === id) return;
     this.hovered = id;

@@ -6,7 +6,7 @@ import { insertComponent } from '../src/core/components';
 import { TriangleBVH } from '../src/core/bvh';
 import { gearDriveDoc } from '../src/templates';
 import {
-  GAP, cableEnd, cableType, rerouteCable, routeCable, routeIsStale, routeSummary, routedWires,
+  GAP, cableEnd, cableType, rerouteCable, routeCable, routeIsStale, routeSummary, routedWires, runWirePaths,
 } from '../src/core/route';
 import type { Doc, Vec3 } from '../src/core/types';
 
@@ -222,5 +222,34 @@ describe('editing routed cables', () => {
     expect(again.routes).toHaveLength(2);
     for (const x of again.routes) expect(getNode(doc, x.id).route!.cable).toBe('wire-18');
     expect(doc.order.filter((id) => doc.nodes[id].route)).toHaveLength(2);
+  });
+});
+
+describe('wires drawn in Run', () => {
+  it('go around a plate between a fan and its battery instead of through it', () => {
+    const doc = createDoc();
+    // an upright plate, a fan on its front face and a battery behind it
+    const plate = addPart(doc, { shape: 'box', name: 'Plate', params: { width: 80, depth: 4, height: 120 }, position: [0, 0, 60] });
+    const fan = insertComponent(doc, 'cooling-fan', { size: '40' }, { position: [0, -12, 70], rotation: [90, 0, 0] });
+    const cell = insertComponent(doc, 'battery', { type: 'AA' }, { position: [0, 30, 10] });
+    const engine = new GeometryEngine();
+    engine.evaluate(doc);
+    const t0 = performance.now();
+    const [paths] = runWirePaths(doc, engine, [{ driver: fan, battery: cell, plus: true, minus: true }]);
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(4000);
+    const solid = engine.worldSolid(doc, plate)!;
+    const bvh = TriangleBVH.fromSolid(solid);
+    solid.delete();
+    for (const p of [paths.plus, paths.minus]) {
+      expect(p).not.toBeNull();
+      expect(p!.length).toBeGreaterThan(2);
+      // it gets from the front of the plate to the back without passing through it
+      expect(p!.some((q) => bvh.inside(q))).toBe(false);
+      expect(Math.min(...p!.map((q) => bvh.nearest(q)))).toBeGreaterThan(0.5);
+      // nor under the floor the plate stands on, away from the battery's bottom terminal
+      expect(p!.filter((q) => q[2] < -0.01 && Math.hypot(q[0], q[1] - 30) > 12)).toEqual([]);
+    }
+    engine.dispose();
   });
 });

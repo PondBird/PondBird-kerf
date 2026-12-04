@@ -1,13 +1,13 @@
 import {
-  Box3, Color, CubicBezierCurve3, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Material, Matrix4, Mesh,
+  Box3, CatmullRomCurve3, Color, CubicBezierCurve3, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Material, Matrix4, Mesh,
   MeshStandardMaterial, Object3D, TubeGeometry, Vector3,
 } from 'three';
 import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
-import type { Doc } from '../core/types';
+import type { Doc, Vec3 } from '../core/types';
 import type { GeometryEngine } from '../core/kernel';
 import { toBufferGeometry } from '../core/analysis';
 import { fmtAmps, withoutRotors, type Mechanism, type RunState } from '../core/mechanism';
-import { routedWires } from '../core/route';
+import { routedWires, runWirePaths, type RunLink } from '../core/route';
 import { Motion } from '../core/motion';
 
 export interface RunHost {
@@ -45,6 +45,9 @@ export class RunView {
    */
   driver: ((simDt: number) => void) | null = null;
   private rate = 1;
+  /** Wires from battery packs to motors, routed around the parts in between, for the design as it was routed. */
+  private wirePaths: { key: string; paths: { plus: Vec3[] | null; minus: Vec3[] | null }[] } | null = null;
+  private wireJob = 0;
   playing = true;
   active = false;
 
@@ -87,6 +90,7 @@ export class RunView {
     this.disposeParts();
     this.clearGroup(this.wires);
     this.clearGroup(this.labels);
+    this.wireJob++;
     this.mech = null;
     this.state = null;
     this.motion = null;
@@ -255,11 +259,22 @@ export class RunView {
     }
   }
 
+  /** A wire as an arc between two points: for short links between cells, and when no way round the parts was found. */
   private wire(a: Vector3, b: Vector3, color: Color, radius: number) {
     const dist = a.distanceTo(b);
     const lift = new Vector3(0, 0, Math.min(60, Math.max(4, dist * 0.35)));
     const curve = new CubicBezierCurve3(a, a.clone().add(lift), b.clone().add(lift), b);
-    const mesh = new Mesh(new TubeGeometry(curve, 48, radius, 8, false), new MeshStandardMaterial({ color, roughness: 0.5, metalness: 0 }));
+    this.tube(new TubeGeometry(curve, 48, radius, 8, false), color);
+  }
+
+  /** A wire along a routed path. */
+  private wireAlong(path: Vec3[], color: Color, radius: number) {
+    const curve = new CatmullRomCurve3(path.map((p) => new Vector3(p[0], p[1], p[2])), false, 'centripetal');
+    this.tube(new TubeGeometry(curve, Math.min(600, Math.max(24, path.length * 2)), radius, 8, false), color);
+  }
+
+  private tube(geometry: TubeGeometry, color: Color) {
+    const mesh = new Mesh(geometry, new MeshStandardMaterial({ color, roughness: 0.5, metalness: 0 }));
     mesh.castShadow = true;
     this.wires.add(mesh);
   }
@@ -270,15 +285,15 @@ export class RunView {
     const s = this.state!;
     const used = new Set<number>();
     const r = 0.7;
+    // wires that were routed are already in the design; the rest are drawn here, around the parts
+    const links: (RunLink & { d: Mechanism['drivers'][number]; pack: Mechanism['packs'][number] })[] = [];
     for (const d of m.drivers) {
       const st = s.drivers.get(d.id);
       if (st?.pack === null || st?.pack === undefined) continue;
       const p = m.packs[st.pack];
       used.add(p.index);
-      // wires that were routed are already in the design
       const routed = routedWires(this.host.doc(), d.id, p.batteries);
-      if (!routed.plus) this.wire(p.plus, d.terminals[0], WIRE_RED, r);
-      if (!routed.minus) this.wire(p.minus, d.terminals[1], WIRE_BLACK, r);
+      if (!routed.plus || !routed.minus) links.push({ driver: d.id, battery: p.batteries[0], plus: !routed.plus, minus: !routed.minus, d, pack: p });
     }
     for (const pi of used) {
       const ids = m.packs[pi].batteries;
@@ -288,6 +303,33 @@ export class RunView {
         this.wire(a.terminals[0], b.terminals[1], WIRE_LINK, r * 0.8);
       }
     }
+    if (!links.length) return;
+    const doc = this.host.doc();
+    const key = JSON.stringify([links.map((l) => [l.driver, l.battery, l.plus, l.minus]), doc.order, doc.nodes]);
+    if (this.wirePaths?.key === key) {
+      links.forEach((l, i) => {
+        const p = this.wirePaths!.paths[i];
+        if (l.plus) { if (p?.plus) this.wireAlong(p.plus, WIRE_RED, r); else this.wire(l.pack.plus, l.d.terminals[0], WIRE_RED, r); }
+        if (l.minus) { if (p?.minus) this.wireAlong(p.minus, WIRE_BLACK, r); else this.wire(l.pack.minus, l.d.terminals[1], WIRE_BLACK, r); }
+      });
+      return;
+    }
+    // finding a way round the parts takes a moment: draw the rest first
+    const job = ++this.wireJob;
+    setTimeout(() => {
+      if (job !== this.wireJob || !this.active || this.mech !== m) return;
+      let paths: { plus: Vec3[] | null; minus: Vec3[] | null }[];
+      try {
+        paths = runWirePaths(doc, this.host.engine, links.map(({ driver, battery, plus, minus }) => ({ driver, battery, plus, minus })));
+      } catch {
+        paths = links.map(() => ({ plus: null, minus: null }));
+      }
+      this.wirePaths = { key, paths };
+      if (this.host.doc() === doc) {
+        this.buildWires();
+        this.host.invalidate();
+      }
+    }, 30);
   }
 
   private label(text: string, at: Vector3, kind = '') {
