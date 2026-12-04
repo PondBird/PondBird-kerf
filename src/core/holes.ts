@@ -32,7 +32,9 @@ export const HOLE_TABLE: HoleSpec[] = [
   { size: 'M24', close: 25, normal: 26, loose: 28, tap: 21, cboreDiameter: 40, cboreDepth: 25.5, csinkDiameter: 48 },
 ];
 
-export const HOLE_SIZES = HOLE_TABLE.map((h) => h.size);
+/** A plain hole of any diameter, for pins, shafts, cables and anything that is not a metric screw. */
+export const CUSTOM_HOLE = 'CUSTOM';
+export const HOLE_SIZES = [...HOLE_TABLE.map((h) => h.size), CUSTOM_HOLE];
 
 export function holeSpec(size: string | undefined): HoleSpec | undefined {
   const s = (size ?? '').trim().toUpperCase();
@@ -46,7 +48,13 @@ export interface HoleGeometry {
   head: HoleHead;
 }
 
-export function holeGeometry(size: string | undefined, fit: HoleFit = 'normal', head: HoleHead = 'none'): HoleGeometry {
+export function holeGeometry(size: string | undefined, fit: HoleFit = 'normal', head: HoleHead = 'none', customDiameter?: number): HoleGeometry {
+  if ((size ?? '').trim().toUpperCase() === CUSTOM_HOLE) {
+    const d = customDiameter ?? 0;
+    if (!(d > 0)) throw new Error('A custom hole needs a diameter greater than 0.');
+    if (head !== 'none') throw new Error('Custom holes are plain. Choose a screw size (M3, M4…) for a counterbore or countersink.');
+    return { diameter: d, headDiameter: d, headDepth: 0, head: 'none' };
+  }
   const spec = holeSpec(size);
   if (!spec) throw new Error(`Unknown hole size "${size}". Use one of ${HOLE_SIZES.join(', ')}.`);
   const diameter = spec[fit];

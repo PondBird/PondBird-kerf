@@ -358,7 +358,7 @@ function onCylinderWall(pl: Placement, p: Vec3): boolean {
 
 function holeDiameter(P: ShapeParams): number {
   try {
-    return holeGeometry(P.size, P.fit, P.head).diameter;
+    return holeGeometry(P.size, P.fit, P.head, P.diameter).diameter;
   } catch {
     return 0;
   }

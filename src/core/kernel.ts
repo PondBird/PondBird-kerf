@@ -4,6 +4,8 @@ import { Matrix4 } from 'three';
 import type { Doc, DocNode, PartNode, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
+import { textStrokes } from './font';
+import { applyEdgeMods } from './edges';
 
 let wasm: ManifoldToplevel | null = null;
 
@@ -81,32 +83,162 @@ export function gearProfile(module: number, teeth: number, pressureAngleDeg: num
   return pts;
 }
 
+/** Rounds an outline's corners: outside corners first (shrink, then grow back round), then inside ones. */
+function roundCorners(cs: CrossSection, r: number, keep: <U extends { delete(): void }>(o: U) => U): CrossSection {
+  if (r <= 0) return cs;
+  const opened = keep(keep(cs.offset(-r, 'Round')).offset(r, 'Round'));
+  const closed = keep(keep(opened.offset(r, 'Round')).offset(-r, 'Round'));
+  if (closed.area() <= 1e-9) throw new Error('The corner radius is too large for this outline.');
+  return closed;
+}
+
+/** Extrudes an outline `h` tall, centred on z = 0, hollowed to `wall` (with the top open if asked). */
+function extrudeHollow(cs: CrossSection, h: number, wall: number, openTop: boolean, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const outer = keep(cs.extrude(h, 0, 0, [1, 1], true));
+  if (!(wall > 0)) return outer.translate(0, 0, 0);
+  const inner2d = keep(cs.offset(-wall, 'Miter'));
+  if (inner2d.area() <= 1e-9) throw new Error('The wall is too thick: nothing is left inside.');
+  const ih = openTop ? h - wall + 1 : h - 2 * wall;
+  const inner = keep(keep(inner2d.extrude(ih, 0, 0, [1, 1], true)).translate(0, 0, openTop ? (wall + 1) / 2 : 0));
+  return outer.subtract(inner);
+}
+
+/** A box's outer shape: square edges, rounded upright corners, every edge rounded, or every edge bevelled. */
+function boxSolid(w: number, d: number, h: number, cr: number, er: number, ch: number, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const { Manifold: M, CrossSection: CS } = kernel();
+  if (er > 0) {
+    const pts: [number, number, number][] = [];
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+      pts.push([sx * (w / 2 - er), sy * (d / 2 - er), sz * (h / 2 - er)]);
+    }
+    const spheres = pts.map((c) => keep(keep(M.sphere(er)).translate(c)));
+    return M.hull(spheres);
+  }
+  if (ch > 0) {
+    const pts: [number, number, number][] = [];
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+      pts.push([sx * (w / 2 - ch), sy * d / 2, sz * h / 2], [sx * w / 2, sy * (d / 2 - ch), sz * h / 2], [sx * w / 2, sy * d / 2, sz * (h / 2 - ch)]);
+    }
+    return M.hull(pts);
+  }
+  if (cr > 0) {
+    const sq = keep(CS.square([w - 2 * cr, d - 2 * cr], true));
+    return keep(sq.offset(cr, 'Round')).extrude(h, 0, 0, [1, 1], true);
+  }
+  return M.cube([w, d, h], true);
+}
+
+/** A cylinder about Z, centred, with its two end edges rounded (r) or bevelled (c). */
+function cylinderSolid(d: number, h: number, r: number, c: number, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const { Manifold: M, CrossSection: CS } = kernel();
+  const R = d / 2;
+  if (!(r > 0) && !(c > 0)) return M.cylinder(h, R, R, undefined, true);
+  const prof: MVec2[] = [[0, -h / 2]];
+  if (r > 0) {
+    const n = Math.max(6, Math.ceil(r * 2));
+    for (let i = 0; i <= n; i++) { const a = -Math.PI / 2 + (Math.PI / 2) * (i / n); prof.push([R - r + r * Math.cos(a), -h / 2 + r + r * Math.sin(a)]); }
+    for (let i = 0; i <= n; i++) { const a = (Math.PI / 2) * (i / n); prof.push([R - r + r * Math.cos(a), h / 2 - r + r * Math.sin(a)]); }
+  } else {
+    prof.push([R - c, -h / 2], [R, -h / 2 + c], [R, h / 2 - c], [R - c, h / 2]);
+  }
+  prof.push([0, h / 2]);
+  return keep(new CS([prof])).revolve();
+}
+
+/** Lays an outline drawn in (y, z) along X, centred: for wedges and structural sections. */
+function alongX(cs: CrossSection, length: number, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const m = keep(cs.extrude(length, 0, 0, [1, 1], true));
+  // outline x → world Y, outline y → world Z, extrusion → world X
+  return m.transform([0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1] as unknown as Mat4);
+}
+
+/** The cross-section of a structural section, in (y, z), centred on its bounding box. */
+export function sectionOutline(kind: string, w: number, h: number, t: number): MVec2[][] {
+  const rect = (y0: number, z0: number, y1: number, z1: number): MVec2[] => [[y0, z0], [y1, z0], [y1, z1], [y0, z1]];
+  const W = w / 2, H = h / 2;
+  switch (kind) {
+    case 'angle': return [rect(-W, -H, W, -H + t), rect(-W, -H, -W + t, H)];
+    case 'channel': return [rect(-W, -H, W, -H + t), rect(-W, -H, -W + t, H), rect(W - t, -H, W, H)];
+    case 'tee': return [rect(-W, H - t, W, H), rect(-t / 2, -H, t / 2, H)];
+    case 'ibeam': return [rect(-W, H - t, W, H), rect(-W, -H, W, -H + t), rect(-t / 2, -H, t / 2, H)];
+    default: return [rect(-W, -H, W, H)];
+  }
+}
+
 export function buildPart(node: PartNode): Manifold {
   const { Manifold: M, CrossSection: CS } = kernel();
   const p = node.params;
   return scratch((keep) => {
+    const wall = p.wall ?? 0, openTop = !!p.open_top;
     switch (node.shape) {
       case 'box': {
         const w = p.width!, d = p.depth!, h = p.height!;
         const er = p.edge_radius ?? 0;
         const cr = p.corner_radius ?? 0;
-        if (er > 0) {
-          const pts: [number, number, number][] = [];
-          for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
-            pts.push([sx * (w / 2 - er), sy * (d / 2 - er), sz * (h / 2 - er)]);
-          }
-          const spheres = pts.map((c) => keep(keep(M.sphere(er)).translate(c)));
-          return M.hull(spheres);
-        }
-        if (cr > 0) {
-          const sq = keep(CS.square([w - 2 * cr, d - 2 * cr], true));
-          const rounded = keep(sq.offset(cr, 'Round'));
-          return rounded.extrude(h, 0, 0, [1, 1], true);
-        }
-        return M.cube([w, d, h], true);
+        const ch = p.chamfer ?? 0;
+        const outer = keep(boxSolid(w, d, h, cr, er, ch, keep));
+        if (!(wall > 0)) return outer.translate(0, 0, 0);
+        const ih = openTop ? h - wall + 1 : h - 2 * wall;
+        const inner = keep(keep(boxSolid(w - 2 * wall, d - 2 * wall, ih, Math.max(0, cr - wall), Math.max(0, Math.min(er - wall, (Math.min(w, d, ih) - 2 * wall) / 2 - 0.01)), 0, keep))
+          .translate(0, 0, openTop ? (wall + 1) / 2 : 0));
+        return outer.subtract(inner);
       }
-      case 'cylinder':
-        return M.cylinder(p.height!, p.diameter! / 2, p.diameter! / 2, undefined, true);
+      case 'wedge': {
+        const W = p.width!, D = p.depth!, H = p.height!;
+        // a ramp: flat on the bottom, upright at the back (+Y), sloping down to the front edge
+        return alongX(keep(new CS([[[-D / 2, -H / 2], [D / 2, -H / 2], [D / 2, H / 2]]])), W, keep);
+      }
+      case 'pyramid': {
+        const W = p.width! / 2, D = p.depth! / 2, H = p.height! / 2;
+        return M.hull([[-W, -D, -H], [W, -D, -H], [W, D, -H], [-W, D, -H], [0, 0, H]]);
+      }
+      case 'polygon': {
+        const cs = roundCorners(keep(CS.circle(p.diameter! / 2, p.sides!)), p.corner_radius ?? 0, keep);
+        return extrudeHollow(cs, p.height!, wall, openTop, keep);
+      }
+      case 'star': {
+        const n = p.sides!, R = p.outer_diameter! / 2, r = p.inner_diameter! / 2;
+        const pts: MVec2[] = [];
+        for (let i = 0; i < 2 * n; i++) {
+          const a = Math.PI / 2 + (Math.PI * i) / n;
+          const k = i % 2 ? r : R;
+          pts.push([k * Math.cos(a), k * Math.sin(a)]);
+        }
+        return keep(new CS([pts])).extrude(p.height!, 0, 0, [1, 1], true);
+      }
+      case 'text': {
+        const { strokes, width } = textStrokes(p.text!, p.letter_height!);
+        const pieces: CrossSection[] = [];
+        for (const line of strokes) {
+          for (let i = 0; i < line.length - 1 || i === 0; i++) {
+            const a = keep(keep(CS.circle(width / 2, 16)).translate(line[i] as MVec2));
+            const b = keep(keep(CS.circle(width / 2, 16)).translate((line[i + 1] ?? line[i]) as MVec2));
+            pieces.push(keep(CS.hull([a, b])));
+            if (line.length < 2) break;
+          }
+        }
+        if (!pieces.length) throw new Error('The text has no letters to draw.');
+        return keep(CS.union(pieces)).extrude(p.height!, 0, 0, [1, 1], true);
+      }
+      case 'section': {
+        const t = p.thickness!;
+        const outline = sectionOutline(p.section!, p.width!, p.height!, t);
+        let cs = keep(CS.union(outline.map((o) => keep(new CS([o])))));
+        if (p.section === 'box') {
+          const inner = keep(new CS([sectionOutline('box', p.width! - 2 * t, p.height! - 2 * t, 0)[0]]));
+          cs = keep(cs.subtract(inner));
+        }
+        cs = roundCorners(cs, p.corner_radius ?? 0, keep);
+        return alongX(cs, p.length!, keep);
+      }
+      case 'cylinder': {
+        const d = p.diameter!, h = p.height!;
+        const outer = keep(cylinderSolid(d, h, p.edge_radius ?? 0, p.chamfer ?? 0, keep));
+        if (!(wall > 0)) return outer.translate(0, 0, 0);
+        const ih = openTop ? h - wall + 1 : h - 2 * wall;
+        const inner = keep(keep(M.cylinder(ih, d / 2 - wall, d / 2 - wall, undefined, true)).translate(0, 0, openTop ? (wall + 1) / 2 : 0));
+        return outer.subtract(inner);
+      }
       case 'tube': {
         const ring = keep(keep(CS.circle(p.outer_diameter! / 2)).subtract(keep(CS.circle(p.inner_diameter! / 2))));
         return ring.extrude(p.height!, 0, 0, [1, 1], true);
@@ -130,7 +262,7 @@ export function buildPart(node: PartNode): Manifold {
         return keep(CS.hull([a, b])).extrude(p.height!, 0, 0, [1, 1], true);
       }
       case 'hole': {
-        const g = holeGeometry(p.size, p.fit, p.head);
+        const g = holeGeometry(p.size, p.fit, p.head, p.diameter);
         const r = g.diameter / 2, R = g.headDiameter / 2, d = p.depth!;
         if (g.head === 'none') return M.cylinder(d, r, r, undefined, true);
         const top = d / 2, bot = -d / 2, step = top - g.headDepth;
@@ -147,9 +279,10 @@ export function buildPart(node: PartNode): Manifold {
       }
       case 'extrude': {
         const contours = [p.points!, ...(p.holes ?? [])] as MVec2[][];
-        const cs = keep(new CS(contours, 'EvenOdd'));
+        let cs = keep(new CS(contours, 'EvenOdd'));
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Check that points trace a closed outline without crossing itself.');
-        return cs.extrude(p.height!, 0, 0, [1, 1], true);
+        cs = roundCorners(cs, p.corner_radius ?? 0, keep);
+        return extrudeHollow(cs, p.height!, wall, openTop, keep);
       }
       case 'revolve': {
         const cs = keep(new CS([p.points! as MVec2[]], 'EvenOdd'));
@@ -296,6 +429,7 @@ export class GeometryEngine {
       const kids = n.children.map((c) => `${this.innerKey(doc, c, memo)}@${JSON.stringify([getNode(doc, c).position, getNode(doc, c).rotation])}`);
       key = n.kind === 'combine' ? `combine:${n.op}(${kids.join('|')})` : `pattern:${JSON.stringify(n.pattern)}(${kids.join('|')})`;
     }
+    if (n.edges?.length) key += `|edges:${JSON.stringify(n.edges)}`;
     memo.set(id, key);
     return key;
   }
@@ -313,6 +447,16 @@ export class GeometryEngine {
     let error: string | undefined;
     try {
       result = this.compute(doc, n, memo, errors);
+      if (result && !result.isEmpty() && n.edges?.length) {
+        const r = applyEdgeMods(result, n.edges);
+        result.delete();
+        result = r.solid;
+        if (r.missing.length) {
+          error = r.missing.length === 1
+            ? 'One of the rounded edges is no longer there after the last change. Remove it under Edges in Properties.'
+            : `${r.missing.length} of the rounded edges are no longer there after the last change. Remove them under Edges in Properties.`;
+        }
+      }
       if (result && result.isEmpty()) {
         error = n.kind === 'combine'
           ? (n.op === 'intersect' ? 'The bodies do not overlap, so the intersection is empty.' : 'The result is empty.')

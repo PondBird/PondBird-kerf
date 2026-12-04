@@ -16,12 +16,38 @@ export type ShapeType =
   | 'gear'
   | 'extrude'
   | 'revolve'
-  | 'sweep';
+  | 'sweep'
+  | 'wedge'
+  | 'pyramid'
+  | 'polygon'
+  | 'star'
+  | 'text'
+  | 'section';
 
 /** Shapes that can be added directly. A sweep is made by Route, along the path it finds. */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
+  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section',
 ];
+
+/** Structural cross-sections: L angle, U channel, square or rectangular box section, T and I beams. */
+export type SectionKind = 'angle' | 'channel' | 'box' | 'tee' | 'ibeam';
+export const SECTION_KINDS: SectionKind[] = ['angle', 'channel', 'box', 'tee', 'ibeam'];
+
+/**
+ * A rounded or bevelled edge. The edge is a straight one between two flat
+ * faces, found again on each rebuild by the faces' directions (n1, n2,
+ * outward normals in the body's own frame) and the point nearest `at`, so it
+ * follows the body when its sizes change.
+ */
+export interface EdgeMod {
+  kind: 'round' | 'chamfer';
+  /** Round: radius. Chamfer: how far the bevel reaches across each face. mm. */
+  size: number;
+  n1: Vec3;
+  n2: Vec3;
+  at: Vec3;
+}
 
 export type HoleFit = 'close' | 'normal' | 'loose' | 'tap';
 export type HoleHead = 'none' | 'counterbore' | 'countersink';
@@ -54,6 +80,19 @@ export interface ShapeParams {
   angle?: number;
   /** Sweep: the centre line, as points in the body's own frame. */
   path?: Vec3[];
+  /** Polygon: number of sides. Star: number of points. */
+  sides?: number;
+  /** Text: the words to raise or engrave (set in capitals). */
+  text?: string;
+  /** Text: height of the capital letters. */
+  letter_height?: number;
+  section?: SectionKind;
+  /** Box and cylinder: bevel on every edge (box) or on both ends (cylinder). */
+  chamfer?: number;
+  /** Hollow: wall thickness, 0 for solid. */
+  wall?: number;
+  /** Hollow: leave the top open, like a box or cup. */
+  open_top?: boolean;
 }
 
 export type CombineOp = 'union' | 'subtract' | 'intersect';
@@ -93,6 +132,8 @@ interface NodeBase {
    * as hot, and parts that turn in Run count as moving (their whole swept path).
    */
   keepClear?: 'hot' | 'moving' | 'none';
+  /** Edges rounded or bevelled with Round edges. */
+  edges?: EdgeMod[];
 }
 
 /** One end of a route: a point on a body, and the way the cable leaves it, in the body's own frame. */

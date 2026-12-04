@@ -2,9 +2,10 @@ import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
 import type {
   CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3,
 } from './types';
-import { SHAPE_TYPES, isGroup } from './types';
+import { SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
-import { HOLE_SIZES, holeGeometry } from './holes';
+import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
+import { missingGlyphs } from './font';
 
 // ---------------------------------------------------------------------------
 // Shapes: defaults, labels and validation
@@ -13,39 +14,56 @@ import { HOLE_SIZES, holeGeometry } from './holes';
 export const SHAPE_LABEL: Record<ShapeType, string> = {
   box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
+  wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section',
+};
+
+export const SECTION_LABEL: Record<string, string> = {
+  angle: 'L angle', channel: 'U channel', box: 'Box section', tee: 'T section', ibeam: 'I beam',
 };
 
 export function defaultParams(shape: ShapeType): ShapeParams {
   switch (shape) {
-    case 'box': return { width: 40, depth: 40, height: 20, corner_radius: 0, edge_radius: 0 };
-    case 'cylinder': return { diameter: 20, height: 20 };
+    case 'box': return { width: 40, depth: 40, height: 20, corner_radius: 0, edge_radius: 0, chamfer: 0, wall: 0, open_top: false };
+    case 'cylinder': return { diameter: 20, height: 20, edge_radius: 0, chamfer: 0, wall: 0, open_top: false };
     case 'tube': return { outer_diameter: 30, inner_diameter: 20, height: 20 };
     case 'cone': return { bottom_diameter: 30, top_diameter: 10, height: 30 };
     case 'sphere': return { diameter: 30 };
     case 'torus': return { major_diameter: 40, minor_diameter: 8 };
     case 'slot': return { length: 40, width: 10, height: 5 };
-    case 'hole': return { size: 'M6', fit: 'normal', head: 'none', depth: 10 };
+    case 'hole': return { size: 'M6', fit: 'normal', head: 'none', depth: 10, diameter: 6 };
     case 'gear': return { module: 2, teeth: 20, thickness: 10, pressure_angle: 20, bore_diameter: 8 };
-    case 'extrude': return { points: [[0, 0], [40, 0], [40, 6], [6, 6], [6, 30], [0, 30]], holes: [], height: 20 };
+    case 'extrude': return { points: [[0, 0], [40, 0], [40, 6], [6, 6], [6, 30], [0, 30]], holes: [], height: 20, corner_radius: 0, wall: 0, open_top: false };
     case 'revolve': return { points: [[0, 0], [20, 0], [20, 5], [7, 5], [7, 25], [0, 25]], angle: 360 };
     case 'sweep': return { path: [[0, 0, 0], [0, 0, 20]], diameter: 2 };
+    case 'wedge': return { width: 30, depth: 40, height: 20 };
+    case 'pyramid': return { width: 30, depth: 30, height: 25 };
+    case 'polygon': return { sides: 6, diameter: 30, height: 10, corner_radius: 0, wall: 0, open_top: false };
+    case 'star': return { sides: 5, outer_diameter: 40, inner_diameter: 18, height: 5 };
+    case 'text': return { text: 'KERF', letter_height: 10, height: 2 };
+    case 'section': return { section: 'angle', width: 20, height: 20, thickness: 3, length: 100, corner_radius: 0 };
   }
 }
 
 /** Keys that belong to each shape, in display order. */
 export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
-  box: ['width', 'depth', 'height', 'corner_radius', 'edge_radius'],
-  cylinder: ['diameter', 'height'],
+  box: ['width', 'depth', 'height', 'corner_radius', 'edge_radius', 'chamfer', 'wall', 'open_top'],
+  cylinder: ['diameter', 'height', 'edge_radius', 'chamfer', 'wall', 'open_top'],
   tube: ['outer_diameter', 'inner_diameter', 'height'],
   cone: ['bottom_diameter', 'top_diameter', 'height'],
   sphere: ['diameter'],
   torus: ['major_diameter', 'minor_diameter'],
   slot: ['length', 'width', 'height'],
-  hole: ['size', 'fit', 'head', 'depth'],
+  hole: ['size', 'diameter', 'fit', 'head', 'depth'],
   gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
-  extrude: ['points', 'holes', 'height'],
+  extrude: ['points', 'holes', 'height', 'corner_radius', 'wall', 'open_top'],
   revolve: ['points', 'angle'],
   sweep: ['diameter', 'path'],
+  wedge: ['width', 'depth', 'height'],
+  pyramid: ['width', 'depth', 'height'],
+  polygon: ['sides', 'diameter', 'height', 'corner_radius', 'wall', 'open_top'],
+  star: ['sides', 'outer_diameter', 'inner_diameter', 'height'],
+  text: ['text', 'letter_height', 'height'],
+  section: ['section', 'width', 'height', 'thickness', 'length', 'corner_radius'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -67,6 +85,23 @@ function polygon(name: string, v: unknown, min = 3): Vec2[] {
   });
 }
 
+function int(name: string, v: unknown, min: number, max: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${name} must be a whole number from ${min} to ${max}`);
+  const n = Math.round(v);
+  if (n < min || n > max) throw new Error(`${name} must be from ${min} to ${max} (got ${n})`);
+  return n;
+}
+
+/** Hollow: wall thickness and an open top, checked against the space inside. */
+function hollow(out: ShapeParams, p: ShapeParams, across: number, height: number) {
+  out.wall = nonNeg('wall', p.wall);
+  out.open_top = !!p.open_top;
+  if (out.wall > 0) {
+    if (out.wall * 2 >= across) throw new Error(`wall must be less than half the width (${across / 2} mm), or the inside is closed up`);
+    if (out.open_top ? out.wall >= height : out.wall * 2 >= height) throw new Error(`wall is too thick for a height of ${height} mm`);
+  }
+}
+
 /** Fills defaults and validates. Throws an Error that explains what is wrong. */
 export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapeParams {
   const d = defaultParams(shape);
@@ -79,16 +114,74 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.height = pos('height', p.height);
       out.corner_radius = nonNeg('corner_radius', p.corner_radius);
       out.edge_radius = nonNeg('edge_radius', p.edge_radius);
+      out.chamfer = nonNeg('chamfer', p.chamfer);
       const minWD = Math.min(out.width, out.depth);
       if (out.corner_radius * 2 >= minWD) throw new Error(`corner_radius must be less than half of the smaller of width and depth (${minWD / 2} mm)`);
       const minAll = Math.min(out.width, out.depth, out.height);
       if (out.edge_radius * 2 >= minAll) throw new Error(`edge_radius must be less than half of the smallest dimension (${minAll / 2} mm)`);
+      if (out.chamfer * 2 >= minAll) throw new Error(`chamfer must be less than half of the smallest dimension (${minAll / 2} mm)`);
+      if (out.chamfer > 0 && out.edge_radius > 0) throw new Error('Use edge_radius or chamfer, not both: set one of them to 0');
+      hollow(out, p, minWD, out.height);
       break;
     }
-    case 'cylinder':
+    case 'cylinder': {
       out.diameter = pos('diameter', p.diameter);
       out.height = pos('height', p.height);
+      out.edge_radius = nonNeg('edge_radius', p.edge_radius);
+      out.chamfer = nonNeg('chamfer', p.chamfer);
+      const lim = Math.min(out.diameter / 2, out.height / 2);
+      if (out.edge_radius >= lim) throw new Error(`edge_radius must be less than ${lim} mm (half the diameter or height)`);
+      if (out.chamfer >= lim) throw new Error(`chamfer must be less than ${lim} mm (half the diameter or height)`);
+      if (out.chamfer > 0 && out.edge_radius > 0) throw new Error('Use edge_radius or chamfer, not both: set one of them to 0');
+      hollow(out, p, out.diameter, out.height);
       break;
+    }
+    case 'wedge':
+    case 'pyramid':
+      out.width = pos('width', p.width);
+      out.depth = pos('depth', p.depth);
+      out.height = pos('height', p.height);
+      break;
+    case 'polygon': {
+      out.sides = int('sides', p.sides, 3, 64);
+      out.diameter = pos('diameter', p.diameter);
+      out.height = pos('height', p.height);
+      out.corner_radius = nonNeg('corner_radius', p.corner_radius);
+      const flats = out.diameter * Math.cos(Math.PI / out.sides);
+      if (out.corner_radius * 2 >= flats) throw new Error(`corner_radius must be less than ${fmtMm(flats / 2)} mm`);
+      hollow(out, p, flats, out.height);
+      break;
+    }
+    case 'star':
+      out.sides = int('points', p.sides, 3, 40);
+      out.outer_diameter = pos('outer_diameter', p.outer_diameter);
+      out.inner_diameter = pos('inner_diameter', p.inner_diameter);
+      out.height = pos('height', p.height);
+      if (out.inner_diameter >= out.outer_diameter) throw new Error('inner_diameter (where the points meet) must be smaller than outer_diameter (the tips)');
+      break;
+    case 'text': {
+      const text = String(p.text ?? '').replace(/\s+/g, ' ').trim();
+      if (!text) throw new Error('text must have at least one letter or number');
+      if (text.length > 80) throw new Error('text can be at most 80 characters long');
+      const missing = missingGlyphs(text);
+      if (missing.length) throw new Error(`The text font has no ${missing.map((c) => `"${c}"`).join(', ')}. Letters, numbers and . , - + : ! ? / ( ) # % & ° are available.`);
+      out.text = text;
+      out.letter_height = pos('letter_height', p.letter_height);
+      out.height = pos('height', p.height);
+      break;
+    }
+    case 'section': {
+      if (!SECTION_KINDS.includes(p.section as never)) throw new Error(`section must be one of ${SECTION_KINDS.join(', ')}`);
+      out.section = p.section;
+      out.width = pos('width', p.width);
+      out.height = pos('height', p.height);
+      out.thickness = pos('thickness', p.thickness);
+      out.length = pos('length', p.length);
+      out.corner_radius = nonNeg('corner_radius', p.corner_radius);
+      const lim = out.section === 'box' ? Math.min(out.width, out.height) / 2 : Math.min(out.width, out.height);
+      if (out.thickness >= lim) throw new Error(`thickness must be less than ${fmtMm(lim)} mm for this section`);
+      break;
+    }
     case 'tube':
       out.outer_diameter = pos('outer_diameter', p.outer_diameter);
       out.inner_diameter = pos('inner_diameter', p.inner_diameter);
@@ -117,13 +210,14 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       break;
     case 'hole': {
       out.size = String(p.size ?? '').toUpperCase();
-      if (!HOLE_SIZES.includes(out.size)) throw new Error(`size must be one of ${HOLE_SIZES.join(', ')}`);
+      if (!HOLE_SIZES.includes(out.size)) throw new Error(`size must be one of ${HOLE_SIZES.join(', ')} (CUSTOM takes any diameter)`);
       if (!['close', 'normal', 'loose', 'tap'].includes(p.fit as string)) throw new Error('fit must be close, normal, loose or tap');
       if (!['none', 'counterbore', 'countersink'].includes(p.head as string)) throw new Error('head must be none, counterbore or countersink');
       out.fit = p.fit;
-      out.head = p.head;
+      out.head = out.size === CUSTOM_HOLE ? 'none' : p.head;
       out.depth = pos('depth', p.depth);
-      const g = holeGeometry(out.size, out.fit, out.head);
+      out.diameter = pos('diameter', p.diameter);
+      const g = holeGeometry(out.size, out.fit, out.head, out.diameter);
       if (g.headDepth >= out.depth) throw new Error(`depth must be greater than the ${g.head} depth (${g.headDepth.toFixed(2)} mm)`);
       break;
     }
@@ -137,11 +231,15 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.bore_diameter = nonNeg('bore_diameter', p.bore_diameter);
       if (out.bore_diameter >= out.module * (out.teeth - 2.5)) throw new Error('bore_diameter must be smaller than the root diameter');
       break;
-    case 'extrude':
+    case 'extrude': {
       out.points = polygon('points', p.points);
       out.holes = (Array.isArray(p.holes) ? p.holes : []).map((h, i) => polygon(`holes[${i}]`, h));
       out.height = pos('height', p.height);
+      out.corner_radius = nonNeg('corner_radius', p.corner_radius);
+      const xs = out.points.map((q) => q[0]), ys = out.points.map((q) => q[1]);
+      hollow(out, p, Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)), out.height);
       break;
+    }
     case 'revolve': {
       out.points = polygon('points', p.points);
       if (out.points.some(([r]) => r < 0)) throw new Error('revolve points are [radius, z] pairs; radius must be 0 or more');
@@ -165,6 +263,8 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
   }
   return out;
 }
+
+const fmtMm = (v: number) => String(Math.round(v * 100) / 100);
 
 function stripUndefined<T extends object>(o: T): Partial<T> {
   const r: Partial<T> = {};
