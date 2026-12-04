@@ -84,3 +84,54 @@ export function menuButton(button: HTMLButtonElement, items: () => ({ label: str
     setTimeout(() => document.addEventListener('pointerdown', outside, true));
   });
 }
+
+export type MenuItem = { label: string; hint?: string; disabled?: boolean; checked?: boolean; action: () => void } | 'sep' | { heading: string };
+
+let openMenu: { el: HTMLElement; close: () => void } | null = null;
+
+/** A menu at a point on the screen, such as a right-click menu. Closes on a pick, Esc or a click elsewhere. */
+export function openMenuAt(x: number, y: number, items: MenuItem[], onClose?: () => void): HTMLElement {
+  openMenu?.close();
+  const el = h('div', { class: 'menu', role: 'menu' },
+    items.map((it) => it === 'sep'
+      ? h('div', { class: 'menu-sep', role: 'separator' })
+      : 'heading' in it
+        ? h('div', { class: 'menu-heading' }, it.heading)
+        : h('button', {
+          class: 'menu-item', role: it.checked === undefined ? 'menuitem' : 'menuitemcheckbox', disabled: it.disabled,
+          'aria-checked': it.checked === undefined ? undefined : String(it.checked),
+          onclick: () => { close(); it.action(); },
+        }, h('span', {}, it.label), it.hint ? h('span', { class: 'menu-hint' }, it.hint) : null)));
+  const outside = (e: Event) => { if (!el.contains(e.target as Node)) close(); };
+  const onKey = (e: KeyboardEvent) => {
+    const btns = [...el.querySelectorAll<HTMLButtonElement>('button:not([disabled])')];
+    const i = btns.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); btns[(i + 1) % btns.length]?.focus(); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); btns[(i - 1 + btns.length) % btns.length]?.focus(); }
+  };
+  function close() {
+    if (openMenu?.el !== el) return;
+    openMenu = null;
+    el.remove();
+    document.removeEventListener('pointerdown', outside, true);
+    document.removeEventListener('keydown', onKey, true);
+    onClose?.();
+  }
+  document.body.append(el);
+  const r = el.getBoundingClientRect();
+  el.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
+  el.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  openMenu = { el, close };
+  setTimeout(() => {
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', onKey, true);
+  });
+  return el;
+}
+
+/** Closes a menu opened with openMenuAt, if one is open. */
+export function closeMenu() {
+  openMenu?.close();
+}
+

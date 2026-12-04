@@ -3,7 +3,7 @@ import {
   LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
   OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
-  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide,
+  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide, MOUSE,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -135,6 +135,7 @@ export class Viewport {
   private tween: { from: [Vector3, Vector3, Vector3]; to: [Vector3, Vector3, Vector3]; t0: number; ms: number } | null = null;
   private minorGrid!: LineSegments;
   private majorGrid!: LineSegments;
+  private axisLines!: LineSegments;
   private axesTriad: SVGSVGElement;
   measuring = false;
   private measurePts: Vector3[] = [];
@@ -209,6 +210,7 @@ export class Viewport {
     const el = this.renderer.domElement;
     el.addEventListener('pointerdown', (e) => { this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() }; });
     el.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
     el.addEventListener('pointerleave', () => {
       this.tool?.leave?.();
@@ -258,6 +260,7 @@ export class Viewport {
     axes.setAttribute('color', new Float32BufferAttribute([...COLORS.axisX.toArray(), ...COLORS.axisX.toArray(), ...COLORS.axisY.toArray(), ...COLORS.axisY.toArray()], 3));
     const axisLines = new LineSegments(axes, new LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55, depthWrite: false }));
     axisLines.renderOrder = -1;
+    this.axisLines = axisLines;
     this.scene.add(this.minorGrid, this.majorGrid, axisLines);
   }
 
@@ -327,6 +330,7 @@ export class Viewport {
         }
       }
       b.group.visible = n.visible;
+      this.styleBody(b);
       this.placeGroup(b.group, n);
     }
     for (const [id, b] of this.bodies) {
@@ -662,8 +666,18 @@ export class Viewport {
   private onPointerUp(e: PointerEvent) {
     const down = this.pointerDown;
     this.pointerDown = null;
-    if (!down || e.button !== 0) return;
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return; // it was a drag
+    if (!down) return;
+    const dragged = Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4;
+    if (e.button === 2) {
+      // a right-click without a drag (a right-drag pans)
+      if (!dragged && this.onContextClick) {
+        const hit = this.raycast(e)[0];
+        this.onContextClick(e, hit ? (hit.object.userData.id as string) : null);
+      }
+      return;
+    }
+    if (e.button !== 0 || dragged) return;
+    if (this.onClickPick?.(e)) return;
     if ((this.gizmo as any).dragging || (this.gizmo as any).axis) return;
     if (this.tool) {
       this.tool.click(e, this.toolHit(e));
@@ -1763,6 +1777,127 @@ export class Viewport {
     }
   }
 
+  // ---------------------------------------------------------------- views and display
+
+  /** Called after each frame is drawn, so the view cube can follow the camera. */
+  onFrame?: () => void;
+  /** A left click in the view, before anything else sees it; true when it was used. */
+  onClickPick?: (e: PointerEvent) => boolean;
+  /** A right-click without a drag, with the body under the pointer. */
+  onContextClick?: (e: PointerEvent, id: string | null) => void;
+
+  /** Looks at the design (or the selection) from a direction: a face, edge or corner of the view cube. */
+  lookFrom(dir: Vector3, animate = true, box?: Box3) {
+    const sel = this.store.selection.filter((id) => this.bodies.has(id));
+    const f = this.framing(dir, box ?? (sel.length ? this.sceneBounds(sel) : this.sceneBounds()));
+    this.moveCamera(f.position, f.target, f.up, animate, f.radius);
+  }
+
+  /** Turns the view about what it looks at: around the world's up, and up or down. Radians. */
+  orbitBy(azimuth: number, elevation: number) {
+    this.tween = null;
+    const t = this.controls.target;
+    const off = this.camera.position.clone().sub(t);
+    off.applyAxisAngle(new Vector3(0, 0, 1), azimuth);
+    const len = off.length();
+    const el = Math.asin(Math.max(-1, Math.min(1, off.z / len)));
+    const next = Math.max(-Math.PI / 2 + 0.02, Math.min(Math.PI / 2 - 0.02, el + elevation));
+    const right = new Vector3().crossVectors(off, new Vector3(0, 0, 1));
+    if (right.lengthSq() < 1e-9) right.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    off.applyAxisAngle(right.normalize(), next - el);
+    this.camera.position.copy(t).add(off);
+    this.camera.up.set(0, 0, 1);
+    this.camera.lookAt(t);
+    this.controls.update();
+    this.invalidate();
+  }
+
+  /** The way the camera looks, from the target out to the camera. */
+  viewDirection(): Vector3 {
+    return this.camera.position.clone().sub(this.controls.target).normalize();
+  }
+
+  /** How surfaces and edges are drawn. */
+  visualStyle: 'shaded' | 'edges' | 'wireframe' = 'edges';
+
+  setVisualStyle(style: 'shaded' | 'edges' | 'wireframe') {
+    this.visualStyle = style;
+    for (const b of this.bodies.values()) this.styleBody(b);
+    this.invalidate();
+  }
+
+  private styleBody(b: { mesh: Mesh; edges: LineSegments; isCutter: boolean }) {
+    if (b.isCutter) return;
+    const m = b.mesh.material as MeshStandardMaterial;
+    const wire = this.visualStyle === 'wireframe';
+    // a wireframe body still answers clicks: its faces are there, just not drawn
+    m.colorWrite = !wire;
+    m.depthWrite = !wire;
+    b.mesh.castShadow = !wire;
+    b.edges.visible = this.visualStyle !== 'shaded';
+  }
+
+  /** What a left-drag does: orbit (the usual), pan or zoom. */
+  setNavMode(mode: 'orbit' | 'pan' | 'zoom') {
+    this.controls.mouseButtons.LEFT = mode === 'pan' ? MOUSE.PAN : mode === 'zoom' ? MOUSE.DOLLY : MOUSE.ROTATE;
+    this.navMode = mode;
+  }
+  navMode: 'orbit' | 'pan' | 'zoom' = 'orbit';
+
+  /** The ground grid and its axes. */
+  get groundGridVisible() { return this.minorGrid.visible; }
+  setGroundGrid(on: boolean) {
+    this.minorGrid.visible = this.majorGrid.visible = this.axisLines.visible = on;
+    this.invalidate();
+  }
+
+  // the origin: its point, planes and axes, which the browser can show
+  private originGroup = new Group();
+  readonly originShown = new Set<string>();
+
+  setOriginItem(item: 'O' | 'XY' | 'XZ' | 'YZ' | 'X' | 'Y' | 'Z', on: boolean) {
+    if (on) this.originShown.add(item); else this.originShown.delete(item);
+    this.buildOrigin();
+  }
+
+  private buildOrigin() {
+    this.clearGroup(this.originGroup);
+    if (!this.originGroup.parent) this.scene.add(this.originGroup);
+    const box = this.sceneBounds();
+    const size = box.isEmpty() ? 60 : Math.max(30, box.getSize(new Vector3()).length() * 0.45);
+    const plane = (normal: Vector3, color: Color) => {
+      const g = new PlaneGeometry(size, size);
+      const m = new Mesh(g, new MeshBasicMaterial({ color, transparent: true, opacity: 0.12, side: DoubleSide, depthWrite: false }));
+      m.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), normal);
+      m.position.copy(new Vector3(size / 2, size / 2, 0).applyQuaternion(m.quaternion));
+      const border = new LineSegments(new EdgesGeometry(g), new LineBasicMaterial({ color, transparent: true, opacity: 0.7 }));
+      border.quaternion.copy(m.quaternion);
+      border.position.copy(m.position);
+      m.raycast = () => {};
+      this.originGroup.add(m, border);
+    };
+    const axis = (d: Vector3, color: Color) => {
+      const g = new BufferGeometry().setFromPoints([d.clone().multiplyScalar(-size), d.clone().multiplyScalar(size)]);
+      const l = new LineSegments(g, new LineBasicMaterial({ color, depthTest: false, transparent: true }));
+      l.renderOrder = 5;
+      this.originGroup.add(l);
+    };
+    const tint = new Color('#e7a33e');
+    if (this.originShown.has('XY')) plane(new Vector3(0, 0, 1), tint);
+    if (this.originShown.has('XZ')) plane(new Vector3(0, -1, 0), tint);
+    if (this.originShown.has('YZ')) plane(new Vector3(1, 0, 0), tint);
+    if (this.originShown.has('X')) axis(new Vector3(1, 0, 0), COLORS.axisX);
+    if (this.originShown.has('Y')) axis(new Vector3(0, 1, 0), COLORS.axisY);
+    if (this.originShown.has('Z')) axis(new Vector3(0, 0, 1), COLORS.dykem);
+    if (this.originShown.has('O')) {
+      const dotM = new Mesh(new SphereGeometry(Math.max(0.6, size * 0.012), 16, 12), new MeshBasicMaterial({ color: COLORS.ink, depthTest: false }));
+      dotM.renderOrder = 6;
+      dotM.raycast = () => {};
+      this.originGroup.add(dotM);
+    }
+    this.invalidate();
+  }
+
   // ---------------------------------------------------------------- render loop
 
   invalidate() {
@@ -1814,6 +1949,7 @@ export class Viewport {
     this.renderer.render(this.scene, this.camera);
     this.labels.render(this.scene, this.camera);
     this.updateTriad();
+    this.onFrame?.();
   };
 }
 

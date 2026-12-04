@@ -99,7 +99,7 @@ export const GUIDES: Guide[] = [
       },
       {
         title: 'Make it tag-sized',
-        text: 'With the box selected, type 50 in Width, 20 in Depth and 4 in Height in Properties on the left. Or press P and drag its top face down.',
+        text: 'With the box selected, type 50 in Width, 20 in Depth and 4 in Height in Properties on the left. Or press Q and drag its top face down.',
         point: '.props .field',
         done: (c) => {
           const b = tagBox(c)?.node;

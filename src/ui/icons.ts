@@ -1,5 +1,18 @@
 // 24×24 stroke icons drawn for this app.
 export const ICONS = {
+  orbit: '<ellipse cx="12" cy="12" rx="9" ry="4.2"/><path d="M12 3a4.2 9 0 0 1 0 18"/><path d="M18.6 6.4l1.6-.4-.3 1.7"/>',
+  pan: '<path d="M12 3v18M3 12h18"/><path d="M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"/>',
+  zoom: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5h5M10.5 8v5"/>',
+  lookat: '<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><path d="M12 9l-3 3h6z"/>',
+  display: '<rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 20h8M12 17v3"/><path d="M7 13l3-4 3 3 2-2 2 3"/>',
+  first: '<path d="M6 5v14M18 5l-9 7 9 7z"/>',
+  prev: '<path d="M16 5l-9 7 9 7z"/>',
+  next: '<path d="M8 5l9 7-9 7z"/>',
+  last: '<path d="M18 5v14M6 5l9 7-9 7z"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c1.4 0 2-1 1.6-2.1-.5-1.3.4-2.4 1.8-2.4H18a3 3 0 0 0 3-3C21 7.6 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10" cy="7" r="1.2"/><circle cx="15" cy="7.5" r="1.2"/>',
+  origin: '<circle cx="12" cy="12" r="1.6"/><path d="M12 12h9M12 12V3M12 12l-6.5 6.5"/>',
+  marker: '<path d="M12 3v18"/><path d="M8 3h8l-4 4z"/>',
   box: '<path d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path d="M4 8l8 4 8-4M12 12v8"/>',
   cylinder: '<ellipse cx="12" cy="6" rx="7" ry="2.6"/><path d="M5 6v12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6"/>',
   tube: '<ellipse cx="12" cy="6" rx="7" ry="2.6"/><ellipse cx="12" cy="6" rx="3.2" ry="1.1"/><path d="M5 6v12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6"/>',

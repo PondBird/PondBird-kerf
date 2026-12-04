@@ -15,7 +15,7 @@ import { dot, rod } from './edges-tool';
 import { numberField, segmented, setting, type BuildTool } from './tool';
 
 const fmt = (v: number) => String(Math.round(v * 10) / 10);
-type DrawShape = 'outline' | 'rect' | 'circle';
+export type DrawShape = 'outline' | 'rect' | 'circle';
 
 interface Plane {
   origin: Vector3;
@@ -237,7 +237,7 @@ export function createDrawTool(app: App): BuildTool {
     radiusField.el.hidden = shape.get() === 'circle';
   }
 
-  const tool: BuildTool = {
+  const tool: BuildTool & { startShape?: DrawShape } = {
     kind: 'draw',
     label: 'Draw',
     cursor: 'crosshair',
@@ -317,7 +317,14 @@ export function createDrawTool(app: App): BuildTool {
       if (e.key === 'Backspace' || e.key === 'Delete') { tool.back!(); return true; }
       return false;
     },
-    refresh() { syncBar(); },
+    refresh() {
+      // Line (L), Rectangle (R) and Circle (C) start the tool with that shape
+      if (tool.startShape) {
+        if (tool.startShape !== shape.get()) { shape.set(tool.startShape); reset(); shapeSeg.update(); }
+        tool.startShape = undefined;
+      }
+      syncBar();
+    },
     stop() { reset(); at = null; candidate = null; },
   };
   syncBar();

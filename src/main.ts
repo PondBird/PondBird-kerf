@@ -12,6 +12,11 @@ import { createLegend, createSimPanel } from './ui/simpanel';
 import { createRunPanel } from './ui/runpanel';
 import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
+import { createCommands, type Commands } from './ui/commands';
+import { openToolbox } from './ui/toolbox';
+import { openMarkingMenu } from './ui/marking-menu';
+import { createViewCube } from './ui/viewcube';
+import { createNavBar } from './ui/navbar';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
 import { mountGuide } from './ui/guide';
@@ -23,7 +28,6 @@ import { storage } from './storage';
 import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
 import { h, isTyping, menuButton, svgIcon } from './ui/dom';
-import type { ViewName } from './viewport/viewport';
 import { CABLES, cableType } from './core/route';
 
 async function start() {
@@ -115,18 +119,11 @@ async function start() {
     onclick: () => app.setCostOpen(!app.costOpen),
   });
   costPanel.el.id = 'cost-panel';
-  const viewBtn = (name: ViewName, label: string) => h('button', {
-    class: 'view-btn', type: 'button', dataset: { view: name },
-    title: name === 'iso' ? 'Look from an angle' : `Look from the ${name}. With a part selected, a drawing grid goes on its ${name === 'right' ? 'right side' : name} face`,
-    onclick: () => {
-      if (name === 'iso') { app.hideGrid(); app.viewport.setView(name); } else app.showGrid(name);
-    },
-  }, label);
-  const orthoBtn = h('button', { class: 'view-btn', type: 'button', title: 'Orthographic projection', onclick: () => { app.viewport.setProjection(!app.viewport.isOrtho); render(); } }, svgIcon(ICONS.ortho, 15));
-  const views = h('div', { class: 'view-bar', role: 'group', 'aria-label': 'Camera views' },
-    viewBtn('iso', 'Iso'), viewBtn('top', 'Top'), viewBtn('front', 'Front'), viewBtn('right', 'Right'),
-    h('button', { class: 'view-btn', type: 'button', title: 'Fit all (F)', 'aria-label': 'Fit all', onclick: () => app.viewport.fitAll() }, svgIcon(ICONS.fit, 15)),
-    orthoBtn);
+  // Fusion-style navigation: the ViewCube, the navigation bar, every command by key,
+  // the toolbox (S) and the marking menu (right-click)
+  const commands: Commands = createCommands(app, { openToolbox: () => openToolbox(commands) });
+  const viewcube = createViewCube(app);
+  const navbar = createNavBar(app);
   const emptyCard = h('div', { class: 'stage-empty', hidden: true },
     h('h2', {}, 'Your design is empty'),
     h('p', {}, 'Add a first shape, start from a template, or describe what you need to the assistant.'),
@@ -159,11 +156,17 @@ async function start() {
     h('button', { class: 'btn small primary', type: 'button', onclick: () => app.startTool('draw') }, svgIcon(ICONS.draw, 14), 'Draw on it'),
     h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.hideGrid() }, 'Hide grid'));
   let shownTool: unknown = null;
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, views, routeBar, toolBar, gridBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
   app.mount(viewportEl);
+  app.viewport.onFrame = viewcube.update;
+  app.viewport.onClickPick = (e) => navbar.pick(e);
+  app.viewport.onContextClick = (e, id) => {
+    if (id && !app.store.selection.includes(id) && app.mode === 'design' && !app.tool) app.store.select([id]);
+    openMarkingMenu(app, commands, e.clientX, e.clientY);
+  };
   mountGuide(app, stage);
   app.viewport.onMeasure = (text) => app.setStatus(text ?? '');
 
@@ -204,12 +207,11 @@ async function start() {
     else if (isRun) runPanel.render();
     else { tree.render(); props.render(); }
     legend.render();
-    orthoBtn.setAttribute('aria-pressed', String(app.viewport.isOrtho));
+    navbar.render();
     routeBar.hidden = !app.routing;
     const wp = app.workPlane;
     gridBar.hidden = !wp || !!app.tool || !!app.routing || !!app.mounting;
     if (wp) gridText.textContent = `Grid on ${wp.label}, ${wp.step} mm squares`;
-    for (const b of views.querySelectorAll<HTMLButtonElement>('[data-view]')) b.setAttribute('aria-pressed', String(!!wp && b.dataset.view === wp.view));
     toolBar.hidden = !app.tool;
     if (app.tool && (shownTool !== app.tool || shownLabel !== app.tool.label)) {
       const op = app.tool.kind === 'combine' ? (app.tool as { op?: 'union' | 'subtract' | 'intersect' }).op : undefined;
@@ -273,9 +275,9 @@ async function start() {
   }
   function designHint(selected: number, bodies: number) {
     if (!bodies) return 'Add a shape from the toolbar to begin. Drag to orbit, right-drag to pan, scroll to zoom.';
-    if (selected === 1) return 'Edit sizes and position on the left. G moves, R rotates, Ctrl+D duplicates. Shift-click another part to combine them.';
+    if (selected === 1) return 'Edit sizes and position on the left. M moves, Shift+R rotates, F rounds edges, A sets the material. Right-click for more, or press S to search.';
     if (selected > 1) return 'Join merges the selected bodies. Cut keeps the first one you selected and removes the others from it.';
-    return 'Click a part to select it. Drag to orbit, right-drag to pan, scroll to zoom. Press ? for help.';
+    return 'Click a part to select it. Drag to orbit, right-drag to pan, scroll to zoom. Right-click for commands, S to search, ? for help.';
   }
   const schedule = () => { if (!frame) frame = requestAnimationFrame(render); };
   app.onChange(schedule);
@@ -287,79 +289,52 @@ async function start() {
     if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); app.save(); return; }
     if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); app.open(); return; }
     if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); if (!document.querySelector('dialog[open]')) openPrint(app); return; }
-    if (isTyping(e)) return;
+    if (isTyping(e) || document.querySelector('dialog[open]')) return;
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.store.redo(); else app.store.undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); app.store.redo(); return; }
     if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); app.duplicateSelected(); return; }
     if (mod || e.altKey) return;
     if (app.tool && e.key !== 'Escape' && app.tool.key?.(e)) { e.preventDefault(); return; }
+    const k = e.key.toLowerCase();
+    // while a component is being placed, R turns it and F flips it
+    if (app.mounting && (k === 'r' || k === 'f')) {
+      e.preventDefault();
+      if (k === 'r') app.viewport.mountTurn(); else app.viewport.mountFlip();
+      return;
+    }
     switch (e.key) {
       case 'Delete':
       case 'Backspace':
         if (app.mode === 'design') app.deleteSelected();
-        break;
+        return;
       case 'Escape':
-        if (app.tool) app.toolEscape();
+        if (navbar.cancel()) { /* Look at is off */ }
+        else if (app.tool) app.toolEscape();
         else if (app.routing) app.cancelRoute();
         else if (app.mounting) app.cancelMount();
         else if (app.facePick) app.setFacePick(null);
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
         else if (app.viewport.pushPull) app.viewport.setPushPull(false);
         else if (app.viewport.measuring) app.viewport.setMeasuring(false);
+        else if (app.viewport.gizmoMode) app.viewport.setGizmoMode(null);
         else if (app.workPlane) app.hideGrid();
         else app.store.select([]);
         render();
-        break;
-      case 'g': case 'G':
-      case 'r': case 'R': {
-        if (app.mounting) { app.viewport.mountTurn(); break; }
-        if (app.mode !== 'design') break;
-        const mode = e.key.toLowerCase() === 'g' ? 'translate' : 'rotate';
-        const was = app.viewport.pushPull || app.viewport.measuring || !!app.tool;
-        app.stopTool();
-        app.viewport.setMeasuring(false);
-        app.viewport.setPushPull(false);
-        app.viewport.setGizmoMode(app.viewport.gizmoMode === mode && !was ? null : mode);
-        render();
-        break;
-      }
-      case 'p': case 'P':
-        if (app.mode === 'design') { app.viewport.setPushPull(!app.viewport.pushPull); render(); }
-        break;
-      case 'e': case 'E':
-        if (app.mode === 'design') app.startTool('edges');
-        break;
-      case 'h': case 'H':
-        if (app.mode === 'design') app.startTool('drill');
-        break;
-      case 'd': case 'D':
-        if (app.mode === 'design') app.startTool('draw');
-        break;
-      case 'c': case 'C':
-        if (app.mode === 'design') app.startTool('connect');
-        break;
-      case 'w': case 'W':
-        if (app.mode === 'simulate') break;
-        if (app.routing) app.cancelRoute(); else app.startRoute();
-        break;
-      case 'm': case 'M':
-        if (app.mode === 'design') { app.viewport.setMeasuring(!app.viewport.measuring); render(); }
-        break;
+        return;
       case ' ':
         if (app.mode !== 'run') return;
         e.preventDefault();
         app.setRunPlaying(!app.run.playing);
-        break;
-      case '?':
-        openHelp(app);
-        break;
-      case 'f': case 'F':
-        if (app.mounting) app.viewport.mountFlip();
-        else if (app.store.selection.length) app.viewport.fitSelection(); else app.viewport.fitAll();
-        break;
-      default:
+        return;
+      case 'g': case 'G':
+        // G moves too, as before
+        if (app.mode === 'design') { e.preventDefault(); commands.run('modify.move'); }
         return;
     }
+    const c = commands.forKey(e);
+    if (!c) return;
+    e.preventDefault();
+    commands.run(c.id);
   });
 
   window.addEventListener('beforeunload', () => app.cancelSim());

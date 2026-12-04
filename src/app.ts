@@ -757,7 +757,7 @@ export class App {
     const box = body ? this.worldBox(body) : null;
     this.viewport.setView(view, true, box ?? undefined);
     if (plane) {
-      this.setStatus(`A drawing grid on ${plane.label}: ${spacingText(plane)}. Draw (D) draws on it; Esc hides it.`);
+      this.setStatus(`A drawing grid on ${plane.label}: ${spacingText(plane)}. Line (L), Rectangle (R) and Circle (C) draw on it; Esc hides it.`);
     } else if (this.mode === 'design' && !this.tool) {
       this.setStatus('Select a part first to put a drawing grid on its face.');
     }
@@ -1251,6 +1251,25 @@ export class App {
   toggleVisible(id: string) {
     const n = this.store.doc.nodes[id];
     if (n) this.tryApply(n.visible ? `Hide ${n.name}` : `Show ${n.name}`, (d) => updateNode(d, id, { visible: !n.visible }));
+  }
+
+  /** Shows only these bodies (the whole bodies they are part of), or every body again with null. */
+  isolate(ids: string[] | null) {
+    const doc = this.store.doc;
+    const keep = ids ? new Set(ids.filter((id) => doc.nodes[id]).map((id) => topLevelOf(doc, id))) : null;
+    this.tryApply(keep ? 'Show only the selection' : 'Show all', (d) => {
+      for (const id of d.order) d.nodes[id].visible = keep ? keep.has(id) : true;
+      return true;
+    });
+  }
+
+  /** Shows or hides several top-level bodies at once (a browser folder's eye). */
+  setVisible(ids: string[], visible: boolean) {
+    if (!ids.length) return;
+    this.tryApply(visible ? 'Show' : 'Hide', (d) => {
+      for (const id of ids) if (d.nodes[id] && !d.nodes[id].parent) d.nodes[id].visible = visible;
+      return true;
+    });
   }
 
   /** Highlights overlaps between visible bodies. */

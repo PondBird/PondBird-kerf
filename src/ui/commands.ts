@@ -1,0 +1,156 @@
+/**
+ * Every command in one list, with its key: the keyboard, the toolbox search
+ * (S) and the right-click marking menu all work from it. The keys follow the
+ * usual CAD ones: L line, R rectangle, C circle, E extrude, Q press pull,
+ * F fillet, H hole, J joint, A appearance, I measure, M move, S search.
+ */
+import type { App } from '../app';
+import type { ShapeType } from '../core/types';
+import { ICONS } from './icons';
+import { openLibrary } from './library';
+import { openShapes } from './shapes';
+import { openPrint } from './print-dialog';
+import { openHelp } from './help';
+import { openAppearance } from './appearance';
+import { goHome } from './viewcube';
+import { startCombine } from '../tools/combine-tool';
+import { toast } from './dom';
+import { Vector3 } from 'three';
+
+export type CommandGroup = 'Sketch' | 'Create' | 'Modify' | 'Assemble' | 'Inspect' | 'View' | 'Edit' | 'File';
+
+export interface Command {
+  id: string;
+  label: string;
+  /** The key that runs it, as shown: "L", "Shift+F". */
+  key?: string;
+  icon: keyof typeof ICONS;
+  group: CommandGroup;
+  /** What it does, in a few words. */
+  hint: string;
+  /** Other words people search for it by. */
+  also?: string;
+  run(): void;
+  /** False when it cannot run now (nothing selected, the wrong workspace). */
+  enabled?(): boolean;
+}
+
+export interface Commands {
+  list: Command[];
+  get(id: string): Command | undefined;
+  /** Runs a command by id and remembers it as the last one. */
+  run(id: string): void;
+  /** The command a key press runs, if any. */
+  forKey(e: KeyboardEvent): Command | undefined;
+  last(): Command | undefined;
+}
+
+export function createCommands(app: App, more: { openToolbox: () => void }): Commands {
+  const design = () => app.mode === 'design';
+  const selected = () => design() && app.store.selection.some((id) => app.store.doc.nodes[id]);
+  const draw = (shape: 'outline' | 'rect' | 'circle') => () => app.startTool('draw', { startShape: shape });
+  const gizmo = (mode: 'translate' | 'rotate') => () => {
+    app.stopTool();
+    app.viewport.setMeasuring(false);
+    app.viewport.setPushPull(false);
+    app.viewport.setGizmoMode(mode);
+    if (!app.store.selection.length) app.setStatus(`Select a part to ${mode === 'translate' ? 'move' : 'rotate'} it with the arrows.`);
+    app.emit();
+  };
+  const pushPull = () => {
+    app.stopTool();
+    app.viewport.setPushPull(true);
+    app.emit();
+  };
+  const shape = (s: ShapeType, label: string, also = ''): Command => ({
+    id: `shape.${s}`, label, icon: s as keyof typeof ICONS, group: 'Create', hint: `Add a ${label.toLowerCase()}`, also, enabled: design,
+    run: () => app.addShape(s),
+  });
+  const look = (name: 'top' | 'front' | 'right' | 'back' | 'left' | 'bottom', label: string): Command => ({
+    id: `view.${name}`, label: `Look from the ${label}`, icon: 'views', group: 'View', hint: `Straight at the ${label}; with a part selected, a drawing grid goes on its face`,
+    run: () => { if (design() && app.store.selection.length) app.showGrid(name); else { app.hideGrid(); app.viewport.setView(name); } },
+  });
+  const style = (s: 'shaded' | 'edges' | 'wireframe', label: string): Command => ({
+    id: `display.${s}`, label, icon: 'display', group: 'View', hint: 'Visual style', also: 'visual style display',
+    run: () => { app.viewport.setVisualStyle(s); app.emit(); },
+  });
+
+  const list: Command[] = [
+    // sketch
+    { id: 'sketch.line', label: 'Line', key: 'L', icon: 'draw', group: 'Sketch', hint: 'Draw an outline corner by corner, then raise or cut it', also: 'sketch outline polyline polygon', enabled: design, run: draw('outline') },
+    { id: 'sketch.rect', label: 'Rectangle', key: 'R', icon: 'profile', group: 'Sketch', hint: 'Draw a rectangle by two corners', also: 'sketch square', enabled: design, run: draw('rect') },
+    { id: 'sketch.circle', label: 'Circle', key: 'C', icon: 'hole', group: 'Sketch', hint: 'Draw a circle: the middle, then the edge', also: 'sketch round', enabled: design, run: draw('circle') },
+    // create
+    { id: 'create.extrude', label: 'Extrude', key: 'E', icon: 'extrude', group: 'Create', hint: 'Drag a flat face out to add material, or in to cut', also: 'push pull pad boss', enabled: design, run: pushPull },
+    shape('box', 'Box'), shape('cylinder', 'Cylinder'), shape('tube', 'Tube', 'pipe'), shape('sphere', 'Sphere', 'ball'),
+    shape('cone', 'Cone'), shape('torus', 'Torus', 'ring donut'), shape('gear', 'Gear', 'spur'),
+    { id: 'create.shapes', label: 'More shapes…', icon: 'plus', group: 'Create', hint: 'Wedges, polygons, text and more', also: 'gallery primitives', enabled: design, run: () => openShapes(app) },
+    { id: 'create.pattern', label: 'Pattern in a row', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts', also: 'array copy linear', enabled: selected, run: () => app.patternSelected('linear') },
+    { id: 'create.circular', label: 'Pattern around', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts in a circle', also: 'array circular polar', enabled: selected, run: () => app.patternSelected('circular') },
+    { id: 'create.mirror', label: 'Mirror', icon: 'pattern', group: 'Create', hint: 'Mirror the selected parts', also: 'symmetry', enabled: selected, run: () => app.patternSelected('mirror') },
+    // modify
+    { id: 'modify.presspull', label: 'Press Pull', key: 'Q', icon: 'pushpull', group: 'Modify', hint: 'Drag a face to make a part longer or shorter', also: 'push pull offset face', enabled: design, run: pushPull },
+    { id: 'modify.fillet', label: 'Fillet', key: 'F', icon: 'fillet', group: 'Modify', hint: 'Round edges, straight or curved', also: 'round edge radius', enabled: design, run: () => app.startTool('edges', { startKind: 'round' }) },
+    { id: 'modify.chamfer', label: 'Chamfer', icon: 'fillet', group: 'Modify', hint: 'Bevel edges with a flat cut', also: 'bevel edge', enabled: design, run: () => app.startTool('edges', { startKind: 'chamfer' }) },
+    { id: 'modify.hole', label: 'Hole', key: 'H', icon: 'drill', group: 'Modify', hint: 'Drill a clearance, tapped, counterbored or countersunk hole', also: 'drill tapped counterbore countersink screw', enabled: design, run: () => app.startTool('drill') },
+    { id: 'modify.join', label: 'Join', icon: 'union', group: 'Modify', hint: 'Make bodies one solid', also: 'combine union merge boolean', enabled: design, run: () => startCombine(app, 'union') },
+    { id: 'modify.cut', label: 'Cut', icon: 'subtract', group: 'Modify', hint: 'Cut bodies away from another', also: 'combine subtract boolean', enabled: design, run: () => startCombine(app, 'subtract') },
+    { id: 'modify.intersect', label: 'Intersect', icon: 'intersect', group: 'Modify', hint: 'Keep where bodies overlap', also: 'combine common boolean', enabled: design, run: () => startCombine(app, 'intersect') },
+    { id: 'modify.move', label: 'Move', key: 'M', icon: 'move', group: 'Modify', hint: 'Move the selected part with arrows (G also works)', also: 'translate drag', enabled: design, run: gizmo('translate') },
+    { id: 'modify.rotate', label: 'Rotate', key: 'Shift+R', icon: 'rotate', group: 'Modify', hint: 'Turn the selected part with rings', also: 'turn spin', enabled: design, run: gizmo('rotate') },
+    { id: 'modify.appearance', label: 'Appearance', key: 'A', icon: 'palette', group: 'Modify', hint: 'Material and colour of the selected parts', also: 'material colour color paint', enabled: selected, run: () => openAppearance(app) },
+    { id: 'modify.drop', label: 'Drop to the ground', icon: 'align', group: 'Modify', hint: 'Put the selected parts down on the grid', enabled: selected, run: () => app.dropSelected() },
+    // assemble
+    { id: 'assemble.joint', label: 'Joint', key: 'J', icon: 'connect', group: 'Assemble', hint: 'Connect parts: a gear on a shaft, a pin in a hole, gears meshing', also: 'connect mate shaft gear', enabled: design, run: () => app.startTool('connect') },
+    { id: 'assemble.components', label: 'Insert component…', icon: 'motor', group: 'Assemble', hint: 'Motors, fans, batteries, sensors, screws', also: 'library part motor fan battery', run: () => openLibrary(app) },
+    { id: 'assemble.wire', label: 'Route wire', key: 'W', icon: 'route', group: 'Assemble', hint: 'Run a wire, tube or hose between two parts', also: 'cable hose tube', enabled: () => app.mode !== 'simulate', run: () => (app.routing ? app.cancelRoute() : app.startRoute()) },
+    // inspect
+    { id: 'inspect.measure', label: 'Measure', key: 'I', icon: 'measure', group: 'Inspect', hint: 'Distance between two points', also: 'distance dimension inspect', enabled: design, run: () => { app.stopTool(); app.viewport.setMeasuring(!app.viewport.measuring); app.emit(); } },
+    // view
+    { id: 'view.home', label: 'Home view', key: 'Home', icon: 'home', group: 'View', hint: 'The view saved as Home', run: () => goHome(app) },
+    { id: 'view.fit', label: 'Fit to view', key: 'Shift+F', icon: 'fit', group: 'View', hint: 'Zoom so everything, or the selection, fits', also: 'zoom all extents', run: () => (app.store.selection.length ? app.viewport.fitSelection() : app.viewport.fitAll()) },
+    { id: 'view.iso', label: 'Look from an angle', icon: 'views', group: 'View', hint: 'The isometric view', also: 'iso isometric', run: () => { app.hideGrid(); app.viewport.lookFrom(new Vector3(1, -1, 1)); } },
+    look('top', 'top'), look('front', 'front'), look('right', 'right'), look('back', 'back'), look('left', 'left'), look('bottom', 'bottom'),
+    { id: 'view.ortho', label: 'Orthographic / perspective', icon: 'ortho', group: 'View', hint: 'Switch the camera projection', also: 'parallel projection', run: () => { app.viewport.setProjection(!app.viewport.isOrtho); app.emit(); } },
+    style('shaded', 'Shaded'), style('edges', 'Shaded with visible edges'), style('wireframe', 'Wireframe'),
+    { id: 'view.grid', label: 'Ground grid on or off', icon: 'grid', group: 'View', hint: 'The grid on the ground', run: () => { app.viewport.setGroundGrid(!app.viewport.groundGridVisible); app.emit(); } },
+    // edit
+    { id: 'edit.undo', label: 'Undo', key: 'Ctrl+Z', icon: 'undo', group: 'Edit', hint: 'Undo the last change', enabled: () => app.store.canUndo, run: () => app.store.undo() },
+    { id: 'edit.redo', label: 'Redo', key: 'Ctrl+Shift+Z', icon: 'redo', group: 'Edit', hint: 'Redo', enabled: () => app.store.canRedo, run: () => app.store.redo() },
+    { id: 'edit.duplicate', label: 'Duplicate', key: 'Ctrl+D', icon: 'copy', group: 'Edit', hint: 'Copy the selected parts', also: 'copy clone', enabled: selected, run: () => app.duplicateSelected() },
+    { id: 'edit.delete', label: 'Delete', key: 'Delete', icon: 'trash', group: 'Edit', hint: 'Delete the selected parts', also: 'remove', enabled: selected, run: () => app.deleteSelected() },
+    { id: 'edit.ungroup', label: 'Ungroup', icon: 'ungroup', group: 'Edit', hint: 'Split a joined body or pattern into its parts', also: 'split explode', enabled: selected, run: () => app.ungroupSelected() },
+    // file
+    { id: 'file.print', label: '3D print…', key: 'Ctrl+P', icon: 'printer3d', group: 'File', hint: 'Slice for your printer: G-code or 3MF', also: 'slice gcode 3mf printer', run: () => openPrint(app) },
+    { id: 'file.stl', label: 'Export STL', icon: 'download', group: 'File', hint: 'For printing', also: 'download save', run: () => app.exportAs('stl') },
+    { id: 'file.save', label: 'Save to file', key: 'Ctrl+S', icon: 'download', group: 'File', hint: 'Download the design', run: () => app.save() },
+    { id: 'help', label: 'Help and keys', key: '?', icon: 'help', group: 'File', hint: 'How Kerf works, and every key', also: 'shortcuts keyboard', run: () => openHelp(app) },
+    { id: 'toolbox', label: 'Search commands', key: 'S', icon: 'search', group: 'File', hint: 'Find any command by name', also: 'toolbox find', run: () => more.openToolbox() },
+  ];
+
+  const byId = new Map(list.map((c) => [c.id, c]));
+  let lastId: string | null = null;
+  const keyOf = (e: KeyboardEvent) => {
+    const k = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toUpperCase() : e.key;
+    return `${e.ctrlKey || e.metaKey ? 'Ctrl+' : ''}${e.shiftKey && k !== '?' ? 'Shift+' : ''}${k}`;
+  };
+  return {
+    list,
+    get: (id) => byId.get(id),
+    run(id) {
+      const c = byId.get(id);
+      if (!c) return;
+      if (c.enabled && !c.enabled()) {
+        toast(app.mode !== 'design' ? `${c.label} works in the Design workspace.` : `Select a part first, then ${c.label}.`);
+        return;
+      }
+      if (id !== 'toolbox' && !id.startsWith('edit.')) lastId = id;
+      c.run();
+    },
+    forKey(e) {
+      const k = keyOf(e);
+      return list.find((c) => c.key === k);
+    },
+    last: () => (lastId ? byId.get(lastId) : undefined),
+  };
+}

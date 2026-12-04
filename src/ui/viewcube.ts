@@ -1,0 +1,156 @@
+/**
+ * The view cube, top right of the 3D view. Click a face to look straight at
+ * it (with a part selected, a drawing grid goes on that face of the part), an
+ * edge or a corner to look from between them, or drag the cube to turn the
+ * view. The house goes to the Home view; right-click sets Home to the view
+ * you have now.
+ */
+import { Matrix4, Vector3 } from 'three';
+import type { App } from '../app';
+import type { GridView } from '../core/workplane';
+import { storage } from '../storage';
+import { ICONS } from './icons';
+import { h, openMenuAt, svgIcon } from './dom';
+
+const SIZE = 84;
+const HOME_KEY = 'kerf.view.home';
+const ISO: [number, number, number] = [1, -1.15, 0.85];
+
+interface Face { name: GridView; label: string; n: Vector3; u: Vector3; v: Vector3 }
+
+const V = (x: number, y: number, z: number) => new Vector3(x, y, z);
+const FACES: Face[] = [
+  { name: 'top', label: 'TOP', n: V(0, 0, 1), u: V(1, 0, 0), v: V(0, 1, 0) },
+  { name: 'bottom', label: 'BOTTOM', n: V(0, 0, -1), u: V(1, 0, 0), v: V(0, -1, 0) },
+  { name: 'front', label: 'FRONT', n: V(0, -1, 0), u: V(1, 0, 0), v: V(0, 0, 1) },
+  { name: 'back', label: 'BACK', n: V(0, 1, 0), u: V(-1, 0, 0), v: V(0, 0, 1) },
+  { name: 'right', label: 'RIGHT', n: V(1, 0, 0), u: V(0, 1, 0), v: V(0, 0, 1) },
+  { name: 'left', label: 'LEFT', n: V(-1, 0, 0), u: V(0, -1, 0), v: V(0, 0, 1) },
+];
+
+/** The face a direction looks straight at, if it is one. */
+function faceOf(d: Vector3): GridView | null {
+  const f = FACES.find((x) => x.n.dot(d) > 0.999);
+  return f ? f.name : null;
+}
+
+function describe(d: Vector3): string {
+  const parts: string[] = [];
+  if (d.z > 0.5) parts.push('top'); else if (d.z < -0.5) parts.push('bottom');
+  if (d.y < -0.5) parts.push('front'); else if (d.y > 0.5) parts.push('back');
+  if (d.x > 0.5) parts.push('right'); else if (d.x < -0.5) parts.push('left');
+  return parts.join(', ');
+}
+
+export function homeDirection(): Vector3 {
+  try {
+    const v = JSON.parse(storage.get(HOME_KEY) ?? 'null');
+    if (Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) return new Vector3(...v).normalize();
+  } catch { /* the default */ }
+  return new Vector3(...ISO).normalize();
+}
+
+export function goHome(app: App) {
+  app.hideGrid();
+  app.viewport.lookFrom(homeDirection(), true, app.viewport.sceneBounds());
+}
+
+export function createViewCube(app: App) {
+  const faces: { el: HTMLElement; f: Face }[] = [];
+  const cube = h('div', { class: 'vc-cube' });
+  for (const f of FACES) {
+    const zones: HTMLElement[] = [];
+    for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
+      const dir = f.n.clone().addScaledVector(f.u, i - 1).addScaledVector(f.v, 1 - j).normalize();
+      const kind = i === 1 && j === 1 ? 'face' : i === 1 || j === 1 ? 'edge' : 'corner';
+      zones.push(h('div', {
+        class: `vc-zone ${kind}`,
+        title: kind === 'face' ? `Look at the ${f.name}` : `Look from the ${describe(dir)}`,
+        dataset: { dir: dir.toArray().map((x) => x.toFixed(4)).join(',') },
+      }, kind === 'face' ? h('span', { class: 'vc-label' }, f.label) : null));
+    }
+    const el = h('div', { class: 'vc-face', dataset: { face: f.name } }, zones);
+    faces.push({ el, f });
+    cube.append(el);
+  }
+  const homeBtn = h('button', { class: 'vc-home', type: 'button', title: 'Home view (right-click the cube to change it)', 'aria-label': 'Home view', onclick: () => goHome(app) }, svgIcon(ICONS.home, 15));
+  const el = h('div', { class: 'viewcube', role: 'group', 'aria-label': 'View cube' }, h('div', { class: 'vc-scene' }, cube), homeBtn);
+
+  const look = (dir: Vector3) => {
+    const name = faceOf(dir);
+    if (name && app.mode === 'design' && app.store.selection.length) {
+      app.showGrid(name);
+      return;
+    }
+    app.hideGrid();
+    app.viewport.lookFrom(dir);
+  };
+
+  // a click looks from that face, edge or corner; a drag turns the view
+  let drag: { x: number; y: number; moved: boolean; id: number } | null = null;
+  cube.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId };
+    cube.setPointerCapture(e.pointerId);
+  });
+  cube.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) {
+      const z = (e.target as HTMLElement).closest('.vc-zone');
+      for (const x of cube.querySelectorAll('.vc-zone.hot')) if (x !== z) x.classList.remove('hot');
+      z?.classList.add('hot');
+      return;
+    }
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    app.viewport.orbitBy(-dx * 0.012, dy * 0.012);
+  });
+  cube.addEventListener('pointerleave', () => { for (const x of cube.querySelectorAll('.vc-zone.hot')) x.classList.remove('hot'); });
+  cube.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const moved = drag.moved;
+    drag = null;
+    if (moved) return;
+    const under = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>('.vc-zone');
+    if (!under?.dataset.dir) return;
+    look(new Vector3(...under.dataset.dir.split(',').map(Number)));
+  });
+  el.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const vp = app.viewport;
+    openMenuAt(e.clientX, e.clientY, [
+      { label: 'Go Home', hint: 'Home', action: () => goHome(app) },
+      { label: 'Set current view as Home', action: () => { storage.set(HOME_KEY, JSON.stringify(vp.viewDirection().toArray())); } },
+      { label: 'Reset Home', action: () => { storage.set(HOME_KEY, JSON.stringify(ISO)); goHome(app); } },
+      'sep',
+      { label: 'Perspective', checked: !vp.isOrtho, action: () => { vp.setProjection(false); app.emit(); } },
+      { label: 'Orthographic', checked: vp.isOrtho, action: () => { vp.setProjection(true); app.emit(); } },
+      'sep',
+      { label: 'Fit all', hint: 'Shift+F', action: () => vp.fitAll() },
+    ]);
+  });
+
+  // follow the camera
+  const R = new Matrix4(), A = new Matrix4(), C = new Matrix4().makeScale(1, -1, 1), T = new Matrix4(), M = new Matrix4();
+  const half = SIZE / 2;
+  let last = '';
+  const update = () => {
+    const cam = app.viewport.camera;
+    R.extractRotation(cam.matrixWorldInverse);
+    const key = R.elements.map((x) => x.toFixed(4)).join(',');
+    if (key === last) return;
+    last = key;
+    T.makeTranslation(half, half, 0);
+    for (const { el: fe, f } of faces) {
+      const mv = f.v.clone().negate();
+      A.makeBasis(f.u, mv, f.n).setPosition(f.n.clone().multiplyScalar(half).addScaledVector(f.u, -half).addScaledVector(f.v, half));
+      M.copy(T).multiply(C).multiply(R).multiply(A);
+      fe.style.transform = `matrix3d(${M.elements.map((x) => x.toFixed(5)).join(',')})`;
+      // only the faces turned towards you; the cube is convex, so they never overlap
+      fe.style.visibility = f.n.clone().applyMatrix4(R).z > 0.02 ? '' : 'hidden';
+    }
+  };
+  return { el, update };
+}

@@ -118,7 +118,7 @@ export function createEdgesTool(app: App): BuildTool {
     ruleBtn('top', 'Top edges', 'Only the edges around faces that face up'),
     ruleBtn('upright', 'Upright edges', 'Only the edges that stand straight up, like the corners of a box'));
 
-  const tool: BuildTool = {
+  const tool: BuildTool & { startKind?: EdgeMod['kind'] } = {
     kind: 'edges',
     label: 'Round edges',
     cursor: 'pointer',
@@ -178,7 +178,12 @@ export function createEdgesTool(app: App): BuildTool {
       app.setStatus(`${kind.get() === 'round' ? 'Rounded' : 'Bevelled'} an edge of ${name} by ${fmt(s)} mm. Click more edges, or Esc to stop. Change or remove it under Edges in Properties.`);
     },
     leave() { hover = null; draw(); },
-    refresh() { kindSeg.update(); sizeField.update(); },
+    refresh() {
+      // Fillet (F) and Chamfer start the tool on rounds or bevels
+      if (tool.startKind) { kind.set(tool.startKind); tool.startKind = undefined; }
+      kindSeg.update();
+      sizeField.update();
+    },
     stop() { hover = null; },
   };
   return tool;

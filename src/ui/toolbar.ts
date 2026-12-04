@@ -34,15 +34,15 @@ export function createToolbar(app: App) {
     { label: 'Circular pattern', hint: 'bolt circles', action: () => app.patternSelected('circular') },
     { label: 'Mirror', hint: 'across YZ', action: () => app.patternSelected('mirror') },
   ]);
-  const pushPull = tool('pushpull', 'Push/pull', 'Drag a flat face to make a part longer or shorter, or to extrude it (P)', () => {
+  const pushPull = tool('pushpull', 'Push/pull', 'Drag a flat face to make a part longer or shorter, or to extrude it (Q, or E to extrude)', () => {
     app.viewport.setPushPull(!app.viewport.pushPull);
     update();
   });
   const toolBtns: Record<Exclude<ToolKind, 'combine'>, HTMLButtonElement> = {
-    draw: tool('draw', 'Draw', 'Draw an outline, rectangle or circle on the ground or a face, then raise it or cut it in (D)', () => app.startTool('draw')),
+    draw: tool('draw', 'Draw', 'Draw an outline, rectangle or circle on the ground or a face, then raise it or cut it in (L line, R rectangle, C circle)', () => app.startTool('draw')),
     drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
-    edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (E)', () => app.startTool('edges')),
-    connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole, or mesh two gears (C)', () => app.startTool('connect')),
+    edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (F)', () => app.startTool('edges')),
+    connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole, or mesh two gears (J)', () => app.startTool('connect')),
   };
   const align = tool('align', 'Align', 'Line the selected bodies up with the first one you selected');
   menuButton(align, () => {
@@ -64,9 +64,9 @@ export function createToolbar(app: App) {
       { label: 'Drop to the ground', hint: 'selected bodies', disabled: !app.store.selection.length, action: () => app.dropSelected() },
     ];
   });
-  const move = tool('move', 'Move', 'Move the selected part (G)', () => setGizmo('translate'));
-  const rotate = tool('rotate', 'Rotate', 'Rotate the selected part (R)', () => setGizmo('rotate'));
-  const measure = tool('measure', 'Measure', 'Measure between two points (M)', () => app.viewport.setMeasuring(!measuring()));
+  const move = tool('move', 'Move', 'Move the selected part (M or G)', () => setGizmo('translate'));
+  const rotate = tool('rotate', 'Rotate', 'Rotate the selected part (Shift+R)', () => setGizmo('rotate'));
+  const measure = tool('measure', 'Measure', 'Measure between two points (I)', () => app.viewport.setMeasuring(!measuring()));
   const setGizmo = (mode: 'translate' | 'rotate') => {
     app.viewport.setMeasuring(false);
     const was = app.viewport.pushPull || !!app.tool;
