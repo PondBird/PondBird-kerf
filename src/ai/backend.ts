@@ -13,6 +13,9 @@ import { extLink, keySetup, maskKey, modelLabel } from '../ui/keysetup';
 import { ICONS } from '../ui/icons';
 import { h, svgIcon, toast } from '../ui/dom';
 
+/** Kerf inside Claude, where the assistant runs on the viewer's own Claude account. */
+export const KERF_IN_CLAUDE_URL = 'https://claude.ai/artifact/JRBmHtc2Ac1oaJmGnAmHKz';
+
 export function createBackend(ctx: ToolContext, settings: () => Settings): AssistantBackend {
   return new DesignAssistant(ctx, settings);
 }
@@ -37,7 +40,10 @@ export const BACKEND = {
     return h('div', { class: 'key-card' },
       h('h3', {}, 'Set up the assistant'),
       h('p', {}, 'The assistant is Claude, working directly on your design. It runs on your own Anthropic API key, and setup takes about two minutes.'),
-      keySetup(app, onReady));
+      keySetup(app, onReady),
+      h('div', { class: 'key-alt' },
+        h('p', {}, h('strong', {}, 'No API key? '), 'Open Kerf in Claude instead. There the assistant uses your Claude account and plan: no key, no separate bill. Save your design to a file first (File, Save to file) and open it there.'),
+        extLink(KERF_IN_CLAUDE_URL, 'Open Kerf in Claude', 'btn small ext-btn')));
   },
 
   /** A control shown with an error, such as a link to fix it. */

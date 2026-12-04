@@ -1,6 +1,7 @@
 import type { App } from '../app';
 import { BACKEND } from '@backend';
-import { AssistantError } from '../ai/types';
+import { AssistantError, type ChatImage } from '../ai/types';
+import { isImageFile, prepareImage } from '../ai/images';
 import type { ToolOutcome } from '../ai/tools';
 import { ICONS } from './icons';
 import { h, svgIcon, toast } from './dom';
@@ -83,12 +84,24 @@ export function createAssistant(app: App, openSettings: () => void) {
     'aria-label': 'Message the design assistant',
   });
   const sendBtn = h('button', { class: 'send', type: 'button', 'aria-label': 'Send' }, svgIcon(ICONS.send, 18));
+  // pictures: attach, paste or drop a photo, sketch or drawing, then ask for all of it or a part
+  const fileInput = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif', multiple: true, hidden: true, 'aria-hidden': 'true', tabindex: -1 });
+  const attachBtn = h('button', {
+    class: 'attach', type: 'button', 'aria-label': 'Attach a picture', title: 'Attach a photo, sketch or drawing (or paste or drop one here)',
+    onclick: () => fileInput.click(),
+  }, svgIcon(ICONS.image, 18));
+  const attachRow = h('div', { class: 'attachments', hidden: true, 'aria-label': 'Pictures to send' });
+  let attached: ChatImage[] = [];
+  let preparing = 0;
   const modelLabel = h('button', { class: 'model-chip', type: 'button', title: 'Change model in Settings', onclick: openSettings });
   const newChat = h('button', {
     class: 'icon-btn', type: 'button', 'aria-label': 'New conversation', title: 'New conversation',
     onclick: () => {
       if (running) return;
       app.assistant.reset();
+      for (const img of attached) URL.revokeObjectURL(img.url);
+      attached = [];
+      renderAttached();
       log.replaceChildren();
       renderEmpty();
     },
@@ -98,7 +111,8 @@ export function createAssistant(app: App, openSettings: () => void) {
       h('div', { class: 'assistant-title' }, svgIcon(ICONS.sparkle, 17), h('h2', {}, 'Assistant')),
       modelLabel, newChat),
     log,
-    h('div', { class: 'composer' }, input, sendBtn),
+    attachRow,
+    h('div', { class: 'composer' }, attachBtn, input, sendBtn, fileInput),
     h('p', { class: 'composer-note' }, BACKEND.note));
 
   let running: AbortController | null = null;
@@ -124,6 +138,7 @@ export function createAssistant(app: App, openSettings: () => void) {
     }
     log.append(h('div', { class: 'chat-empty' },
       h('p', {}, BACKEND.intro),
+      h('p', { class: 'chat-tip' }, svgIcon(ICONS.image, 15), 'Have a photo or sketch? Attach, paste or drop it here and ask for the whole thing or just one part of it.'),
       h('div', { class: 'examples' }, EXAMPLES.map((ex) => h('button', {
         class: 'example', type: 'button', onclick: () => { input.value = ex; autosize(); input.focus(); },
       }, ex)))));
@@ -140,16 +155,25 @@ export function createAssistant(app: App, openSettings: () => void) {
   };
 
   async function send() {
-    const text = input.value.trim();
-    if (!text || running) return;
+    if (running) return;
+    if (preparing) { toast('The picture is still loading. Send again in a moment.'); return; }
+    const images = attached;
+    const text = input.value.trim() || (images.length ? `Make the object in ${images.length === 1 ? 'this picture' : 'these pictures'}.` : '');
+    if (!text) return;
     if (!BACKEND.ready(app)) {
       log.replaceChildren(setupCard());
       return;
     }
     log.querySelector('.chat-empty')?.remove();
     input.value = '';
+    attached = [];
+    renderAttached();
     autosize();
-    log.append(h('div', { class: 'msg user' }, text));
+    log.append(h('div', { class: 'msg user' },
+      images.length ? h('div', { class: 'msg-images' }, images.map((img) => h('button', {
+        class: 'msg-image', type: 'button', 'aria-label': `Enlarge ${img.name}`, onclick: () => showImage(img.url, img.name),
+      }, h('img', { src: img.url, alt: img.name })))) : null,
+      text));
     const turn = h('div', { class: 'msg assistant' });
     log.append(turn);
     log.scrollTop = log.scrollHeight;
@@ -221,7 +245,7 @@ export function createAssistant(app: App, openSettings: () => void) {
           }
           scroll();
         },
-      }, running.signal);
+      }, running.signal, images);
     } catch (e) {
       const err = e instanceof AssistantError ? e : new AssistantError(e instanceof Error ? e.message : String(e), 'other');
       turn.insertBefore(h('div', { class: 'error-note', role: 'alert' }, err.message, BACKEND.errorAction(err, openSettings)), thinking);
@@ -254,13 +278,78 @@ export function createAssistant(app: App, openSettings: () => void) {
     el.classList.toggle('busy', on);
   }
 
-  function showImage(src: string) {
+  function showImage(src: string, alt = 'What the assistant saw') {
     const dlg = h('dialog', { class: 'dialog image-dialog', onclose: () => dlg.remove() },
-      h('img', { src, alt: 'What the assistant saw' }),
+      h('img', { src, alt }),
       h('form', { method: 'dialog' }, h('button', { class: 'btn', type: 'submit' }, 'Close')));
     document.body.append(dlg);
     dlg.showModal();
   }
+
+  function renderAttached() {
+    attachRow.hidden = !attached.length && !preparing;
+    attachRow.replaceChildren(
+      ...attached.map((img, i) => h('div', { class: 'attachment' },
+        h('img', { src: img.url, alt: img.name }),
+        h('button', {
+          class: 'attachment-remove', type: 'button', 'aria-label': `Remove ${img.name}`, title: 'Remove',
+          onclick: () => { URL.revokeObjectURL(img.url); attached.splice(i, 1); renderAttached(); input.focus(); },
+        }, svgIcon(ICONS.close, 12)))),
+      ...(preparing ? [h('div', { class: 'attachment loading' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }))] : []));
+    input.placeholder = attached.length
+      ? 'Say what to make: all of it, or a part (like just the bracket), and any sizes you know'
+      : 'Describe what to build or change';
+  }
+
+  async function addFiles(files: Iterable<File>) {
+    const pics = [...files].filter(isImageFile);
+    if (!pics.length) return;
+    const max = await app.assistant.maxImages().catch(() => 0);
+    if (!max) {
+      toast('Pictures cannot be sent to Claude here. Describe the part in words instead.', 'error');
+      return;
+    }
+    const room = max - attached.length;
+    if (room <= 0) { toast(`Up to ${max} pictures per message.`); return; }
+    if (pics.length > room) toast(`Up to ${max} pictures per message: added the first ${room}.`);
+    for (const f of pics.slice(0, room)) {
+      preparing++;
+      renderAttached();
+      try {
+        attached.push(await prepareImage(f, f.name || 'pasted picture'));
+      } catch (e) {
+        toast(e instanceof Error ? e.message : String(e), 'error');
+      } finally {
+        preparing--;
+        renderAttached();
+      }
+    }
+    input.focus();
+  }
+
+  fileInput.addEventListener('change', () => {
+    const files = [...(fileInput.files ?? [])];
+    fileInput.value = '';
+    void addFiles(files);
+  });
+  input.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files ?? [])].filter(isImageFile);
+    if (!files.length) return;
+    e.preventDefault();
+    void addFiles(files);
+  });
+  let dragDepth = 0;
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  el.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; el.classList.add('dropping'); });
+  el.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer!.dropEffect = 'copy'; });
+  el.addEventListener('dragleave', () => { if (dragDepth && --dragDepth === 0) el.classList.remove('dropping'); });
+  el.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    el.classList.remove('dropping');
+    void addFiles(e.dataTransfer!.files);
+  });
 
   sendBtn.addEventListener('click', () => (running ? running.abort() : send()));
   input.addEventListener('input', autosize);

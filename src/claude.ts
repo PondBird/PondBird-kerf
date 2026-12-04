@@ -22,6 +22,8 @@ export interface SampleOptions {
   tools?: SampleTool[];
   modelTier?: ModelTier;
   cache?: boolean;
+  /** Pictures shown with the last user turn (the manifest declares sample images). */
+  images?: Blob[];
 }
 
 export interface SampleResult {
@@ -33,6 +35,7 @@ export interface SampleResult {
 export interface SampleLimits {
   maxPromptBytes: number;
   tools?: { maxCount: number };
+  images?: { maxCount: number; maxInputBytes: number; mediaTypes: string[] };
   modelTiers?: string[];
 }
 

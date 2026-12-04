@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { SYSTEM_PROMPT } from './prompt';
 import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
-import { AssistantError, type AgentEvents, type AssistantBackend, type Effort } from './types';
+import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
 
 export { AssistantError, type AgentEvents, type Effort };
 
@@ -38,6 +38,11 @@ export class DesignAssistant implements AssistantBackend {
     this.messages = [];
   }
 
+  /** The API takes many pictures a message; a few keeps each request quick. */
+  async maxImages(): Promise<number> {
+    return 6;
+  }
+
   private getClient(): Anthropic {
     const { apiKey } = this.settings();
     if (!apiKey) throw new AssistantError('Add your Anthropic API key in Settings to use the assistant.', 'auth');
@@ -72,12 +77,14 @@ export class DesignAssistant implements AssistantBackend {
     return p;
   }
 
-  async send(text: string, events: AgentEvents, signal: AbortSignal): Promise<void> {
+  async send(text: string, events: AgentEvents, signal: AbortSignal, images: ChatImage[] = []): Promise<void> {
     const client = this.getClient();
     const { store, engine } = this.ctx;
     this.messages.push({
       role: 'user',
       content: [
+        // pictures go before the words that refer to them
+        ...images.map((img) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: img.mediaType, data: img.base64 } })),
         { type: 'text', text },
         { type: 'text', text: modelState(store.doc, engine, store.selection) },
       ],

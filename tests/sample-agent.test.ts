@@ -10,13 +10,13 @@ beforeAll(async () => {
   await initKernel();
 });
 
-type Call = { input: { role: string; content: string }[]; opts: { tools?: SampleTool[]; modelTier?: string; cache?: boolean } };
+type Call = { input: { role: string; content: string }[]; opts: { tools?: SampleTool[]; modelTier?: string; cache?: boolean; images?: Blob[] } };
 
 /**
  * A stand-in for the Claude runtime whose `sample` runs the given steps through run_steps.
  * Kerf looks the capability up once, so one stand-in is installed and each test swaps its script.
  */
-let current: { rounds: unknown[][]; tools?: boolean; error?: unknown; calls: Call[]; results: string[] };
+let current: { rounds: unknown[][]; tools?: boolean; images?: boolean; error?: unknown; calls: Call[]; results: string[] };
 const sample = Object.assign(async (input: Call['input'], o: Call['opts'] & { onText?: (u: { text: string; delta: string }) => void }) => {
   current.calls.push({ input, opts: o });
   if (current.error) throw current.error;
@@ -32,11 +32,15 @@ const sample = Object.assign(async (input: Call['input'], o: Call['opts'] & { on
   return { text: 'Done.', truncated: false, modelTierApplied: o.modelTier };
 }, {
   json: async () => ({ reply: 'Made it.', steps: current.rounds[0] ?? [] }),
-  limits: async () => ({ maxPromptBytes: 262144, ...(current.tools === false ? {} : { tools: { maxCount: 8 } }) }),
+  limits: async () => ({
+    maxPromptBytes: 262144,
+    ...(current.tools === false ? {} : { tools: { maxCount: 8 } }),
+    ...(current.images ? { images: { maxCount: 4, maxInputBytes: 20e6, mediaTypes: ['image/jpeg', 'image/png'] } } : {}),
+  }),
 });
 (globalThis as { window?: unknown }).window = { claude: { use: async (name: string) => (name === 'sample' ? sample : null) } };
 
-function fakeClaude(rounds: unknown[][], opts: { tools?: boolean; error?: unknown } = {}) {
+function fakeClaude(rounds: unknown[][], opts: { tools?: boolean; images?: boolean; error?: unknown } = {}) {
   current = { rounds, ...opts, calls: [], results: [] };
   return current;
 }
@@ -213,5 +217,36 @@ describe('assistant inside Claude', () => {
     fakeClaude([], { error: { code: 'cancelled', message: 'stopped' } });
     const { events, assistant } = setup();
     await expect(assistant.send('Hi', events, new AbortController().signal)).resolves.toBeUndefined();
+  });
+});
+
+describe('pictures for the assistant inside Claude', () => {
+  const picture = (name = 'bracket.jpg') => ({
+    blob: new Blob(['x'], { type: 'image/jpeg' }), mediaType: 'image/jpeg' as const, base64: 'eA==', url: '', name, width: 10, height: 10,
+  });
+
+  it('sends the picture with the message and keeps a note of it in the conversation', async () => {
+    const { calls } = fakeClaude([], { images: true });
+    const { events, assistant } = setup();
+    expect(await assistant.maxImages()).toBe(4);
+    const img = picture();
+    await assistant.send('Make just the bracket', events, new AbortController().signal, [img]);
+    expect(calls[0].opts.images).toEqual([img.blob]);
+    const last = calls[0].input.at(-1)!.content;
+    expect(last).toContain('attached a picture');
+    expect(last).toContain('bracket.jpg');
+    expect(last).toContain('Make just the bracket');
+    // the next message does not send the picture again, but the history says there was one
+    await assistant.send('Make it thicker', events, new AbortController().signal);
+    expect(calls[1].opts.images).toBeUndefined();
+    expect(calls[1].input.some((t) => t.role === 'user' && t.content.includes('bracket.jpg'))).toBe(true);
+  });
+
+  it('says plainly when this view cannot send pictures', async () => {
+    const { calls } = fakeClaude([], { images: false });
+    const { events, assistant } = setup();
+    expect(await assistant.maxImages()).toBe(0);
+    await expect(assistant.send('Make this', events, new AbortController().signal, [picture()])).rejects.toThrow(/Pictures cannot be sent/);
+    expect(calls).toHaveLength(0);
   });
 });

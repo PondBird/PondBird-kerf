@@ -21,7 +21,7 @@ npm run dev
 
 Open the address Vite prints (usually http://localhost:5173 for the home page, http://localhost:5173/app/ for the app). A production build goes to `dist/` with `npm run build`; it is a static site you can host anywhere.
 
-To use the assistant, each person connects their own Anthropic API key. The assistant panel walks through it: sign in to the Claude Console, add credit if the account is new, create a key, paste it in. Kerf checks the key with Anthropic before saving it. The key is kept in that browser's local storage and sent only to `api.anthropic.com`; change or remove it in **Settings**.
+To use the assistant on the website, each person connects their own Anthropic API key (or opens Kerf inside Claude, where the assistant uses their Claude account with no key). The assistant panel walks through it: sign in to the Claude Console, add credit if the account is new, create a key, paste it in. Kerf checks the key with Anthropic before saving it. The key is kept in that browser's local storage and sent only to `api.anthropic.com`; change or remove it in **Settings**.
 
 ## What it does
 
@@ -58,10 +58,12 @@ To use the assistant, each person connects their own Anthropic API key. The assi
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
 - Shows a von Mises stress map, the deformed shape, peak stress, maximum displacement and the safety factor against yield.
 - Solved in a Web Worker so the app stays responsive.
+- Fusion-style controls: a ViewCube (click a face, edge or corner; drag to orbit; set Home), a navigation bar (orbit, pan, zoom, look at, display style, snaps), a right-click marking menu, S to search every command, and the usual keys: L line, R rectangle, C circle, E extrude, Q press pull, F fillet, H hole, J joint, A appearance, I measure, M move.
 
 **Assistant**
 - Claude works directly on the model through 27 tools: create and edit parts, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, get the parts ready to 3D print, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
+- Attach, paste or drop a photo, sketch or drawing and ask it to make the whole thing or one part of it. It works out the shape, sets the scale from any size you give (or a sensible one it states), builds it, and compares its model with the picture.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
 ## How the simulation works, and its limits

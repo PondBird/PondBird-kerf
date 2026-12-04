@@ -7,7 +7,8 @@
 import { getSample, type SampleError, type SampleFn, type SampleTool, type Turn } from '../claude';
 import { buildPrompt } from './prompt';
 import { describeDesign, describeNode, executeTool, modelState, type ToolContext, type ToolOutcome } from './tools';
-import { AssistantError, type AgentEvents, type AssistantBackend, type ModelTier } from './types';
+import { imageNote } from './images';
+import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
 const DIRECT_OPS = new Set([
@@ -58,6 +59,10 @@ function errorFor(e: SampleError): AssistantError {
       return new AssistantError('Claude did not write a reply. Try asking in a different way.', 'other');
     case 'prompt_too_large':
       return new AssistantError('This conversation is now too long for Claude. Start a new conversation with the button at the top of this panel.', 'other');
+    case 'images_unavailable':
+      return new AssistantError('Pictures cannot be sent to Claude in this view. Describe the part in words instead, or remove the picture.', 'other');
+    case 'image_rejected':
+      return new AssistantError('Claude could not take that picture. Try a JPEG or PNG under 20 MB, or fewer pictures at once.', 'other');
     case 'invalid_json':
       return new AssistantError('Claude\'s reply could not be read. Send your message again.', 'other');
     case 'invalid_request':
@@ -124,7 +129,13 @@ export class SampleAssistant implements AssistantBackend {
     this.turns = [];
   }
 
-  async send(text: string, events: AgentEvents, signal: AbortSignal): Promise<void> {
+  async maxImages(): Promise<number> {
+    const sample = await getSample();
+    const limits = sample ? await sample.limits().catch(() => null) : null;
+    return limits?.images?.maxCount ?? 0;
+  }
+
+  async send(text: string, events: AgentEvents, signal: AbortSignal, images: ChatImage[] = []): Promise<void> {
     if (SampleAssistant.blocked) throw SampleAssistant.blocked;
     const sample = await getSample();
     if (!sample) throw new AssistantError('The assistant works when Kerf is open in Claude and you are signed in. Everything else in Kerf still works here.', 'unavailable');
@@ -133,7 +144,12 @@ export class SampleAssistant implements AssistantBackend {
     const call = ++this.calls;
     const tier = this.tier();
     const log: string[] = [];
-    const latest = `${text}\n\n${modelState(store.doc, engine, store.selection)}`;
+    if (images.length && !limits?.images) {
+      throw new AssistantError('Pictures cannot be sent to Claude in this view. Describe the part in words instead, or remove the picture.', 'other');
+    }
+    const note = imageNote(images);
+    const latest = `${note ? `${note}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
+    const pictures = images.length ? { images: images.map((i) => i.blob) } : {};
     events.onStep();
 
     store.beginBatch('Assistant changes');
@@ -146,13 +162,14 @@ export class SampleAssistant implements AssistantBackend {
           modelTier: tier,
           cache: false,
           signal,
+          ...pictures,
           onText: ({ delta }) => events.onText(delta),
         });
         reply = result.text;
         applied = result.modelTierApplied;
         if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
       } else {
-        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal);
+        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
       }
       if (applied && applied !== tier) {
         events.onProgress(`Answered by the ${TIER_LABEL[applied]} model, because your Claude plan does not include ${TIER_LABEL[tier]} here.`);
@@ -160,7 +177,8 @@ export class SampleAssistant implements AssistantBackend {
       // Claude remembers nothing between calls, so the page keeps the conversation,
       // with a note of the steps that ran.
       const ran = log.length ? `\n\n[Kerf: steps run during this reply: ${log.join('; ')}]` : '';
-      this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: reply + ran });
+      // pictures are not sent again later, so the turn keeps a note that there was one
+      this.turns.push({ role: 'user', content: note ? `${note}\n\n${text}` : text }, { role: 'assistant', content: reply + ran });
     } catch (e) {
       if (!isSampleError(e)) throw e;
       if (e.code === 'cancelled') return;
@@ -294,10 +312,10 @@ export class SampleAssistant implements AssistantBackend {
    * message and the steps, and the steps run afterwards.
    */
   private async withoutTools(
-    sample: SampleFn, latest: string, call: number, events: AgentEvents, log: string[], tier: ModelTier, signal: AbortSignal,
+    sample: SampleFn, latest: string, call: number, events: AgentEvents, log: string[], tier: ModelTier, signal: AbortSignal, images?: Blob[],
   ): Promise<string> {
     const answer = await sample.json<{ reply?: unknown; steps?: unknown }>(this.input(`${latest}\n\n${FALLBACK_NOTE}`), {
-      modelTier: tier, cache: false, signal,
+      modelTier: tier, cache: false, signal, ...(images ? { images } : {}),
     });
     const reply = typeof answer?.reply === 'string' && answer.reply.trim() ? answer.reply : 'Done.';
     events.onText(reply);

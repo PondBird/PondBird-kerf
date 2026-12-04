@@ -31,8 +31,23 @@ export class AssistantError extends Error {
   }
 }
 
+/** A picture attached to a message, ready to send. */
+export interface ChatImage {
+  /** JPEG, already shrunk to the size Claude reads best. */
+  blob: Blob;
+  mediaType: 'image/jpeg';
+  base64: string;
+  /** An object URL for the thumbnail in the chat. */
+  url: string;
+  name: string;
+  width: number;
+  height: number;
+}
+
 /** One way of running the assistant: the Anthropic API with the user's key, or the viewer's Claude account. */
 export interface AssistantBackend {
-  send(text: string, events: AgentEvents, signal: AbortSignal): Promise<void>;
+  send(text: string, events: AgentEvents, signal: AbortSignal, images?: ChatImage[]): Promise<void>;
   reset(): void;
+  /** How many pictures one message may carry here; 0 when this view cannot send pictures. */
+  maxImages(): Promise<number>;
 }
