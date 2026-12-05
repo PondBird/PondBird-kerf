@@ -67,8 +67,9 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     run: () => app.addShape(s),
   });
   const look = (name: 'top' | 'front' | 'right' | 'back' | 'left' | 'bottom', label: string): Command => ({
-    id: `view.${name}`, label: `Look from the ${label}`, icon: 'views', group: 'View', hint: `Straight at the ${label}; with a part selected, a drawing grid goes on its face`,
-    run: () => { if (design() && app.store.selection.length) app.showGrid(name); else { app.hideGrid(); app.viewport.setView(name); } },
+    id: `view.${name}`, label: `Look from the ${label}`, icon: 'views', group: 'View', hint: `A flat 2D view of the ${label}, with a grid; with a part selected, the grid goes on its face`,
+    also: '2d orthographic flat plan elevation',
+    run: () => app.showGrid(name),
   });
   const style = (s: 'shaded' | 'edges' | 'wireframe', label: string): Command => ({
     id: `display.${s}`, label, icon: 'display', group: 'View', hint: 'Visual style', also: 'visual style display',

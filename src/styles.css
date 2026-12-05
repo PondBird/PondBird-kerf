@@ -304,6 +304,17 @@ fieldset.vec .input-wrap::before { position: absolute; left: 8px; top: 50%; tran
   background: transparent; color: var(--text-2); display: grid; place-items: center; opacity: 0.55;
 }
 .viewcube:hover .vc-home, .vc-home:focus-visible { opacity: 1; }
+/* arrows to the neighbouring faces, in a flat 2D view */
+.vc-step {
+  position: absolute; width: 22px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: transparent;
+  color: var(--text-2); display: grid; place-items: center; cursor: pointer;
+}
+.vc-step:hover { background: rgba(255, 255, 255, 0.9); color: var(--blue); }
+.vc-step:focus-visible { outline: 2px solid var(--blue); }
+.vc-step.up { left: 31px; top: -20px; transform: rotate(180deg); }
+.vc-step.down { left: 31px; bottom: -20px; }
+.vc-step.left { top: 33px; left: -22px; transform: rotate(90deg); }
+.vc-step.right { top: 33px; right: -22px; transform: rotate(-90deg); }
 .vc-home:hover { background: rgba(255, 255, 255, 0.9); color: var(--blue); }
 .nav-bar {
   position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); display: flex; align-items: center; gap: 1px; padding: 3px;
@@ -956,6 +967,10 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 /* ------------------------------------------------------------------ drawing grid */
 .grid-label { font-size: 11px; font-weight: 500; color: var(--text-2); background: rgba(255, 255, 255, 0.85); padding: 0 4px; border-radius: 3px; font-variant-numeric: tabular-nums; }
 .grid-bar .btn svg { color: inherit; }
+/* beside the view cube rather than under it */
+.route-bar.grid-bar { left: 12px; transform: none; max-width: calc(100% - 170px); }
+.grid-bar .route-info { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.grid-bar .btn { flex: none; }
 
 /* ---------------------------------------------------------------- accounts */
 /* The sign-in screen: the navy of the loading screen over a faint drafting grid. */

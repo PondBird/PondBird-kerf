@@ -8,6 +8,7 @@ import { gearDriveDoc } from '../src/templates';
 import {
   GAP, cableEnd, cableType, rerouteCable, routeCable, routeIsStale, routeSummary, routedWires, runWirePaths,
 } from '../src/core/route';
+import { analyzeMechanism, solveMechanism } from '../src/core/mechanism';
 import type { Doc, Vec3 } from '../src/core/types';
 
 beforeAll(async () => {
@@ -128,6 +129,30 @@ describe('routing', () => {
     expect(routedWires(doc, motor, cells)).toEqual({ plus: true, minus: true });
     const ev = engine.evaluate(doc);
     expect([...ev.errors.values()]).toEqual([]);
+  });
+
+  it('stops the motor when the battery is moved away from its wires, until they are routed again', () => {
+    const doc = gearDriveDoc();
+    const engine = new GeometryEngine();
+    engine.evaluate(doc);
+    const motor = doc.order.find((id) => doc.nodes[id].component?.id === 'dc-motor-130')!;
+    const cells = doc.order.filter((id) => doc.nodes[id].component?.id === 'battery');
+    const r = routeCable(doc, engine, { from: cells[0], to: motor });
+    const status = () => {
+      engine.evaluate(doc);
+      return solveMechanism(analyzeMechanism(doc, engine), doc.run).drivers.get(motor)!;
+    };
+    expect(status().status).toBe('running');
+    // the battery holder slides away; the wires stay where they were laid
+    for (const c of cells) doc.nodes[c].position = [doc.nodes[c].position[0] + 60, doc.nodes[c].position[1], doc.nodes[c].position[2]];
+    const loose = status();
+    expect(loose.status).toBe('off');
+    expect(loose.rpm).toBe(0);
+    expect(loose.message).toMatch(/no longer reach/);
+    expect(loose.looseWires?.sort()).toEqual(r.routes.map((x) => x.id).sort());
+    // routed again from where the battery is now, it runs
+    rerouteCable(doc, engine, loose.looseWires![0]);
+    expect(status().status).toBe('running');
   });
 
   it('never fixes a cable to a part that turns', () => {

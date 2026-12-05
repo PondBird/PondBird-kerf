@@ -1654,8 +1654,14 @@ export class Viewport {
         o.center.set(cx, cy);
         this.gridGroup.add(o);
       };
-      for (let x = 0; x <= p.width + 1e-6; x += p.major) label(fmt(x), at(x, 0), 0.5, -0.35);
-      for (let y = p.major; y <= p.height + 1e-6; y += p.major) label(fmt(y), at(0, y), 1.25, 0.5);
+      if (p.body) {
+        for (let x = 0; x <= p.width + 1e-6; x += p.major) label(fmt(x), at(x, 0), 0.5, -0.35);
+        for (let y = p.major; y <= p.height + 1e-6; y += p.major) label(fmt(y), at(0, y), 1.25, 0.5);
+      } else {
+        // a grid on a whole view: the coordinate of each stronger line, along the two axes
+        for (let k = Math.ceil(u0 / p.major); k <= Math.floor(u1 / p.major); k++) label(fmt(k * p.major), at(k * p.major, 0), 0.5, -0.35);
+        for (let k = Math.ceil(v0 / p.major); k <= Math.floor(v1 / p.major); k++) if (k) label(fmt(k * p.major), at(0, k * p.major), 1.25, 0.5);
+      }
     }
     this.invalidate();
   }
@@ -1837,10 +1843,22 @@ export class Viewport {
     b.edges.visible = this.visualStyle !== 'shaded';
   }
 
-  /** What a left-drag does: orbit (the usual), pan or zoom. */
+  /** What a left-drag does: orbit (the usual), pan or zoom. In a flat 2D view it pans instead of orbiting. */
   setNavMode(mode: 'orbit' | 'pan' | 'zoom') {
-    this.controls.mouseButtons.LEFT = mode === 'pan' ? MOUSE.PAN : mode === 'zoom' ? MOUSE.DOLLY : MOUSE.ROTATE;
+    this.controls.mouseButtons.LEFT = mode === 'zoom' ? MOUSE.DOLLY : mode === 'pan' || this.flat ? MOUSE.PAN : MOUSE.ROTATE;
     this.navMode = mode;
+  }
+
+  /** True in a flat 2D view: the view pans and zooms but does not turn. */
+  flat = false;
+
+  set2D(on: boolean) {
+    this.flat = on;
+    this.controls.enableRotate = !on;
+    // shadows on the ground make no sense looking straight down or across
+    this.ground.visible = !on;
+    this.setNavMode(this.navMode);
+    this.invalidate();
   }
   navMode: 'orbit' | 'pan' | 'zoom' = 'orbit';
 

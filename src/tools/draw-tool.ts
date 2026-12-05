@@ -49,7 +49,7 @@ export function createDrawTool(app: App): BuildTool {
     if (wp) {
       return {
         origin: new Vector3(...wp.origin), normal: new Vector3(...wp.normal), u: new Vector3(...wp.u), v: new Vector3(...wp.v),
-        body: wp.body, step: wp.step,
+        body: wp.body || null, step: wp.step,
         guides: { u: [0, wp.width / 2, wp.width], v: [0, wp.height / 2, wp.height] },
       };
     }

@@ -13,7 +13,12 @@ export function createNavBar(app: App) {
   const vp = () => app.viewport;
   const btn = (icon: keyof typeof ICONS, label: string, onclick: (e: MouseEvent) => void) =>
     h('button', { class: 'nav-btn', type: 'button', title: label, 'aria-label': label, onclick }, svgIcon(ICONS[icon], 17));
-  const navMode = (mode: 'orbit' | 'pan' | 'zoom') => () => { vp().setNavMode(mode); render(); };
+  const navMode = (mode: 'orbit' | 'pan' | 'zoom') => () => {
+    // orbiting leaves a flat 2D view
+    if (mode === 'orbit' && app.view2d) app.hideGrid();
+    vp().setNavMode(mode);
+    render();
+  };
   const orbit = btn('orbit', 'Orbit: drag to turn the view (the usual). Right-drag pans, scroll zooms', navMode('orbit'));
   const pan = btn('pan', 'Pan: drag to slide the view', navMode('pan'));
   const zoom = btn('zoom', 'Zoom: drag up and down to zoom', navMode('zoom'));

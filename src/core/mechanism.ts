@@ -101,7 +101,19 @@ export interface Pack {
   minus: Vector3;
 }
 
+/** A wire Route laid between a motor's terminal and a battery's, and whether it still touches both. */
+export interface RoutedWire {
+  id: string;
+  driver: string;
+  battery: string;
+  terminal: '+' | '-';
+  /** False once either part moved away from the wire's end. */
+  attached: boolean;
+}
+
 export interface Mechanism {
+  /** Wires laid with Route between these motors and batteries. */
+  wires: RoutedWire[];
   drivers: Driver[];
   groups: TurningGroup[];
   meshes: GearMesh[];
@@ -367,7 +379,10 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
 
   // 6. battery packs: batteries that touch, in series
   const packs = packBatteries(doc, engine, batteries);
-  return { drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
+  const isDriver = new Set(drivers.map((d) => d.id));
+  const isBattery = new Set(batteries.map((b) => b.id));
+  const wires = laidWires(doc).filter((w) => isDriver.has(w.driver) && isBattery.has(w.battery));
+  return { wires, drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
 }
 
 function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {
@@ -506,6 +521,40 @@ export function stepperTorque(s: StepperSpec, rpm: number, volts: number): numbe
   return (0.8 * s.holdingTorque * strength) / Math.sqrt(1 + (rpm / corner) ** 2);
 }
 
+/** How far a wire's end may be from where it was laid before it counts as pulled off (mm). */
+const WIRE_SLACK = 1;
+
+/**
+ * Wires laid with Route from one body's terminal to another's, with whether each end is
+ * still where the wire was laid. A wire does not follow a part that is moved, so moving
+ * the battery or the motor afterwards leaves it hanging, and it no longer connects.
+ */
+export function laidWires(doc: Doc): RoutedWire[] {
+  const out: RoutedWire[] = [];
+  for (const id of doc.order) {
+    const n = doc.nodes[id];
+    const t = n?.route;
+    if (!n || !t || !n.visible || n.kind !== 'part') continue;
+    const attached = wireAttached(doc, id);
+    for (const [x, y] of [[t.from, t.to], [t.to, t.from]] as const) {
+      if (x.terminal && y.terminal === x.terminal) out.push({ id, driver: x.body, battery: y.body, terminal: x.terminal, attached });
+    }
+  }
+  return out;
+}
+
+function wireAttached(doc: Doc, id: string): boolean {
+  const n = doc.nodes[id];
+  const t = n.route!;
+  if (n.kind !== 'part' || !doc.nodes[t.from.body] || !doc.nodes[t.to.body]) return false;
+  const path = (n.params as { path?: number[][] }).path ?? [];
+  if (path.length < 2) return true;
+  const m = worldMatrix(doc, id);
+  const endAt = (p: number[]) => new Vector3(p[0], p[1], p[2]).applyMatrix4(m);
+  const laidAt = (e: { body: string; at: number[] }) => new Vector3(e.at[0], e.at[1], e.at[2]).applyMatrix4(worldMatrix(doc, e.body));
+  return endAt(path[0]).distanceTo(laidAt(t.from)) <= WIRE_SLACK && endAt(path[path.length - 1]).distanceTo(laidAt(t.to)) <= WIRE_SLACK;
+}
+
 // ---------------------------------------------------------------------------
 // Solving
 // ---------------------------------------------------------------------------
@@ -533,6 +582,8 @@ export interface DriverState {
   servo?: { rpm: number; moveAmps: number; holdAmps: number; target: number; sweep: boolean; canMove: boolean };
   message?: string;
   warning?: string;
+  /** Laid wires that no longer reach its terminals, so it is not powered. */
+  looseWires?: string[];
 }
 
 export interface GroupState {
@@ -574,6 +625,8 @@ interface Supply {
   volts: number | null;
   source: string;
   problem?: string;
+  /** Laid wires that no longer reach a terminal. */
+  loose?: string[];
 }
 
 function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
@@ -583,7 +636,23 @@ function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
   if (p === 'supply') return { pack: null, volts: d.spec.volts, source: `Bench supply, ${d.spec.volts} V` };
   const b = m.batteries.find((x) => x.id === p);
   if (!b) return { pack: null, volts: null, source: 'Not connected', problem: 'The battery it was wired to is gone.' };
-  return { pack: b.pack, volts: null, source: m.packs[b.pack].name };
+  // Wires laid with Route have to touch both terminals. A terminal with no laid wire is
+  // wired by Run, which draws that wire itself.
+  const pack = m.packs[b.pack];
+  const mine = (m.wires ?? []).filter((w) => w.driver === d.id && pack.batteries.includes(w.battery));
+  const off = (['+', '-'] as const).filter((term) => {
+    const laid = mine.filter((w) => w.terminal === term);
+    return laid.length > 0 && !laid.some((w) => w.attached);
+  });
+  if (off.length) {
+    const which = off.length === 2 ? 'Its wires no longer reach' : off[0] === '+' ? 'Its red (+) wire no longer reaches' : 'Its black (−) wire no longer reaches';
+    return {
+      pack: null, volts: null, source: 'Not connected',
+      problem: `${which} the terminals: the battery or the motor moved after the wires were laid. Route the wires again, or move it back.`,
+      loose: [...new Set(mine.filter((w) => off.includes(w.terminal) && !w.attached).map((w) => w.id))],
+    };
+  }
+  return { pack: b.pack, volts: null, source: pack.name };
 }
 
 /** Speeds, torques and currents for the run settings. */
@@ -675,7 +744,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       const sup = supplies.get(d.id)!;
       return {
         id: d.id, status: 'off', source: sup.source, pack: sup.pack, volts: voltsOf(d) ?? 0, amps: 0, rpm: 0, torque: 0, maxTorque: 0,
-        message: sup.problem, ...extra,
+        message: sup.problem, ...(sup.loose?.length ? { looseWires: sup.loose } : {}), ...extra,
       };
     };
     // unpowered DC motors in the train still need their friction overcome
@@ -694,7 +763,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
           else if (d.spec.kind === 'servo') amps = d.spec.stallAmps * Math.min(1, V / d.spec.volts);
           else amps = d.spec.amps * (V / d.spec.volts) ** 1.5;
         }
-        drivers.set(d.id, base(d, { status: V === null ? 'off' : 'jammed', amps, message: V === null ? undefined : jammed }));
+        drivers.set(d.id, base(d, { status: V === null ? 'off' : 'jammed', amps, message: V === null ? supplies.get(d.id)!.problem : jammed }));
         const sup = supplies.get(d.id)!;
         if (sup.pack !== null) packAmps[sup.pack] += amps * dutyOf(d);
       }

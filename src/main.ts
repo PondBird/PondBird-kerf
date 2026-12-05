@@ -160,12 +160,14 @@ async function start() {
   const toolBar = h('div', { class: 'route-bar tool-bar', role: 'group', 'aria-label': 'Tool settings', hidden: true },
     toolIcon, toolTitle, toolHost,
     h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.stopTool() }, 'Done'));
-  // the drawing grid from the Top, Front or Right view
+  // the flat 2D view and its grid, from a face of the view cube or the Top, Front or Right view
   const gridText = h('span', { class: 'route-info' });
+  const drawOnGrid = h('button', { class: 'btn small primary', type: 'button', onclick: () => app.startTool('draw') }, svgIcon(ICONS.draw, 14), 'Draw on it');
+  const gridClose = h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.hideGrid() }, 'Back to 3D');
   const gridBar = h('div', { class: 'route-bar grid-bar', role: 'group', 'aria-label': 'Drawing grid', hidden: true },
     svgIcon(ICONS.grid, 16), gridText,
-    h('button', { class: 'btn small primary', type: 'button', onclick: () => app.startTool('draw') }, svgIcon(ICONS.draw, 14), 'Draw on it'),
-    h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.hideGrid() }, 'Hide grid'));
+    drawOnGrid,
+    gridClose);
   let shownTool: unknown = null;
   const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
@@ -222,7 +224,12 @@ async function start() {
     routeBar.hidden = !app.routing;
     const wp = app.workPlane;
     gridBar.hidden = !wp || !!app.tool || !!app.routing || !!app.mounting;
-    if (wp) gridText.textContent = `Grid on ${wp.label}, ${wp.step} mm squares`;
+    if (wp) {
+      const view = app.view2d ? `${app.view2d[0].toUpperCase()}${app.view2d.slice(1)} view, flat. ` : '';
+      gridText.textContent = wp.body ? `${view}Grid on ${wp.label}, ${wp.step} mm squares` : `${view}${wp.step} mm squares, numbered in mm from the origin`;
+      drawOnGrid.hidden = app.mode !== 'design';
+      gridClose.textContent = app.view2d ? 'Back to 3D' : 'Hide grid';
+    }
     toolBar.hidden = !app.tool;
     if (app.tool && (shownTool !== app.tool || shownLabel !== app.tool.label)) {
       const op = app.tool.kind === 'combine' ? (app.tool as { op?: 'union' | 'subtract' | 'intersect' }).op : undefined;

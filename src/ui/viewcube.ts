@@ -1,8 +1,8 @@
 /**
- * The view cube, top right of the 3D view. Click a face to look straight at
- * it (with a part selected, a drawing grid goes on that face of the part), an
- * edge or a corner to look from between them, or drag the cube to turn the
- * view. The house goes to the Home view; right-click sets Home to the view
+ * The view cube, top right of the 3D view. Click a face for a flat 2D view
+ * straight at it, with a grid for drawing and measuring (with a part selected,
+ * the grid goes on that face of the part); an edge or a corner to look from
+ * between them in 3D; or drag the cube to turn the view. The house goes to the Home view; right-click sets Home to the view
  * you have now.
  */
 import { Matrix4, Vector3 } from 'three';
@@ -65,7 +65,7 @@ export function createViewCube(app: App) {
       const kind = i === 1 && j === 1 ? 'face' : i === 1 || j === 1 ? 'edge' : 'corner';
       zones.push(h('div', {
         class: `vc-zone ${kind}`,
-        title: kind === 'face' ? `Look at the ${f.name}` : `Look from the ${describe(dir)}`,
+        title: kind === 'face' ? `${f.label[0]}${f.label.slice(1).toLowerCase()} view: flat, with a grid` : `Look from the ${describe(dir)}`,
         dataset: { dir: dir.toArray().map((x) => x.toFixed(4)).join(',') },
       }, kind === 'face' ? h('span', { class: 'vc-label' }, f.label) : null));
     }
@@ -74,11 +74,25 @@ export function createViewCube(app: App) {
     cube.append(el);
   }
   const homeBtn = h('button', { class: 'vc-home', type: 'button', title: 'Home view (right-click the cube to change it)', 'aria-label': 'Home view', onclick: () => goHome(app) }, svgIcon(ICONS.home, 15));
-  const el = h('div', { class: 'viewcube', role: 'group', 'aria-label': 'View cube' }, h('div', { class: 'vc-scene' }, cube), homeBtn);
+  // in a flat 2D view only one face shows: arrows step to the faces around it
+  const stepTo = (dx: number, dy: number): Face => {
+    const q = app.viewport.camera.quaternion;
+    const want = new Vector3(1, 0, 0).applyQuaternion(q).multiplyScalar(dx).addScaledVector(new Vector3(0, 1, 0).applyQuaternion(q), dy);
+    return FACES.reduce((a, b) => (b.n.dot(want) > a.n.dot(want) ? b : a));
+  };
+  const arrows = ([['up', 0, 1], ['down', 0, -1], ['left', -1, 0], ['right', 1, 0]] as const).map(([side, dx, dy]) => {
+    const b = h('button', {
+      class: `vc-step ${side}`, type: 'button',
+      onclick: () => app.showGrid(stepTo(dx, dy).name),
+    }, svgIcon(ICONS.chevron, 14));
+    return { b, dx, dy };
+  });
+  const steps = h('div', { class: 'vc-steps', hidden: true }, arrows.map((a) => a.b));
+  const el = h('div', { class: 'viewcube', role: 'group', 'aria-label': 'View cube' }, h('div', { class: 'vc-scene' }, cube), steps, homeBtn);
 
   const look = (dir: Vector3) => {
     const name = faceOf(dir);
-    if (name && app.mode === 'design' && app.store.selection.length) {
+    if (name) {
       app.showGrid(name);
       return;
     }
@@ -102,6 +116,8 @@ export function createViewCube(app: App) {
     }
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
     if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    // turning the view leaves a flat 2D view
+    if (!drag.moved) app.hideGrid();
     drag.moved = true;
     drag.x = e.clientX;
     drag.y = e.clientY;
@@ -139,9 +155,18 @@ export function createViewCube(app: App) {
   const update = () => {
     const cam = app.viewport.camera;
     R.extractRotation(cam.matrixWorldInverse);
-    const key = R.elements.map((x) => x.toFixed(4)).join(',');
+    const key = `${R.elements.map((x) => x.toFixed(4)).join(',')}${app.view2d ?? ''}`;
     if (key === last) return;
     last = key;
+    steps.hidden = !app.view2d;
+    if (app.view2d) {
+      for (const a of arrows) {
+        const f = stepTo(a.dx, a.dy);
+        const name = `${f.label[0]}${f.label.slice(1).toLowerCase()} view`;
+        a.b.title = name;
+        a.b.setAttribute('aria-label', name);
+      }
+    }
     T.makeTranslation(half, half, 0);
     for (const { el: fe, f } of faces) {
       const mv = f.v.clone().negate();

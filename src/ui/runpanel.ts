@@ -108,6 +108,9 @@ export function createRunPanel(app: App) {
       powerControl(m, d),
       driverControls(d),
       st.message ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.message)) : null,
+      st.looseWires?.length
+        ? h('button', { class: 'btn small', type: 'button', onclick: () => app.reroute(st.looseWires![0]) }, 'Route the wires again')
+        : null,
       st.warning ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.warning)) : null);
   }
 

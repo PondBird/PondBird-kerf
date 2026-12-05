@@ -354,7 +354,7 @@ export class RunView {
       const top = box.isEmpty() ? d.axis.origin : new Vector3((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z);
       const text = st.status === 'servo' ? `${st.servo?.sweep ? 'Sweeping' : `To ${st.servo?.target}°`} · ${fmtAmps(st.amps)}`
         : st.status === 'running' ? `${fmtRpm(st.rpm)} · ${fmtAmps(st.amps)}`
-          : st.status === 'off' ? 'Off' : st.status === 'low-voltage' ? 'Voltage too low' : st.status === 'jammed' ? 'Jammed' : `Stalled · ${fmtAmps(st.amps)}`;
+          : st.status === 'off' ? (st.looseWires?.length ? 'Wires not connected' : 'Off') : st.status === 'low-voltage' ? 'Voltage too low' : st.status === 'jammed' ? 'Jammed' : `Stalled · ${fmtAmps(st.amps)}`;
       this.label(text, top, st.status === 'running' || st.status === 'servo' ? '' : 'stopped');
     }
     for (const g of m.groups) {

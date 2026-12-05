@@ -35,7 +35,7 @@ import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
 import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
 import { addMeshingGear, autoConnect, nearSnap, snapDropped } from './core/build';
-import { workPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
+import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
   edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool, combine: createCombineTool,
@@ -92,6 +92,10 @@ export class App {
   tool: BuildTool | null = null;
   /** The drawing grid on a face, from the Top, Front or Right view; Draw draws on it. */
   workPlane: WorkPlane | null = null;
+  /** The flat 2D view the camera is in (a face of the view cube), or null in 3D. */
+  view2d: GridView | null = null;
+  /** How the view was before the 2D view, to go back to it. */
+  private before2d: { ortho: boolean; ground: boolean } | null = null;
   private tools = new Map<ToolKind, BuildTool>();
   /** Picking the ends of a cable with Route. */
   routing: { cable: string; first: RoutePoint | null; back: Mode | null } | null = null;
@@ -743,29 +747,51 @@ export class App {
   // ------------------------------------------------------------------ drawing grid
 
   /**
-   * Looks at the selected body from a standard view and puts a drawing grid on
-   * the face that looks back, framed to fill the view. With nothing selected it
-   * only turns the camera.
+   * A flat 2D view from one of the standard views, with a grid for drawing and measuring:
+   * an orthographic camera looking straight at it, which pans and zooms but does not turn.
+   * With a part selected (in Design) the grid goes on the face of the part that looks back,
+   * framed to fill the view; otherwise it covers the whole view, measured from the origin.
    */
   showGrid(view: GridView) {
     const doc = this.store.doc;
     const sel = this.store.selection.filter((id) => doc.nodes[id]);
     const body = sel.length && this.mode === 'design' ? topLevelOf(doc, sel[0]) : null;
-    const plane = body ? workPlaneFor(doc, this.engine, body, view) : null;
+    const bounds = this.viewport.sceneBounds();
+    const plane = (body ? workPlaneFor(doc, this.engine, body, view) : null)
+      ?? worldPlaneFor(view, bounds.isEmpty() ? null : { min: bounds.min.toArray(), max: bounds.max.toArray() });
+    if (!this.view2d) this.before2d = { ortho: this.viewport.isOrtho, ground: this.viewport.groundGridVisible };
+    this.view2d = view;
+    this.viewport.setProjection(true);
+    this.viewport.set2D(true);
+    // the view's own grid replaces the ground grid, which would not line up with it
+    this.viewport.setGroundGrid(false);
     this.workPlane = plane;
     this.viewport.setWorkGrid(plane);
-    const box = body ? this.worldBox(body) : null;
+    const box = plane.body ? this.worldBox(plane.body) : null;
     this.viewport.setView(view, true, box ?? undefined);
-    if (plane) {
-      this.setStatus(`A drawing grid on ${plane.label}: ${spacingText(plane)}. Line (L), Rectangle (R) and Circle (C) draw on it; Esc hides it.`);
-    } else if (this.mode === 'design' && !this.tool) {
-      this.setStatus('Select a part first to put a drawing grid on its face.');
+    const draw = this.mode === 'design' && !this.tool ? ' Line (L), Rectangle (R) and Circle (C) draw on it.' : '';
+    if (plane.body) {
+      this.setStatus(`${VIEW_TITLE[view]} view, flat, with a grid on ${plane.label}: ${spacingText(plane)}.${draw} Drag to pan, scroll to zoom; Esc or Home goes back to 3D.`);
+    } else {
+      this.setStatus(`${VIEW_TITLE[view]} view, flat: ${spacingText(plane)}, numbered in mm along ${viewAxes(view)} from the origin.${draw} Drag to pan, scroll to zoom; Esc or Home goes back to 3D.`);
     }
     this.emit();
   }
 
+  /** Takes the grid away and goes back to the 3D view, if the view was flat. */
   hideGrid() {
-    if (!this.workPlane) return;
+    const was2d = this.view2d;
+    if (was2d) {
+      const before = this.before2d;
+      this.view2d = null;
+      this.before2d = null;
+      this.viewport.set2D(false);
+      if (before) {
+        this.viewport.setProjection(before.ortho);
+        this.viewport.setGroundGrid(before.ground);
+      }
+    }
+    if (!this.workPlane && !was2d) return;
     this.workPlane = null;
     this.viewport.setWorkGrid(null);
     this.emit();
@@ -774,7 +800,8 @@ export class App {
   /** Keeps the grid on its face when the part changes, moves or becomes part of a cut. */
   private refreshWorkPlane() {
     const wp = this.workPlane;
-    if (!wp) return;
+    // a grid on a whole view stays where it is while the design changes
+    if (!wp || !wp.body) return;
     const doc = this.store.doc;
     const body = doc.nodes[wp.body] ? topLevelOf(doc, wp.body) : null;
     const next = body && this.mode === 'design' ? workPlaneFor(doc, this.engine, body, wp.view) : null;

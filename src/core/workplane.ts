@@ -25,6 +25,7 @@ const AXES: Record<GridView, { n: Vec3; u: Vec3; v: Vec3; face: string }> = {
 
 export interface WorkPlane {
   view: GridView;
+  /** The body whose face it is on; '' for a grid on a whole view (worldPlaneFor). */
   body: string;
   /** "the top of Box", for messages. */
   label: string;
@@ -115,6 +116,55 @@ export function workPlaneFor(doc: Doc, engine: GeometryEngine, body: string, vie
   } finally {
     solid.delete();
   }
+}
+
+/** "Top", "Front"…, for messages. */
+export const VIEW_TITLE: Record<GridView, string> = { top: 'Top', bottom: 'Bottom', front: 'Front', back: 'Back', right: 'Right', left: 'Left' };
+
+/**
+ * A grid on a whole view of the design, for a flat 2D view with nothing selected: on the
+ * plane at the back of the design as seen from that view (the ground, from the top), with
+ * grid coordinates measured from the origin, so the labels are the X, Y or Z of each line.
+ * box: the design's bounds, or null when it is empty.
+ */
+export function worldPlaneFor(view: GridView, box: { min: Vec3; max: Vec3 } | null): WorkPlane {
+  const ax = AXES[view];
+  const N = new Vector3(...ax.n), U = new Vector3(...ax.u), V = new Vector3(...ax.v);
+  let u0 = -50, u1 = 50, v0 = -50, v1 = 50, back = 0;
+  if (box) {
+    u0 = v0 = back = Infinity;
+    u1 = v1 = -Infinity;
+    for (const x of [box.min[0], box.max[0]]) for (const y of [box.min[1], box.max[1]]) for (const z of [box.min[2], box.max[2]]) {
+      const c = new Vector3(x, y, z);
+      u0 = Math.min(u0, c.dot(U)); u1 = Math.max(u1, c.dot(U));
+      v0 = Math.min(v0, c.dot(V)); v1 = Math.max(v1, c.dot(V));
+      back = Math.min(back, c.dot(N));
+    }
+  }
+  // the ground stays the ground: seen from the top, parts standing on it are drawn on it
+  if (view === 'top') back = Math.min(back, 0);
+  const size = Math.max(u1 - u0, v1 - v0, 40);
+  const { step, major } = gridSpacing(size);
+  // room to pan and zoom out a little; whole major squares, with the origin on a line
+  const pad = Math.max(size * 1.5, 10 * major);
+  const down = (x: number) => Math.floor(x / major) * major, up = (x: number) => Math.ceil(x / major) * major;
+  const r = (x: number) => Math.round(x * 1e6) / 1e6;
+  const o = N.clone().multiplyScalar(back);
+  return {
+    view, body: '',
+    label: `the ${VIEW_TITLE[view].toLowerCase()} view`,
+    origin: [r(o.x), r(o.y), r(o.z)], normal: ax.n, u: ax.u, v: ax.v,
+    width: 0, height: 0,
+    extent: { u0: down(Math.min(u0, 0) - pad), u1: up(Math.max(u1, 0) + pad), v0: down(Math.min(v0, 0) - pad), v1: up(Math.max(v1, 0) + pad) },
+    step, major, flat: true, tris: [],
+  };
+}
+
+/** The world axis names along a view's across and up directions, for messages: "X and Y". */
+export function viewAxes(view: GridView): string {
+  const name = (v: Vec3) => (v[0] ? 'X' : v[1] ? 'Y' : 'Z');
+  const ax = AXES[view];
+  return `${name(ax.u)} and ${name(ax.v)}`;
 }
 
 /** A short description of the spacing: "1 mm squares, a stronger line every 10 mm". */
