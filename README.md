@@ -21,7 +21,7 @@ npm run dev
 
 Open the address Vite prints (usually http://localhost:5173 for the home page, http://localhost:5173/app/ for the app). A production build goes to `dist/` with `npm run build`; it is a static site you can host anywhere.
 
-**Kerf accounts.** The website can require an account (an email and a password) before the app opens, with a free daily allowance of the assistant for each account on your Anthropic key. That needs the small account server in `worker/`, on Cloudflare's free plan; `worker/README.md` has the setup steps. Without it, the app opens for anyone.
+**Kerf accounts.** The website can require an account (an email and a password) before the app opens: Open Kerf on the home page asks people to sign in or create one, over the home page, with a free daily allowance of the assistant for each account on your Anthropic key. That needs the small account server in `worker/`, on Cloudflare's free plan; `worker/README.md` has the setup steps. Without it, the app opens for anyone.
 
 Otherwise, to use the assistant on the website, each person connects their own Anthropic API key (or opens Kerf inside Claude, where the assistant uses their Claude account with no key). The assistant panel walks through it: sign in to the Claude Console, add credit if the account is new, create a key, paste it in. Kerf checks the key with Anthropic before saving it. The key is kept in that browser's local storage and sent only to `api.anthropic.com`; change or remove it in **Settings**.
 

@@ -1,6 +1,6 @@
 /** The account button at the right of the top bar, on the website when accounts are on. */
-import { ACCOUNTS, account, onAccountChange, refresh, sharedAssistant, signOut, usage } from '../account';
-import { openChangePassword, openDeleteAccount } from './account-screen';
+import { ACCOUNTS, account, onAccountChange, refresh, sharedAssistant, usage } from '../account';
+import { openChangePassword, openDeleteAccount, signOutAndLeave } from './account-screen';
 import { h, openMenuAt, type MenuItem } from './dom';
 
 /** How much of today's free assistant is used, in words; null when there is nothing to say. */
@@ -38,7 +38,7 @@ export function createAccountButton(openSettings: () => void): HTMLElement | nul
     items.push('sep',
       { label: 'Assistant settings…', action: openSettings },
       { label: 'Change password…', action: openChangePassword },
-      { label: 'Sign out', action: () => void signOut() },
+      { label: 'Sign out', action: signOutAndLeave },
       'sep',
       { label: 'Delete account…', action: openDeleteAccount });
     btn.setAttribute('aria-expanded', 'true');

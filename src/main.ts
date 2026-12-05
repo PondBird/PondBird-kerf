@@ -24,8 +24,8 @@ import { openHelp } from './ui/help';
 import { openDesigns } from './ui/designs-dialog';
 import { openPrint } from './ui/print-dialog';
 import { BACKEND } from '@backend';
-import { ACCOUNTS, refresh } from './account';
-import { guardAccount, requireAccount } from './ui/account-screen';
+import { ACCOUNTS, account, refresh } from './account';
+import { guardAccount, sendToSignIn } from './ui/account-screen';
 import { createAccountButton } from './ui/account-menu';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
@@ -35,14 +35,14 @@ import { CABLES, cableType } from './core/route';
 
 async function start() {
   const root = document.getElementById('app')!;
-  // the geometry kernel loads while the sign-in screen is up
-  const kernel = initKernel(wasmUrl);
-  kernel.catch(() => {});
+  // on the website the app opens for a signed-in account: anyone else signs in on the home page
   if (ACCOUNTS) {
-    await requireAccount();
+    if (!account()) return sendToSignIn();
     guardAccount();
     void refresh();
   }
+  const kernel = initKernel(wasmUrl);
+  kernel.catch(() => {});
   try {
     await kernel;
   } catch (e) {

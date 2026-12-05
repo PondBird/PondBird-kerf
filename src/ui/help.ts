@@ -74,7 +74,7 @@ const TIPS: [string, string][] = [
   ['Patterns', 'Pattern repeats the selection in a row, a grid, a circle (bolt circles) or a mirror image.'],
   ['Stress tests', 'Fix the faces that are bolted or resting on something, push on the face that carries the load, and run. Red is the highest stress. A safety factor under 1.5 means the part is close to yielding.'],
   ['Assistant', 'Be specific about sizes, material and loads. Each reply is one undo step, so you can always step back.'],
-  ...(__ARTIFACT__ ? [] : [['Your account', 'The round button at the top right shows your account and how much of today\'s free assistant allowance is used. Change your password, sign out or delete the account there. Forgot your password? Use the recovery code you saved when you signed up, from the sign-in screen.'] as [string, string]]),
+  ...(__ARTIFACT__ ? [] : [['Your account', 'The round button at the top right shows your account and how much of today\'s free assistant allowance is used. Change your password, sign out or delete the account there. Forgot your password? Sign in from the Kerf home page and choose Forgot your password?, with the recovery code you saved when you signed up.'] as [string, string]]),
 ];
 
 export function openHelp(app: App) {

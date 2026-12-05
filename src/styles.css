@@ -973,48 +973,14 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .grid-bar .btn { flex: none; }
 
 /* ---------------------------------------------------------------- accounts */
-/* The sign-in screen: the navy of the loading screen over a faint drafting grid. */
-.account-screen {
-  width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
-  background-color: var(--navy);
-  background-image:
-    linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
-  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
-  color: var(--text); overflow: auto;
-}
-.account-screen::backdrop { background: var(--navy); }
-.account-wrap { min-height: 100%; display: flex; flex-direction: column; justify-content: center; width: min(400px, calc(100vw - 32px)); margin: 0 auto; padding: 40px 0; gap: 14px; }
-.account-mark { color: #fff; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none; align-self: flex-start; }
-.account-mark:focus-visible { outline: 2px solid #8fb4ff; outline-offset: 4px; border-radius: 3px; }
-.account-card { background: var(--panel); border-radius: 10px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35); padding: 26px 26px 22px; }
-.account-form { display: flex; flex-direction: column; gap: 14px; }
-.account-form h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.005em; }
-.account-lead { margin: -6px 0 0; color: var(--text-2); }
-.account-form input[type='email'], .account-form input[type='text'], .account-form input[type='password'] { height: 36px; font-size: 14px; }
-.account-form .btn.block { height: 40px; font-size: 14px; }
+/* the password dialogs (change password, delete account); signing in is on the home page */
 .account-error { margin: 0; display: flex; gap: 6px; align-items: flex-start; color: #9b2121; font-size: 12.5px; }
 .account-error:empty { display: none; }
 .account-error .icon { flex: none; margin-top: 1px; }
-.account-alt { margin: -4px 0 0; font-size: 12.5px; }
-.account-alt.muted { color: var(--text-3); }
-.account-switch { display: flex; gap: 6px; align-items: baseline; justify-content: center; padding-top: 12px; border-top: 1px solid var(--line); color: var(--text-2); }
-.account-foot { margin: 0; color: #a9b8d0; font-size: 12px; max-width: 46ch; }
-.link-btn { border: 0; background: none; padding: 0; color: var(--blue-strong); font: inherit; font-weight: 500; cursor: pointer; }
-.link-btn:hover { text-decoration: underline; }
-.link-btn:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 2px; }
 .pw-wrap { position: relative; }
 .pw-wrap input { padding-right: 58px; }
 .pw-show { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); height: 26px; padding: 0 8px; border: 0; border-radius: 4px; background: none; color: var(--text-2); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
 .pw-show:hover { background: var(--bg); color: var(--text); }
-.recovery-code {
-  padding: 14px 12px; border: 1px dashed var(--blue-line); border-radius: var(--r); background: var(--blue-wash);
-  font: 600 19px/1.2 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: 0.06em; text-align: center;
-  color: var(--navy); user-select: all; overflow-wrap: anywhere;
-}
-.account-form .check { font-size: 13px; color: var(--text); }
 .spinner.light { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; }
 .btn.primary.danger-fill { background: var(--red); border-color: var(--red); }
 .btn.primary.danger-fill:hover:not(:disabled) { background: #b92e2e; border-color: #b92e2e; }

@@ -17,9 +17,16 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [{
       name: 'kerf-accounts',
-      transformIndexHtml: (html: string) => accounts
-        ? html.replace('<html lang="en">', '<html lang="en" class="accounts">').replace('aria-labelledby="key-title"', 'aria-labelledby="key-title-accounts"')
-        : html,
+      transformIndexHtml: (html: string, ctx: { path: string }) => {
+        if (!accounts) return html;
+        // The app page: someone with no sign-in in this browser goes to the home page to sign
+        // in before the app's code downloads (src/ui/account-screen.ts sendToSignIn does the
+        // same check in full once it loads). 'kerf.session' is TOKEN_KEY in src/account.ts.
+        if (ctx.path.endsWith('app/index.html')) {
+          return html.replace('<head>', `<head>\n    <script>try { if (!localStorage.getItem('kerf.session')) location.replace('../?signin=1&next=' + encodeURIComponent('app/' + location.search)); } catch (e) {}</script>`);
+        }
+        return html.replace('<html lang="en">', '<html lang="en" class="accounts">').replace('aria-labelledby="key-title"', 'aria-labelledby="key-title-accounts"');
+      },
     }],
     base: './',
     // the app page is the root of the artifact build, so it is emitted as index.html
