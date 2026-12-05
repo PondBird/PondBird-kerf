@@ -30,13 +30,13 @@ Otherwise, to use the assistant on the website, each person connects their own A
 **Design**
 - Solid modelling on the Manifold kernel: box/plate, cylinder, tube, cone, sphere, torus, slot, standard metric holes (M1.6 to M24, ISO 273 close/normal/loose clearance, tap drill, counterbore, countersink), involute spur gears, custom extrusions and revolves.
 - More shapes in a picture gallery (Shapes): wedge, pyramid, hexagon and other polygons, star, raised text, L angle, U channel, box section, T and I beams, and hollow boxes, cups, trays and tubes with a wall thickness and an open top.
-- Draw (`D`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Raise it into a new block or cut it in as a pocket or a hole through, with rounded corners if you like.
+- Draw (`L`, `R` or `C`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Raise it into a new block or cut it in as a pocket or a hole through, with rounded corners if you like.
 - Drill (`H`): click a face and the hole is cut there, square to the face: clearance, tapped, counterbored or countersunk holes for M2 to M12 screws, or any diameter. It previews the hole, snaps to the face's middle and to whole millimetres, says how far it is from the middle, and goes right through unless you set a depth.
-- Round (`E`): round or bevel any straight edge of any body. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
+- Round (`F`): round or bevel any straight edge of any body. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
 - Align: centre one part inside another, stack it on top, put it beside, make sides flush, or drop parts to the ground.
 - Connect (`J`) and automatic snapping: put a gear, pulley or wheel on a motor shaft (its bore is sized to grip the shaft, or to turn freely), a pin into a hole or a slot or through the end of a bar, or mesh two gears of the same module at the right centre distance with a tooth in a gap. Kerf does this by itself as you build: add a Gear with a motor selected and it goes on the shaft, add a Gear with a gear selected and it meshes, add a motor with a gear selected and the gear goes on its shaft, and drag a gear or shaft close to its partner and it snaps into place when you let go (one undo puts it back). A selected gear also has Add a meshing gear, for any ratio. **Attach** (`Shift+J`) does this for every pin, gear and shaft that is roughly in place, in one undo step.
 - Join, cut and intersect (pick a body, then click the next; parts a hair apart are closed up so the join has no seam); linear, grid, circular and mirror patterns. Everything stays editable in the parts tree.
-- Push/pull (`P`): drag a flat face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in.
+- Push/pull (`Q`, or `E` to extrude): drag a flat face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in.
 - A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
 - Mount on a face: drop a motor, servo, bearing, fan, board or extrusion onto a plate and Kerf squares it on the face, measures the plate, cuts the clearance holes, shaft openings, servo cut-outs and bearing pockets, and adds stock-length screws with washers, nuts or standoffs (counterbored when the plate is thicker than the screws allow). It warns about holes off the edge and suggests parts that fit: planetary gearheads for steppers, shaft couplings for the shaft size, and gear stages for DC motors. Change a component's size or gearbox and it mounts again with screws to suit; Remove mount puts the plate back as it was.
 - Manufacturing checks as you model, for FDM 3D printing, CNC machining or injection moulding (plastics default to printing, metals to machining). Kerf casts rays through each body's mesh to find walls thinner than the process allows (and sections too thick to mould), holes deeper than 10 × their diameter for a drill (3 × for a blind moulded hole), sharp inside corners a round cutter cannot make (it asks for a radius of a third of the pocket's depth), faces a 3-axis mill cannot reach and the setups it needs, undercuts and walls without draft for moulding, overhangs steeper than 45° that need support, and parts bigger than a 256 mm printer. Problems are marked on the model and listed in Properties, and most come with a one-click fix: shrink the cutting tool or move the hole to thicken a wall, round the pocket's corners, shorten a blind hole, turn the part over for printing, or open the mould along another axis.
@@ -82,22 +82,29 @@ Limits to keep in mind:
 
 | Key | Action |
 | --- | --- |
-| Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | Undo, redo |
-| Ctrl+S, Ctrl+O | Save, open |
+| Ctrl+Z | Undo |
+| Ctrl+Shift+Z or Ctrl+Y | Redo |
+| Ctrl+S, Ctrl+O | Save to a file, open a file |
+| Ctrl+P | 3D print |
 | Ctrl+D | Duplicate |
-| Delete | Delete selection |
-| G, R | Move, rotate gizmo |
-| P | Push/pull faces (hold Alt to always extrude, Shift for 0.1 mm steps) |
-| M | Measure |
-| R, F while mounting | Turn the component 90°, or put it on the far side of the plate |
-| F | Fit selection (or everything) |
-| Esc | Cancel a push/pull drag, stop push/pull, picking or measuring, clear selection |
-| W | Route a wire, tube or hose |
-| D | Draw an outline, rectangle or circle |
+| Delete or Backspace | Delete the selection |
+| S | Search for any command by name |
+| L, R, C | Draw a line outline, a rectangle or a circle |
+| E | Extrude: drag a flat face out to add material, or in to cut |
+| Q | Press pull: drag a face to make a part longer or shorter (hold Alt to always extrude, Shift for 0.1 mm steps) |
+| F | Fillet: round or bevel edges |
 | H | Drill a hole where you click |
-| E | Round or bevel edges |
 | J | Connect a gear, pin or shaft to what it goes on |
 | Shift+J | Attach every pin, gear and shaft that is roughly in place |
+| A | Appearance: material and colour |
+| I | Measure between two points |
+| M or G | Move the selected part |
+| Shift+R | Rotate the selected part |
+| W | Route a wire, tube or hose |
+| Home | Go to the Home view |
+| Shift+F | Fit the selection (or everything) |
+| R, F while mounting | Turn the component 90°, or put it on the far side of the plate |
+| Esc | Cancel a push/pull drag; stop a tool, routing, mounting, picking or measuring; leave the flat 2D view; then clear the selection |
 | Space | Pause or play the motion (Run tab) |
 | ? | Help |
 
