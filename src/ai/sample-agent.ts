@@ -14,7 +14,7 @@ import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage
 const DIRECT_OPS = new Set([
   'create_part', 'add_component', 'update_part', 'combine', 'create_pattern', 'duplicate_part', 'delete_parts', 'ungroup',
   'select_parts', 'get_properties', 'check_fit', 'run_mechanism', 'mount_component', 'change_component',
-  'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'align_bodies',
+  'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'attach_parts', 'align_bodies',
   'add_meshing_gear', 'prepare_print',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];

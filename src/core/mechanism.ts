@@ -15,6 +15,7 @@ import type { Doc, DocNode, DriveSetting, RunSettings } from './types';
 import { componentOf, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
 import { descendants, getNode, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
+import { findLinkages, pinPairs, type Linkage } from './linkage';
 
 /** Bodies this close count as touching, as a gear bore on a shaft does (mm). */
 export const TOUCH = 0.2;
@@ -114,6 +115,8 @@ export interface RoutedWire {
 export interface Mechanism {
   /** Wires laid with Route between these motors and batteries. */
   wires: RoutedWire[];
+  /** Links that gears drive through pins turning freely in holes or sliding in slots, and the pins between them. */
+  linkages: Linkage[];
   drivers: Driver[];
   groups: TurningGroup[];
   meshes: GearMesh[];
@@ -256,10 +259,20 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     }
   }
 
+  // pins in holes: a free fit lets a part turn on a shaft or pin it touches, a tight one holds it
+  const { pairs, near } = pinPairs(doc);
+  const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const gripped = new Set<string>();
+  const loose = new Set<string>();
+  for (const p of pairs) (p.fit === 'grip' ? gripped : loose).add(pairKey(p.pinBody, p.holeBody));
+  /** Turning freely on it: touching it does not make one turn the other. */
+  const freeOn = (a: string, b: string) => loose.has(pairKey(a, b)) && !gripped.has(pairKey(a, b));
+
   const solids = new Solids(doc, engine);
   const groups: TurningGroup[] = [];
   const owner = new Map<string, number>();
   const rotorSolids: { solid: Manifold | null; box: Box3 }[] = [];
+  const boxes = new Map<string, Box3>();
   try {
     // 1. each motor's output starts a turning group; bodies touching its shaft join it
     for (const d of drivers) {
@@ -274,7 +287,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       d.group = g.index;
       if (!rotor.solid) continue;
       for (const id of candidates) {
-        if (Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
+        if (freeOn(id, d.id) || Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
         const had = owner.get(id);
         if (had === undefined) {
           owner.set(id, g.index);
@@ -284,7 +297,8 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
         }
       }
     }
-    // 2. bodies centred on a group's axis and touching it turn with it: an axle, a wheel on that axle
+    // 2. bodies centred on a group's axis and touching it turn with it: an axle, a wheel on that axle.
+    //    A pin held tight in a hole turns with it wherever it is, a crank pin pressed into a gear.
     const grow = (g: TurningGroup) => {
       for (let changed = true; changed;) {
         changed = false;
@@ -292,10 +306,13 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
           if (owner.has(id)) continue;
           const s = solids.get(id);
           if (!s.solid) continue;
-          const centre = s.box.getCenter(new Vector3());
-          const size = s.box.getSize(new Vector3()).length();
-          if (offAxis(centre, g.axis) > Math.max(0.5, 0.02 * size)) continue;
-          if (!g.bodies.some((b) => Solids.gap(solids.get(b), s, TOUCH) < Infinity)) continue;
+          const held = g.bodies.some((b) => gripped.has(pairKey(id, b)));
+          if (!held) {
+            const centre = s.box.getCenter(new Vector3());
+            const size = s.box.getSize(new Vector3()).length();
+            if (offAxis(centre, g.axis) > Math.max(0.5, 0.02 * size)) continue;
+            if (!g.bodies.some((b) => !freeOn(id, b) && Solids.gap(solids.get(b), s, TOUCH) < Infinity)) continue;
+          }
           owner.set(id, g.index);
           g.bodies.push(id);
           changed = true;
@@ -316,6 +333,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       groups.push(g);
       grow(g);
     }
+    for (const id of candidates) if (!owner.has(id)) boxes.set(id, solids.get(id).box.clone());
   } finally {
     for (const r of rotorSolids) r.solid?.delete();
     solids.dispose();
@@ -377,12 +395,42 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     t.drivers = t.groups.flatMap((i) => groups[i].drivers);
   }
 
-  // 6. battery packs: batteries that touch, in series
+  // 6. linkages: links that gears carry round by pins turning freely in their holes
+  const servoTrains = new Set(trains.filter((t) => t.drivers.some((id) => drivers.find((d) => d.id === id)?.spec.kind === 'servo')).map((t) => t.index));
+  const touchSolids = new Solids(doc, engine);
+  let found: ReturnType<typeof findLinkages>;
+  try {
+    found = findLinkages({
+      pairs, groups, owner, loose: new Set(boxes.keys()), boxes, servoTrains, names: (id) => doc.nodes[id]?.name ?? id,
+      still: new Set([...boxes.keys(), ...drivers.map((d) => d.id), ...batteries.map((b) => b.id)]),
+      touching: (a, b) => Solids.gap(touchSolids.get(a), touchSolids.get(b), TOUCH) < Infinity,
+    });
+  } finally {
+    touchSolids.dispose();
+  }
+  notes.push(...found.notes);
+  for (const L of found.linkages) {
+    if (!L.jammed) continue;
+    for (const t of L.trains) if (!trains[t].jammed) trains[t].jammed = L.jammed;
+  }
+  // a pin partly in a hole of a turning part, but off its axis, catches on it
+  for (const n of near) {
+    const moving = owner.has(n.pin.body) || owner.has(n.hole.body);
+    if (!moving || owner.get(n.pin.body) === owner.get(n.hole.body)) continue;
+    notes.push(`${doc.nodes[n.pin.body]?.name} is ${fmtMm(n.off)} off the middle of the ${n.hole.label}, so it is not in it and will not follow it round. Use Attach to line them up.`);
+  }
+  for (const p of pairs) {
+    if (p.clearance >= -0.02 || p.hole.kind === 'end') continue;
+    if (!owner.has(p.pinBody) && !owner.has(p.holeBody)) continue;
+    notes.push(`${doc.nodes[p.pinBody]?.name} (Ø${Number((2 * p.pin.radius).toFixed(2))} mm) is wider than the ${p.hole.label}, so it would not go in. Connect them to size the hole.`);
+  }
+
+  // 7. battery packs: batteries that touch, in series
   const packs = packBatteries(doc, engine, batteries);
   const isDriver = new Set(drivers.map((d) => d.id));
   const isBattery = new Set(batteries.map((b) => b.id));
   const wires = laidWires(doc).filter((w) => isDriver.has(w.driver) && isBattery.has(w.battery));
-  return { wires, drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
+  return { wires, linkages: found.linkages, drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
 }
 
 function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {

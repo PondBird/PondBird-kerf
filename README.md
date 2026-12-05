@@ -34,7 +34,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Drill (`H`): click a face and the hole is cut there, square to the face: clearance, tapped, counterbored or countersunk holes for M2 to M12 screws, or any diameter. It previews the hole, snaps to the face's middle and to whole millimetres, says how far it is from the middle, and goes right through unless you set a depth.
 - Round (`E`): round or bevel any straight edge of any body. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
 - Align: centre one part inside another, stack it on top, put it beside, make sides flush, or drop parts to the ground.
-- Connect (`C`) and automatic snapping: put a gear, pulley or wheel on a motor shaft (its bore is sized to grip the shaft, or to turn freely), a pin into a hole, or mesh two gears of the same module at the right centre distance with a tooth in a gap. Kerf does this by itself as you build: add a Gear with a motor selected and it goes on the shaft, add a Gear with a gear selected and it meshes, add a motor with a gear selected and the gear goes on its shaft, and drag a gear or shaft close to its partner and it snaps into place when you let go (one undo puts it back). A selected gear also has Add a meshing gear, for any ratio.
+- Connect (`J`) and automatic snapping: put a gear, pulley or wheel on a motor shaft (its bore is sized to grip the shaft, or to turn freely), a pin into a hole or a slot or through the end of a bar, or mesh two gears of the same module at the right centre distance with a tooth in a gap. Kerf does this by itself as you build: add a Gear with a motor selected and it goes on the shaft, add a Gear with a gear selected and it meshes, add a motor with a gear selected and the gear goes on its shaft, and drag a gear or shaft close to its partner and it snaps into place when you let go (one undo puts it back). A selected gear also has Add a meshing gear, for any ratio. **Attach** (`Shift+J`) does this for every pin, gear and shaft that is roughly in place, in one undo step.
 - Join, cut and intersect (pick a body, then click the next; parts a hair apart are closed up so the join has no seam); linear, grid, circular and mirror patterns. Everything stays editable in the parts tree.
 - Push/pull (`P`): drag a flat face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in.
 - A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
@@ -52,7 +52,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Guided first builds for beginners: make a key tag (a shape, its size, a hole, rounded edges and your name), and put a gear on a motor and run it. Each step ticks itself off when you do it, however you do it, with Show me and Do it for me if you are stuck.
 
 **Run**
-- Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it.
+- Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it. A pin turning freely in a hole off a gear's axis carries a bar round with it: cranks, four-bar linkages and slider-cranks move with the right geometry (solved each frame), pins slide along slots, and a linkage whose lengths make it lock up stops the motor with a note saying where it sticks.
 - Wire motors to batteries: batteries that touch form a series pack. Speed and current follow from the pack voltage, its internal resistance and the load, using a standard DC motor model; steppers turn at the speed you set until the load is too much, servos turn to an angle or sweep, fans spin up with voltage.
 - Shows speed, torque, current, voltage at the motor and battery life, and flags stalls, gears that nearly mesh, gears that lock each other, and batteries pushed past their rating. Motion is slowed down automatically so you can follow it.
 
@@ -60,10 +60,10 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
 - Shows a von Mises stress map, the deformed shape, peak stress, maximum displacement and the safety factor against yield.
 - Solved in a Web Worker so the app stays responsive.
-- Fusion-style controls: a ViewCube (click a face, edge or corner; drag to orbit; set Home), a navigation bar (orbit, pan, zoom, look at, display style, snaps), a right-click marking menu, S to search every command, and the usual keys: L line, R rectangle, C circle, E extrude, Q press pull, F fillet, H hole, J joint, A appearance, I measure, M move.
+- Fusion-style controls: a ViewCube (click a face, edge or corner; drag to orbit; set Home), a navigation bar (orbit, pan, zoom, look at, display style, snaps), a right-click marking menu, S to search every command, and the usual keys: L line, R rectangle, C circle, E extrude, Q press pull, F fillet, H hole, J joint, Shift+J attach, A appearance, I measure, M move.
 
 **Assistant**
-- Claude works directly on the model through 27 tools: create and edit parts, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, get the parts ready to 3D print, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
+- Claude works directly on the model through 28 tools: create and edit parts, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, attach pins to holes, slots and bars, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, get the parts ready to 3D print, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
 - Attach, paste or drop a photo, sketch or drawing and ask it to make the whole thing or one part of it. It works out the shape, sets the scale from any size you give (or a sensible one it states), builds it, and compares its model with the picture.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
@@ -96,7 +96,8 @@ Limits to keep in mind:
 | D | Draw an outline, rectangle or circle |
 | H | Drill a hole where you click |
 | E | Round or bevel edges |
-| C | Connect a gear, pin or shaft to what it goes on |
+| J | Connect a gear, pin or shaft to what it goes on |
+| Shift+J | Attach every pin, gear and shaft that is roughly in place |
 | Space | Pause or play the motion (Run tab) |
 | ? | Help |
 

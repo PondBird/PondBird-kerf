@@ -36,13 +36,17 @@ export function createConnectTool(app: App): BuildTool {
     const a = o.clone().addScaledVector(d, f.t0), b = o.clone().addScaledVector(d, f.t1);
     const wpp = vp.worldPerPixel(a.clone().add(b).multiplyScalar(0.5));
     const q = new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), d);
-    const r = f.kind === 'gear' ? f.radius : f.radius + (f.kind === 'shaft' ? 0.15 : -0.15);
+    const r = f.kind === 'gear' ? f.radius : f.radius + (f.kind === 'shaft' || f.kind === 'end' ? 0.15 : -0.15);
+    // a slot gets a ring at each of its rounded ends
+    const along = f.slide ? [-f.slide.half, f.slide.half].map((t) => V(f.slide!.dir).normalize().multiplyScalar(t)) : [new Vector3()];
     for (const p of [a, b]) {
-      const ring = new Mesh(new TorusGeometry(Math.max(r, 0.3), 1.5 * wpp, 8, 64), new MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.95 }));
-      ring.position.copy(p);
-      ring.quaternion.copy(q);
-      ring.renderOrder = 12;
-      vp.toolLayer.add(ring);
+      for (const off of along) {
+        const ring = new Mesh(new TorusGeometry(Math.max(r, 0.3), 1.5 * wpp, 8, 64), new MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.95 }));
+        ring.position.copy(p).add(off);
+        ring.quaternion.copy(q);
+        ring.renderOrder = 12;
+        vp.toolLayer.add(ring);
+      }
     }
     const reach = Math.max(6, 0.4 * (f.t1 - f.t0));
     vp.toolLayer.add(rod(a.clone().addScaledVector(d, -reach), b.clone().addScaledVector(d, reach), 0.9 * wpp, color, 0.8));
@@ -70,20 +74,21 @@ export function createConnectTool(app: App): BuildTool {
   };
 
   const fitSeg = segmented('Fit', [
-    ['grip', 'Grips', 'Size the hole to the shaft, so they turn together (a gear on a motor shaft)'],
-    ['free', 'Turns freely', 'Leave a 0.3 mm gap so it turns or slides on the shaft'],
+    ['grip', 'Grips', 'Size the hole to the shaft, so they turn together (a gear on a motor shaft). A pin through the end of a bar is joined to it'],
+    ['free', 'Turns freely', 'Leave a 0.3 mm gap so it turns or slides on the shaft. A pin through the end of a bar gets a hole, so the bar turns on it'],
     ['keep', 'Keep sizes', 'Only move it; change no sizes'],
   ], fit.get, (v) => fit.set(v));
   const autoBtn = h('button', { class: 'btn small', type: 'button', title: 'Connect the two selected bodies by their best-matching shaft, hole or gear', onclick: () => app.connectSelected(fit.get()) }, 'Connect the 2 selected');
+  const attachBtn = h('button', { class: 'btn small', type: 'button', title: 'Attach every pin, gear and shaft that is roughly in place, all at once (Shift+J)', onclick: () => { first = null; hover = null; draw(); app.attachParts(); } }, 'Attach all');
 
   const tool: BuildTool = {
     kind: 'connect',
     label: 'Connect',
     cursor: 'pointer',
-    bar: h('div', { class: 'tool-controls' }, fitSeg.el, autoBtn),
+    bar: h('div', { class: 'tool-controls' }, fitSeg.el, autoBtn, attachBtn),
     hint: () => first
-      ? `Now click where it goes: a shaft, a hole or a gear on another part. Esc picks again.`
-      : 'Click the shaft, hole or gear of the part to move (a gear, a wheel, a pulley…). Rings show what you will pick. Esc stops.',
+      ? `Now click where it goes: a shaft, a hole, a slot, the end of a bar or a gear on another part. Esc picks again.`
+      : 'Click the shaft, hole, slot, bar end or gear of the part to move (a pin, a gear, a wheel…). Rings show what you will pick. Esc stops.',
     move(_e, hit) {
       const f = featureUnder(hit);
       const next = f && (!first || f.body !== first.body) ? f : null;
@@ -95,7 +100,7 @@ export function createConnectTool(app: App): BuildTool {
     click(_e, hit) {
       const f = featureUnder(hit);
       if (!f) {
-        if (hit) toast(`${app.store.doc.nodes[hit.id]?.name ?? 'That part'} has no shaft, hole or gear there. Click right on one: it shows a ring.`);
+        if (hit) toast(`${app.store.doc.nodes[hit.id]?.name ?? 'That part'} has no shaft, hole, slot, bar end or gear there. Click right on one: it shows a ring.`);
         return;
       }
       if (!first) {
@@ -118,7 +123,8 @@ export function createConnectTool(app: App): BuildTool {
       hover = null;
       draw();
       if (!ok || !res) return;
-      app.store.select([mover.body]);
+      const moved = (res as { body?: string }).body ?? mover.body;
+      if (app.store.doc.nodes[moved]) app.store.select([moved]);
       report(res);
     },
     leave() { hover = null; draw(); },

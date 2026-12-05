@@ -34,7 +34,7 @@ import { createDrawTool } from './tools/draw-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
 import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
-import { addMeshingGear, autoConnect, nearSnap, snapDropped } from './core/build';
+import { addMeshingGear, attachAll, autoConnect, nearSnap, snapDropped } from './core/build';
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
@@ -887,6 +887,40 @@ export class App {
     if (!ok || !res) return;
     this.setStatus(res.message);
     toast(res.warning ?? res.message, 'info', res.warning ? 8000 : 5000);
+  }
+
+  /**
+   * Attach: connects every pair of parts that is roughly in place, among the
+   * selected bodies (and what they go with) or in the whole design: pins into
+   * holes and slots, pins through bar ends, gears onto shafts and into mesh.
+   */
+  attachParts() {
+    const doc = this.store.doc;
+    const scope = [...new Set(this.store.selection.filter((id) => doc.nodes[id]).map((id) => topLevelOf(doc, id)))];
+    // a trial first, so nothing goes into the undo history when nothing is close
+    let trial: ReturnType<typeof attachAll>;
+    try {
+      trial = attachAll(structuredClone(doc), this.engine, scope);
+    } catch (e) {
+      toast(`Could not attach them: ${(e as Error).message}`, 'error');
+      return;
+    }
+    if (!trial.made.length) {
+      const where = scope.length ? 'the selected parts' : 'the design';
+      const msg = trial.already
+        ? `Everything in ${where} that goes together is already attached (${trial.already}).`
+        : `Nothing to attach in ${where}. Put a pin roughly over or in a hole, a slot or the end of a bar, a gear near a shaft or another gear, then try again.`;
+      this.setStatus(msg);
+      toast(trial.warnings[0] ?? msg, 'info', 7000);
+      return;
+    }
+    const res = this.tryApply('Attach parts', (d) => attachAll(d, this.engine, scope));
+    if (!res) return;
+    const live = res.bodies.filter((id) => this.store.doc.nodes[id]);
+    if (live.length) this.store.select(live);
+    const head = `Attached ${res.made.length} ${res.made.length === 1 ? 'pair' : 'pairs'}.`;
+    this.setStatus(`${head} ${res.made.join(' ')} Ctrl+Z undoes it.`);
+    toast(res.warnings.length ? `${head} ${res.warnings.join(' ')}` : `${head} ${res.made.join(' ')}`, 'info', res.warnings.length ? 10000 : 7000);
   }
 
   /**

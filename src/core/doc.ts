@@ -749,3 +749,29 @@ export function pruneSim(doc: Doc): void {
 export function visibleBodies(doc: Doc): string[] {
   return doc.order.filter((id) => doc.nodes[id]?.visible);
 }
+
+/**
+ * Cuts tools away from a top-level body. A body that is already a Cut takes
+ * the tools as more cutters, so one plate with ten holes stays one Cut.
+ * Returns the body's id afterwards.
+ */
+export function cutInto(doc: Doc, body: string, tools: string[]): string {
+  const n = getNode(doc, body);
+  if (n.parent) throw new Error('Only a whole body can be cut.');
+  if (n.kind === 'combine' && n.op === 'subtract') {
+    const inv = worldMatrix(doc, body).invert();
+    for (const t of tools) {
+      const tn = getNode(doc, t);
+      if (tn.parent) throw new Error('Only a whole body can be used to cut.');
+      const local = decompose(inv.clone().multiply(worldMatrix(doc, t)));
+      tn.position = local.position;
+      tn.rotation = local.rotation;
+      tn.parent = body;
+      tn.visible = true;
+      doc.order = doc.order.filter((o) => o !== t);
+      n.children.push(t);
+    }
+    return body;
+  }
+  return combine(doc, 'subtract', body, tools);
+}

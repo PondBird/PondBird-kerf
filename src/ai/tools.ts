@@ -24,7 +24,7 @@ import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
 import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
-import { addMeshingGear, autoConnect, drillHole, roundEdges } from '../core/build';
+import { addMeshingGear, attachAll, autoConnect, drillHole, roundEdges } from '../core/build';
 import { alignBodies, type AlignHow, type Box as AlignBox } from '../core/features';
 import { DEFAULT_PRINT, FILAMENTS, PRINTERS, QUALITIES, type PrintSettings } from '../core/print/printers';
 import { defaultItems, preparePrint } from '../core/print/job';
@@ -263,6 +263,9 @@ export const schemas = {
     target: z.string().describe('Top-level body it connects to: a motor (its shaft), a part with a hole, or another gear'),
     fit: z.enum(['grip', 'free', 'keep']).describe('grip (default): size the bore to the shaft so they turn together; free: leave a 0.3 mm gap so it turns or slides on the shaft; keep: change no sizes').optional(),
   }),
+  attach_parts: z.object({
+    ids: z.array(z.string()).describe('Top-level bodies to attach (and whatever they go with). Leave out to attach everything in the design that is roughly in place.').optional(),
+  }),
   align_bodies: z.object({
     reference: z.string().describe('Top-level body to line up with; it does not move'),
     ids: z.array(z.string()).min(1).describe('Top-level bodies to move'),
@@ -313,6 +316,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   drill_hole: 'Drills a hole into a flat face of a body and cuts it in one step: a clearance, tapped, counterbored or countersunk hole for a metric screw, or a plain hole of any diameter. Goes right through to where it comes out of the part unless a depth is given, and the hole is square to the face. A body that is already a Cut gets the hole added to it (its id stays); a plain part becomes a Cut with a new id, which is returned. Prefer this to creating a hole part and combining it by hand.',
   round_edges: 'Rounds (fillets) or bevels (chamfers) edges of a body by a rule, straight ones and curved ones where a flat face meets a round side (the rim of a cylinder or boss, the edge of a hole, rounded corners, the foot of a peg on a plate): all of them, the top or bottom ones, the upright ones, or only the outside ones. A plain box or cylinder with every edge rounded uses its own setting, which also rounds the corners. The rounds follow the body when its sizes change. Returns how many edges were changed. Round edges after cutting holes and pockets, so the pocket edges are rounded too, or before, to round only the outside.',
   connect_parts: 'Connects one body to another by their round features, as a person would assemble them: a gear or pulley onto a motor shaft (the bore resized to grip the shaft, or to turn freely on it), a pin or shaft into a hole, or two gears of the same module set at the right centre distance with a tooth in a gap so they mesh. The mover is turned and moved onto the target\'s axis. Returns what it connected and any warning (a bore too small, a short shaft). Run mode then turns what a motor drives.',
+  attach_parts: 'Attaches every pair of parts that is roughly in place, in one go, as the Attach button does: a pin over or partly in a hole or slot goes into it (kept as it is when it already fits, else with a 0.3 mm gap so it turns or slides freely), a pin pushed through the rounded end of a bar (a slot shape) is joined to the bar so they move as one, a gear\'s bore near a shaft goes onto it, and gears about the right distance apart are set to mesh. Parts already connected stay put. Returns what it attached. In Run, a part on a pin turning freely in a hole of a turning gear away from its axis is carried round with it (a crank), a bar pinned to a fixed post as well swings about it (a four-bar linkage), and a pin in a slot slides along it.',
   align_bodies: 'Lines bodies up with a reference body by their bounding boxes: centred inside it (x and y centre), flush on a side, stacked on top (z after, with x and y centre), or put beside it. Use it to centre one object within another or line parts up before joining them.',
   add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
@@ -657,6 +661,15 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const mover = topLevelOf(doc, input.mover), target = topLevelOf(doc, input.target);
         const res = store.apply(`Connect ${getNode(doc, mover).name}`, (d) => autoConnect(d, mover, target, input.fit ?? 'grip'));
         return ok(res.message, { ...res, mover: describeNode(store.doc, engine, mover, true) });
+      }
+
+      case 'attach_parts': {
+        const doc = store.doc;
+        const scope = ((input.ids as string[] | undefined) ?? []).map((i) => topLevelOf(doc, i));
+        const trial = attachAll(structuredClone(doc), engine, scope);
+        if (!trial.made.length) return ok(trial.already ? `Everything that goes together is already attached (${trial.already}).` : 'Nothing is roughly in place to attach. Move the parts close first (a pin over its hole, a gear near its shaft).', { attached: [], warnings: trial.warnings });
+        const res = store.apply('Attach parts', (d) => attachAll(d, engine, scope));
+        return ok(`Attached ${res.made.length}: ${res.made.join(' ')}`, { attached: res.made, warnings: res.warnings, bodies: res.bodies });
       }
 
       case 'align_bodies': {

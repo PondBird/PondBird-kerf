@@ -1,20 +1,27 @@
 /**
- * Round features and connecting parts by them: shafts, bores, holes, tubes
- * and gears, found from the parts the bodies are built from (a motor from the
- * library has a cylinder for its shaft, a gear knows its bore). Connect lines
- * up two of them: a gear slides onto a motor shaft with its bore sized to
- * grip it, a pin goes into a hole, and two gears are set at the distance
- * where their teeth mesh, turned so a tooth meets a gap.
+ * Round features and connecting parts by them: shafts, bores, holes, tubes,
+ * gears, the rounded ends of bars and slots cut for a pin to slide in, found
+ * from the parts the bodies are built from (a motor from the library has a
+ * cylinder for its shaft, a gear knows its bore). Connect lines up two of
+ * them: a gear slides onto a motor shaft with its bore sized to grip it, a pin
+ * goes into a hole or a slot, a pin goes through the end of a bar (joined to
+ * it, or in a hole cut so the bar turns on it), and two gears are set at the
+ * distance where their teeth mesh, turned so a tooth meets a gap.
  *
  * Align, below, lines up bodies by their bounding boxes: centred inside one
  * another, sides flush, or one sitting on another.
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { Doc, PartNode, ShapeParams, Vec3 } from './types';
-import { decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
+import { addPart, combine, cutInto, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
 
-export type FeatureKind = 'shaft' | 'bore' | 'gear';
+/**
+ * shaft: a pin, axle or motor shaft. bore: a round hole. gear: a gear's teeth.
+ * end: the rounded end of a solid bar (a slot shape), where a pin can go through.
+ * slot: a long hole (a slot shape cut away) that a pin slides along.
+ */
+export type FeatureKind = 'shaft' | 'bore' | 'gear' | 'end' | 'slot';
 
 export interface RoundFeature {
   /** The part the feature belongs to, and the top-level body that moves with it. */
@@ -27,8 +34,10 @@ export interface RoundFeature {
   /** Where it starts and ends along the axis, measured from `origin`. */
   t0: number;
   t1: number;
-  /** Shafts and bores: the radius. Gears: the pitch radius. */
+  /** Shafts and bores: the radius. Gears: the pitch radius. Ends and slots: half the width. */
   radius: number;
+  /** Slots: the straight middle a pin slides along, from origin − dir·half to origin + dir·half (world). */
+  slide?: { dir: Vec3; half: number };
   /** The setting that sizes a bore, so Connect can make it fit a shaft. */
   resize?: keyof ShapeParams;
   gear?: { module: number; teeth: number };
@@ -86,6 +95,21 @@ export function roundFeatures(doc: Doc, body?: string): RoundFeature[] {
         add({ kind: 'bore', t0: -p.depth! / 2, t1: p.depth! / 2, radius: d / 2, resize: 'diameter', label: `Ø${fmt(d)} mm ${p.size === CUSTOM_HOLE ? '' : `${p.size} `}hole in ${name}` });
         break;
       }
+      case 'slot': {
+        const h = p.height!, w = p.width!, half = Math.max(0, (p.length! - w) / 2);
+        const along = new Vector3(1, 0, 0).transformDirection(m).normalize();
+        if (cut) {
+          add({ kind: 'slot', t0: -h / 2, t1: h / 2, radius: w / 2, resize: 'width', slide: { dir: v3(along), half }, label: `${fmt(w)} mm slot in ${name}` });
+        } else {
+          for (const sgn of [-1, 1]) {
+            out.push({
+              ...base, origin: v3(origin.clone().addScaledVector(along, sgn * half)),
+              kind: 'end', t0: -h / 2, t1: h / 2, radius: w / 2, label: `${sgn < 0 ? 'left' : 'right'} end of ${name}`,
+            });
+          }
+        }
+        break;
+      }
       case 'gear': {
         if (cut) break;
         const t = p.thickness!;
@@ -111,21 +135,41 @@ export function featureAt(features: RoundFeature[], body: string, point: Vec3): 
     const o = V(f.origin), d = V(f.dir);
     const rel = P.clone().sub(o);
     const t = rel.dot(d);
-    const r = rel.clone().addScaledVector(d, -t).length();
+    const r = radialDistance(f, P);
+    // level with it along its axis (a drilled hole pokes a little past the faces it goes through)
+    const level = t >= Math.min(f.t0, f.t1) - 0.6 && t <= Math.max(f.t0, f.t1) + 0.6;
     let score: number;
     if (f.kind === 'gear') {
       const m = f.gear!.module;
       score = r <= f.radius + 1.5 * m ? 0.35 * m : r - (f.radius + m);
+    } else if (f.kind === 'end') {
+      // anywhere on the rounded end of a bar
+      score = r <= f.radius ? 0.3 : r - f.radius + 0.3;
     } else {
       score = Math.abs(r - f.radius);
       // the flat end of a shaft counts as the shaft
       if (f.kind === 'shaft' && r < f.radius) score = Math.min(score, 0.2);
+      // a small hole is hard to hit on its wall: the face just round it counts too
+      if ((f.kind === 'bore' || f.kind === 'slot') && level && r > f.radius) score = Math.max(0, score - Math.max(0.6, Math.min(1.5, 0.6 * f.radius)));
     }
     const out = t < f.t0 ? f.t0 - t : t > f.t1 ? t - f.t1 : 0;
     score += out * 2;
     if (score < bestScore) { bestScore = score; best = f; }
   }
   return best;
+}
+
+/** How far a point is from a feature's axis, or for a slot from the line down its middle. */
+export function radialDistance(f: RoundFeature, P: Vector3): number {
+  const d = V(f.dir).normalize();
+  let o = V(f.origin);
+  if (f.slide) {
+    const s = V(f.slide.dir).normalize();
+    const along = Math.max(-f.slide.half, Math.min(f.slide.half, P.clone().sub(o).dot(s)));
+    o = o.addScaledVector(s, along);
+  }
+  const rel = P.clone().sub(o);
+  return rel.addScaledVector(d, -rel.dot(d)).length();
 }
 
 /** Signed angle from a to b about axis n (all unit, a and b at right angles to n). */
@@ -162,7 +206,7 @@ function canResize(doc: Doc, f: RoundFeature): boolean {
   return !top?.component && !top?.hardware && doc.nodes[f.node]?.kind === 'part';
 }
 
-function isRotor(doc: Doc, id: string): boolean {
+export function isRotor(doc: Doc, id: string): boolean {
   for (let cur = doc.nodes[id]; cur; cur = cur.parent ? doc.nodes[cur.parent] : undefined!) if (cur.rotor) return true;
   return false;
 }
@@ -171,6 +215,141 @@ export interface ConnectResult {
   message: string;
   /** Something the person may want to check, such as a hole too small for the shaft. */
   warning?: string;
+  /** The moved body afterwards, when Connect joined it to the other or cut a hole in it (it has a new id). */
+  body?: string;
+}
+
+/**
+ * Moves the mover's body so its feature's axis lies on the target's, turned as
+ * little as possible, then slides it along the axis to where `place` says its
+ * extent should start. Positions along the axis are measured from `at`, a point
+ * on the target's axis; `from` is the point on the mover's axis that goes there.
+ * `place` gets where the mover's extent starts now and how long it is.
+ */
+function lineUp(doc: Doc, mov: RoundFeature, tgt: RoundFeature, place: (start: number, length: number) => number, at = V(tgt.origin), from = V(mov.origin)): { start: number; length: number } {
+  const d = V(tgt.dir).normalize();
+  const md = V(mov.dir).normalize();
+  const flip = md.dot(d) < 0;
+  const q = new Quaternion().setFromUnitVectors(md, flip ? d.clone().negate() : d);
+  const rot = new Matrix4().makeTranslation(from.x, from.y, from.z)
+    .multiply(new Matrix4().makeRotationFromQuaternion(q))
+    .multiply(new Matrix4().makeTranslation(-from.x, -from.y, -from.z));
+  const [m0, m1] = flip ? [-mov.t1, -mov.t0] : [mov.t0, mov.t1];
+  const s0 = from.clone().sub(at).dot(d);
+  const start = place(s0 + m0, m1 - m0);
+  const radial = at.clone().sub(from);
+  radial.addScaledVector(d, -radial.dot(d));
+  const shift = radial.addScaledVector(d, start - (s0 + m0));
+  moveBody(doc, mov.body, new Matrix4().makeTranslation(shift.x, shift.y, shift.z).multiply(rot));
+  return { start, length: m1 - m0 };
+}
+
+/** A frame whose +Z points along `dir`, at `at`, as a position and rotation. */
+function frameAlong(at: Vector3, dir: Vector3): { position: Vec3; rotation: Vec3 } {
+  const q = new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), dir.clone().normalize());
+  return decompose(new Matrix4().compose(at, q, new Vector3(1, 1, 1)));
+}
+
+const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
+
+/** Where a pin goes along a bar it passes through: through all of it, sticking out on the side it is on. */
+function throughBar(start: number, L: number, b0: number, b1: number): number {
+  if (start <= b0 + 1e-6 && start + L >= b1 - 1e-6) return start;
+  if (L < b1 - b0) return (b0 + b1) / 2 - L / 2;
+  return start + L / 2 <= (b0 + b1) / 2 ? b1 - L : b0;
+}
+
+/** Where a bar goes along the pin it sits on: where it is if it is on the pin, else flush with the nearer end. */
+function onPin(start: number, L: number, p0: number, p1: number): number {
+  if (start >= p0 - 1e-6 && start + L <= p1 + 1e-6) return start;
+  if (L > p1 - p0) return (p0 + p1) / 2 - L / 2;
+  const mid = start + L / 2;
+  return Math.abs(mid - p1) < Math.abs(mid - p0) ? p1 - L : p0;
+}
+
+/**
+ * A pin through the rounded end of a bar. Gripped, they are joined into one
+ * part; turning freely, a hole is cut through the end with a gap round the pin,
+ * so the bar turns on it; with sizes kept, the pin is only moved there.
+ */
+function pinThroughEnd(doc: Doc, mover: RoundFeature, target: RoundFeature, fit: Fit | undefined): ConnectResult {
+  const end = mover.kind === 'end' ? mover : target;
+  const pin = end === mover ? target : mover;
+  if (pin.kind !== 'shaft' || end.kind !== 'end') {
+    throw new Error('The rounded end of a bar takes a pin: pick a cylinder (a pin or a shaft) and the end of the bar.');
+  }
+  const barName = doc.nodes[end.body].name, pinName = doc.nodes[pin.body].name;
+  const sd = pin.radius * 2, bw = end.radius * 2;
+  const how = fit ?? 'grip';
+  if (how === 'free' && sd + FREE_GAP >= bw - 0.2) {
+    throw new Error(`The pin (Ø${fmt(sd)} mm) is about as wide as ${barName} (${fmt(bw)} mm), so there is no room for a hole round it. Use a thinner pin or a wider bar.`);
+  }
+  const d = V(target.dir).normalize();
+  const placed = lineUp(doc, mover, target, (start, L) => (mover === pin ? throughBar(start, L, target.t0, target.t1) : onPin(start, L, target.t0, target.t1)));
+  // the middle of the bar along the axis, now that they line up
+  const barMid = end === target
+    ? V(end.origin).addScaledVector(d, (end.t0 + end.t1) / 2)
+    : V(pin.origin).addScaledVector(d, placed.start + placed.length / 2);
+  let warning: string | undefined;
+  if (sd > bw) warning = `The pin (Ø${fmt(sd)} mm) is wider than ${barName} (${fmt(bw)} mm), so it sticks out of the sides.`;
+  if (how === 'keep') {
+    return { message: `${pinName} goes through the ${end.label}. It is not joined to it: in Run it stays in place in ${barName}.`, warning };
+  }
+  if (how === 'grip') {
+    const id = combine(doc, 'union', end.body, [pin.body], `${barName} and ${pinName}`);
+    return { message: `${pinName} goes through the ${end.label}. They are joined into one part, ${doc.nodes[id].name}, so they move together.`, warning, body: id };
+  }
+  const D = sd + FREE_GAP;
+  const thick = end.t1 - end.t0;
+  const hole = addPart(doc, { shape: 'hole', name: 'Pin hole', params: { size: CUSTOM_HOLE, fit: 'normal', head: 'none', diameter: r4(D), depth: r4(thick + 1) } });
+  const f = frameAlong(barMid, d);
+  setWorldTransform(doc, hole, f.position.map(r4) as Vec3, f.rotation);
+  const bar = cutInto(doc, end.body, [hole]);
+  const wall = (bw - D) / 2;
+  if (wall < 0.8) warning = `That leaves only ${fmt(wall)} mm of ${barName} round the hole, which may break. Use a wider bar or a thinner pin.`;
+  return {
+    message: `${pinName} goes through the ${end.label}, in a Ø${fmt(D)} mm hole cut so ${barName} turns freely on it (${fmt(FREE_GAP)} mm gap).`,
+    warning, body: end === mover ? bar : undefined,
+  };
+}
+
+/** A pin in a slot: on the line down its middle, at the point nearest where it is, so it can slide along it. */
+function pinInSlot(doc: Doc, mover: RoundFeature, target: RoundFeature, fit: Fit | undefined): ConnectResult {
+  const slot = mover.kind === 'slot' ? mover : target;
+  const pin = slot === mover ? target : mover;
+  if (pin.kind !== 'shaft' || slot.kind !== 'slot' || !slot.slide) throw new Error('A slot takes a pin: pick a cylinder (a pin or a shaft) and the slot.');
+  const pinName = doc.nodes[pin.body].name;
+  const sd = pin.radius * 2, w = slot.radius * 2;
+  const how = fit ?? 'free';
+  const want = how === 'grip' ? sd + 0.05 : how === 'free' ? sd + FREE_GAP : w;
+  const node = doc.nodes[slot.node] as PartNode;
+  let warning: string | undefined;
+  // size the slot first: a wider slot has its rounded ends' centres closer together
+  let resized = false;
+  if (how !== 'keep' && Math.abs(w - want) > 0.005) {
+    if (!canResize(doc, slot)) warning = `The slot is ${fmt(w)} mm wide and the pin ${fmt(sd)} mm, and the slot belongs to a component, so it was not resized.`;
+    else if (want >= (node.params.length ?? 0)) warning = `The slot is too short to widen to ${fmt(want)} mm. Make it longer first.`;
+    else resized = true;
+  } else if (w < sd - 0.005) {
+    warning = `The pin (Ø${fmt(sd)} mm) is wider than the slot (${fmt(w)} mm), so it will not go in. Choose a fit to size them.`;
+  }
+  const half = Math.max(0, slot.slide.half - (resized ? (want - w) / 2 : 0));
+  const s = V(slot.slide.dir).normalize(), so = V(slot.origin);
+  const pd = V(pin.dir).normalize();
+  const pinMid = V(pin.origin).addScaledVector(pd, (pin.t0 + pin.t1) / 2);
+  const along = Math.max(-half, Math.min(half, pinMid.clone().sub(so).dot(s)));
+  const onLine = so.clone().addScaledVector(s, along);
+  if (mover === pin) {
+    lineUp(doc, pin, slot, (start, L) => (start <= slot.t0 + 1e-6 && start + L >= slot.t1 - 1e-6 ? start : throughBar(start, L, slot.t0, slot.t1)), onLine);
+  } else {
+    lineUp(doc, slot, pin, (start, L) => onPin(start, L, pin.t0, pin.t1), V(pin.origin), onLine);
+  }
+  let message = `${pinName} is in the ${slot.label}. It can slide ${fmt(2 * half)} mm along it.`;
+  if (resized) {
+    node.params = { ...node.params, width: r4(want) };
+    message += ` The slot went from ${fmt(w)} to ${fmt(want)} mm wide ${how === 'grip' ? 'for a snug fit' : `so it slides freely (${fmt(FREE_GAP)} mm gap)`}.`;
+  }
+  return { message, warning };
 }
 
 /**
@@ -181,6 +360,13 @@ export function connect(doc: Doc, mover: RoundFeature, target: RoundFeature, fit
   if (mover.body === target.body) throw new Error('Those are on the same part. Pick a round feature on another part to connect to.');
   if (getNode(doc, mover.body).parent) throw new Error('That part is inside a group. Ungroup it first.');
   const moverName = doc.nodes[mover.body].name, targetName = doc.nodes[target.body].name;
+  // the end of a bar that already has a hole there: the pin goes in the hole
+  const holeAt = (f: RoundFeature) => (f.kind !== 'end' ? f : roundFeatures(doc, f.body).find((b) => b.kind === 'bore'
+    && Math.abs(V(b.dir).normalize().dot(V(f.dir).normalize())) > 0.999 && radialDistance(b, V(f.origin)) < Math.max(0.5, 0.5 * f.radius)) ?? f);
+  mover = holeAt(mover);
+  target = holeAt(target);
+  if (mover.kind === 'end' || target.kind === 'end') return pinThroughEnd(doc, mover, target, fit);
+  if (mover.kind === 'slot' || target.kind === 'slot') return pinInSlot(doc, mover, target, fit);
   const d = V(target.dir).normalize();
   const md = V(mover.dir).normalize();
 

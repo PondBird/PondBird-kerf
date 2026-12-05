@@ -120,13 +120,18 @@ export class RunView {
         }
       }
     }
-    for (const g of this.mech.groups) {
-      for (const id of g.bodies) {
-        const b = this.host.body(id);
-        if (b) b.group.matrixAutoUpdate = false;
-      }
+    for (const id of this.movingBodies()) {
+      const b = this.host.body(id);
+      if (b) b.group.matrixAutoUpdate = false;
     }
     this.apply();
+  }
+
+  /** Bodies Run moves: those that turn with a gear or shaft, and the links of linkages. */
+  private movingBodies(): string[] {
+    const m = this.mech;
+    if (!m) return [];
+    return [...m.groups.flatMap((g) => g.bodies), ...(m.linkages ?? []).flatMap((L) => L.links.flatMap((l) => l.bodies))];
   }
 
   /** Meshes that can be clicked to select a motor. */
@@ -177,6 +182,18 @@ export class RunView {
       motion.rotation(d.group, p.rotor.matrix);
       p.rotor.matrixWorldNeedsUpdate = true;
     }
+    (m.linkages ?? []).forEach((L, li) => {
+      L.links.forEach((l, k) => {
+        motion.linkTransform(li, k, R);
+        for (const id of l.bodies) {
+          const b = this.host.body(id);
+          if (!b) continue;
+          base.compose(b.group.position, b.group.quaternion, b.group.scale);
+          b.group.matrix.multiplyMatrices(R, base);
+          b.group.matrixWorldNeedsUpdate = true;
+        }
+      });
+    });
     this.host.invalidate();
   }
 
@@ -238,14 +255,12 @@ export class RunView {
       const b = this.host.body(d.id);
       if (b) b.group.visible = doc.nodes[d.id]?.visible ?? true;
     }
-    for (const g of m.groups) {
-      for (const id of g.bodies) {
-        const b = this.host.body(id);
-        if (!b) continue;
-        b.group.matrixAutoUpdate = true;
-        b.group.updateMatrix();
-        b.group.matrixWorldNeedsUpdate = true;
-      }
+    for (const id of this.movingBodies()) {
+      const b = this.host.body(id);
+      if (!b) continue;
+      b.group.matrixAutoUpdate = true;
+      b.group.updateMatrix();
+      b.group.matrixWorldNeedsUpdate = true;
     }
   }
 

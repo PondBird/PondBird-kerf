@@ -8,11 +8,11 @@
  */
 import { BufferGeometry, DoubleSide, Float32BufferAttribute, Matrix4, Mesh, MeshBasicMaterial, Quaternion, Raycaster, Vector3 } from 'three';
 import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './types';
-import { addPart, combine, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
+import { addPart, cutInto, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
-import { connect, roundFeatures, type ConnectResult, type Fit, type RoundFeature } from './features';
+import { connect, isRotor, radialDistance, roundFeatures, type ConnectResult, type Fit, type RoundFeature } from './features';
 
 const V = (v: Vec3) => new Vector3(v[0], v[1], v[2]);
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -37,31 +37,7 @@ function place(doc: Doc, id: string, m: Matrix4) {
   setWorldTransform(doc, id, t.position.map(r4) as Vec3, t.rotation);
 }
 
-/**
- * Cuts tools away from a top-level body. A body that is already a Cut takes
- * the tools as more cutters, so one plate with ten holes stays one Cut.
- * Returns the body's id afterwards.
- */
-export function cutInto(doc: Doc, body: string, tools: string[]): string {
-  const n = getNode(doc, body);
-  if (n.parent) throw new Error('Only a whole body can be cut.');
-  if (n.kind === 'combine' && n.op === 'subtract') {
-    const inv = worldMatrix(doc, body).invert();
-    for (const t of tools) {
-      const tn = getNode(doc, t);
-      if (tn.parent) throw new Error('Only a whole body can be used to cut.');
-      const local = decompose(inv.clone().multiply(worldMatrix(doc, t)));
-      tn.position = local.position;
-      tn.rotation = local.rotation;
-      tn.parent = body;
-      tn.visible = true;
-      doc.order = doc.order.filter((o) => o !== t);
-      n.children.push(t);
-    }
-    return body;
-  }
-  return combine(doc, 'subtract', body, tools);
-}
+export { cutInto } from './doc';
 
 /** The triangles of a solid, for ray casts. */
 function meshOf(engine: GeometryEngine, doc: Doc, id: string): Mesh | null {
@@ -317,6 +293,9 @@ export function addMeshingGear(doc: Doc, gearBody: string, teeth: number, opts: 
 function pairScore(a: RoundFeature, b: RoundFeature): number {
   if (a.kind === 'gear' && b.kind === 'gear') return a.gear!.module === b.gear!.module ? 0 : Infinity;
   const kinds = new Set([a.kind, b.kind]);
+  // a pin into a slot, or through the end of a bar
+  if (kinds.has('shaft') && kinds.has('slot')) return 1.2;
+  if (kinds.has('shaft') && kinds.has('end')) return 1.6;
   if (kinds.has('shaft') && (kinds.has('bore') || kinds.has('gear'))) {
     const shaft = a.kind === 'shaft' ? a : b;
     const other = a.kind === 'shaft' ? b : a;
@@ -414,7 +393,8 @@ export function nearSnap(doc: Doc, body: string): Snap | null {
       // a bore (or a gear's bore) on a shaft, or a shaft into a bore
       const shaft = a.kind === 'shaft' ? a : b.kind === 'shaft' ? b : null;
       const other = shaft === a ? b : a;
-      if (!shaft || other.kind === 'shaft' || other.kind === 'gear') continue;
+      // (a pin near the end of a bar or a slot is left for Connect or Attach: joining on a drop would surprise)
+      if (!shaft || other.kind !== 'bore') continue;
       if (exact && rel.sideways < 0.01 && Math.abs(other.radius - shaft.radius) < 0.6) return null;
       const isShaft = /shaft/i.test(shaft.label);
       const reach = Math.max(3, 1.5 * other.radius);
@@ -435,4 +415,170 @@ export function snapDropped(doc: Doc, body: string): (ConnectResult & { snap: Sn
   if (!snap) return null;
   const grip = snap.kind === 'shaft' && /shaft/i.test((snap.mover.kind === 'shaft' ? snap.mover : snap.target).label);
   return { ...connect(doc, snap.mover, snap.target, grip ? 'grip' : undefined), snap };
+}
+
+// ---------------------------------------------------------------------------
+// Attach: connect everything that is roughly in place, in one go
+// ---------------------------------------------------------------------------
+
+export interface AttachResult {
+  /** What was connected, one line each. */
+  made: string[];
+  warnings: string[];
+  /** The bodies that moved or were joined, by their ids afterwards. */
+  bodies: string[];
+  /** Connections that were already exact. */
+  already: number;
+}
+
+interface Candidate {
+  a: RoundFeature;
+  b: RoundFeature;
+  /** Lower goes first. */
+  score: number;
+  /** Already lined up exactly: nothing to do. */
+  exact: boolean;
+}
+
+/** The end of a bar that has a hole through it already: the pin goes in the hole, not into the bar. */
+function endHasHole(all: RoundFeature[], f: RoundFeature): boolean {
+  if (f.kind !== 'end') return false;
+  const d = V(f.dir).normalize();
+  return all.some((b) => b.body === f.body && b.kind === 'bore' && Math.abs(V(b.dir).normalize().dot(d)) > 0.999
+    && radialDistance(b, V(f.origin)) < Math.max(0.5, 0.5 * f.radius));
+}
+
+/** Pairs of features, on different bodies, that look as if they are meant to go together. */
+function attachCandidates(doc: Doc, scope: Set<string> | null): Candidate[] {
+  const all = roundFeatures(doc).filter((f) => doc.nodes[f.body]?.visible !== false);
+  const mine = scope ? all.filter((f) => scope.has(f.body)) : all;
+  const COS = Math.cos((20 * Math.PI) / 180);
+  const out: Candidate[] = [];
+  const seen = new Set<string>();
+  for (const a of mine) {
+    for (const b of all) {
+      if (a.body === b.body) continue;
+      const key = a.node < b.node || (a.node === b.node && a.kind < b.kind) ? `${a.node}:${a.kind}|${b.node}:${b.kind}:${b.origin}` : `${b.node}:${b.kind}|${a.node}:${a.kind}:${a.origin}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const rel = relation(a, b);
+      if (rel.parallel < COS) continue;
+      const square = rel.parallel > 1 - 1e-6;
+      if (a.kind === 'gear' && b.kind === 'gear') {
+        if (Math.abs(a.gear!.module - b.gear!.module) > 1e-6 || rel.overlap < -2) continue;
+        const ideal = (a.gear!.module * (a.gear!.teeth + b.gear!.teeth)) / 2;
+        const err = Math.abs(rel.sideways - ideal);
+        if (err > Math.max(3 * a.gear!.module, 0.25 * ideal)) continue;
+        out.push({ a, b, score: 1 + err / ideal, exact: square && err < 0.01 });
+        continue;
+      }
+      const shaft = a.kind === 'shaft' ? a : b.kind === 'shaft' ? b : null;
+      const other = shaft === a ? b : a;
+      if (!shaft || other.kind === 'shaft' || other.kind === 'gear') continue;
+      const shaftMid = centreOf(shaft);
+      const off = radialDistance(other, shaftMid);
+      if (other.kind === 'end') {
+        // a pin through the end of a bar: it has to be in the bar already, roughly at the end
+        if (endHasHole(all, other) || rel.overlap < 0.2 || off > Math.max(1, 0.8 * other.radius)) continue;
+        out.push({ a: shaft, b: other, score: off / other.radius, exact: false });
+        continue;
+      }
+      // a pin in or over a hole or slot, a gear's bore on a shaft
+      const reach = Math.max(2, 1.5 * other.radius);
+      if (off > reach || rel.overlap < -Math.max(2, 0.5 * (shaft.t1 - shaft.t0))) continue;
+      const size = Math.abs(other.radius - shaft.radius) / Math.max(other.radius, shaft.radius, 0.5);
+      out.push({ a: shaft, b: other, score: 2 + off / reach + 0.3 * size, exact: square && off < 0.01 && rel.overlap > 0 && other.radius >= shaft.radius - 0.01 });
+    }
+  }
+  return out.sort((x, y) => x.score - y.score);
+}
+
+/** How a pin goes into what it is attached to: as it is when it already fits, else turning freely; a motor shaft grips. */
+function attachFit(doc: Doc, c: Candidate): Fit | undefined {
+  const shaft = c.a.kind === 'shaft' ? c.a : c.b.kind === 'shaft' ? c.b : null;
+  if (!shaft) return undefined;
+  const other = shaft === c.a ? c.b : c.a;
+  if (other.kind === 'end') return 'grip';
+  if (isRotor(doc, shaft.node) || (doc.nodes[shaft.body]?.component && /shaft/i.test(shaft.label))) return 'grip';
+  const clearance = 2 * (other.radius - shaft.radius);
+  return clearance >= -0.02 && clearance <= 1 ? 'keep' : 'free';
+}
+
+/**
+ * Connects every pair of parts that is roughly in place: a pin over or in a hole
+ * or slot goes into it, a pin through the end of a bar is joined to it, a gear's
+ * bore near a shaft goes onto it, and gears about the right distance apart mesh.
+ * Within `scope` only, when given (and anything those bodies go with). Each part
+ * moves at most once, and a part already connected stays where it is.
+ */
+export function attachAll(doc: Doc, engine: GeometryEngine, scope?: string[]): AttachResult {
+  const res: AttachResult = { made: [], warnings: [], bodies: [], already: 0 };
+  let within = scope?.length ? new Set(scope.map((id) => topLevelOf(doc, id))) : null;
+  const settled = new Set<string>();
+  const first = attachCandidates(doc, within);
+  for (const c of first) {
+    if (!c.exact) continue;
+    res.already++;
+    settled.add(c.a.body);
+    settled.add(c.b.body);
+  }
+  const volume = (id: string) => {
+    const s = engine.worldSolid(doc, id);
+    if (!s) return 0;
+    try {
+      const b = s.boundingBox();
+      return (b.max[0] - b.min[0]) * (b.max[1] - b.min[1]) * (b.max[2] - b.min[2]);
+    } finally {
+      s.delete();
+    }
+  };
+  const tried = new Set<string>();
+  for (let round = 0; round < 60; round++) {
+    const next = attachCandidates(doc, within).filter((c) => !c.exact && !tried.has(`${c.a.body}|${c.b.body}|${c.a.node}|${c.b.node}`));
+    let pick: { c: Candidate; mover: RoundFeature; target: RoundFeature } | null = null;
+    for (const c of next) {
+      const A = c.a.body, B = c.b.body;
+      const sa = settled.has(A), sb = settled.has(B);
+      if (sa && sb) continue;
+      const compA = !!doc.nodes[A]?.component, compB = !!doc.nodes[B]?.component;
+      let moveA: boolean;
+      if (sa !== sb) moveA = sb;
+      else if (compA !== compB) moveA = compB;
+      // a pin goes into a bar, not the bar onto the pin
+      else if (c.b.kind === 'end') moveA = true;
+      else moveA = volume(A) <= volume(B);
+      pick = moveA ? { c, mover: c.a, target: c.b } : { c, mover: c.b, target: c.a };
+      break;
+    }
+    if (!pick) break;
+    const { c, mover, target } = pick;
+    tried.add(`${c.a.body}|${c.b.body}|${c.a.node}|${c.b.node}`);
+    const before = new Set(doc.order);
+    let r: ConnectResult;
+    try {
+      r = connect(doc, mover, target, attachFit(doc, c));
+    } catch (e) {
+      res.warnings.push(`${getNode(doc, mover.body).name} and ${getNode(doc, target.body).name}: ${(e as Error).message}`);
+      continue;
+    }
+    res.made.push(r.message);
+    if (r.warning) res.warnings.push(r.warning);
+    // a join or a cut makes new bodies: carry what we know over to them
+    const gone = [...before].filter((id) => !doc.nodes[id] || !doc.order.includes(id));
+    const fresh = doc.order.filter((id) => !before.has(id));
+    const joined = r.body && gone.includes(target.body) && gone.includes(mover.body);
+    for (const id of fresh) {
+      if (within && gone.some((g) => within!.has(g))) within.add(id);
+      if (!joined && gone.some((g) => settled.has(g))) settled.add(id);
+    }
+    if (within) within = new Set([...within].filter((id) => doc.nodes[id]));
+    if (!joined) {
+      settled.add(r.body ?? mover.body);
+      settled.add(target.body);
+    } else if (settled.has(mover.body) || settled.has(target.body)) {
+      settled.add(r.body!);
+    }
+    res.bodies = [...new Set([...res.bodies.filter((id) => doc.nodes[id]), r.body ?? mover.body])];
+  }
+  return res;
 }

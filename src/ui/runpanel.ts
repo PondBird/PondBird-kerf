@@ -196,15 +196,29 @@ export function createRunPanel(app: App) {
     }
     const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
     const parts: (HTMLElement | null)[] = [
-      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, and gears that mesh turn each other. Batteries that touch form a pack, wired in series.'),
+      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, and gears that mesh turn each other. A part on a pin turning freely in a gear\'s hole is carried round with it. Batteries that touch form a pack, wired in series.'),
       ...m.drivers.map((d) => driverCard(m, s, d)),
     ];
     if (turning.length) parts.push(h('h3', { class: 'rn-sub' }, 'Turning parts'), ...turning.map((g) => groupCard(m, s, g)));
+    const linked = (m.linkages ?? []).filter((L) => L.links.length);
+    if (linked.length) {
+      const doc = app.store.doc;
+      parts.push(h('h3', { class: 'rn-sub' }, 'Links'),
+        h('ul', { class: 'rn-notes' }, linked.map((L) => {
+          const by = [...new Set(L.groups.flatMap((g) => m.groups[g].bodies).map((id) => doc.nodes[id]?.name ?? id))].join(', ');
+          const what = L.links.map((l) => l.name).join(', ');
+          return h('li', { class: L.jammed ? 'warn' : '' }, svgIcon(ICONS[L.jammed ? 'alert' : 'connect'], 14),
+            h('span', {}, L.jammed ? `${what}: locked up.` : `${what} ${L.links.length === 1 ? 'moves' : 'move'} with ${by}, on ${L.joints.length === 1 ? 'a pin' : `${L.joints.length} pins`}.`));
+        })));
+    }
     if (m.packs.length) parts.push(h('h3', { class: 'rn-sub' }, 'Batteries'), ...m.packs.map((p) => packCard(m, s, p.index)));
     const notes = [...m.notes, ...m.trains.filter((t) => t.jammed && t.drivers.length).map((t) => t.jammed!)];
     if (notes.length) {
       parts.push(h('h3', { class: 'rn-sub' }, 'Check these'),
         h('ul', { class: 'rn-notes' }, notes.map((n) => h('li', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, n)))));
+      if (notes.some((n) => /Use Attach|Connect them/.test(n))) {
+        parts.push(h('button', { class: 'btn small', type: 'button', title: 'Attach every pin, gear and shaft that is roughly in place (Shift+J)', onclick: () => app.attachParts() }, svgIcon(ICONS.attach, 14), 'Attach parts'));
+      }
     }
     parts.push(playbackField());
     body.replaceChildren(...parts.filter((p): p is HTMLElement => !!p));

@@ -1,5 +1,9 @@
 import { Matrix4 } from 'three';
 import type { Mechanism, RunState } from './mechanism';
+import { linkMatrix, solveLinkage } from './linkage';
+
+/** Turns bigger than this between solves are taken in steps, so a linkage follows smoothly (rad). */
+const LINK_STEP = (4 * Math.PI) / 180;
 
 /**
  * Where everything that turns is, over time: the angle of each gear train and
@@ -12,9 +16,12 @@ export class Motion {
   /** Per train with a servo: the servo's angle (deg) and where it is heading. */
   readonly servo = new Map<number, { angle: number; target: number }>();
   state: RunState | null = null;
+  /** Per linkage: where each link is (x, y and turn from where it is drawn), and the group angles it was solved for. */
+  private links: { q: Float64Array; at: Map<number, number> }[];
 
   constructor(readonly mech: Mechanism) {
     this.angles = mech.trains.map(() => 0);
+    this.links = (mech.linkages ?? []).map((L) => ({ q: new Float64Array(3 * L.links.length), at: new Map(L.groups.map((g) => [g, 0])) }));
   }
 
   /** Takes a newly solved state: its speeds, and where servos head next. */
@@ -32,6 +39,37 @@ export class Motion {
   restart() {
     this.angles = this.angles.map(() => 0);
     for (const [k, s] of this.servo) this.servo.set(k, { angle: 90, target: this.state?.trains[k]?.servo?.target ?? s.target });
+    for (const l of this.links) {
+      l.q.fill(0);
+      for (const g of l.at.keys()) l.at.set(g, 0);
+    }
+    this.followLinks();
+  }
+
+  /** Moves every linkage to follow the gears that drive it, in small steps from where it was. */
+  followLinks() {
+    (this.mech.linkages ?? []).forEach((L, i) => {
+      const l = this.links[i];
+      const want = new Map(L.groups.map((g) => [g, this.groupAngle(g)]));
+      let most = 0;
+      for (const [g, a] of want) most = Math.max(most, Math.abs(a - (l.at.get(g) ?? 0)));
+      const steps = Math.min(200, Math.max(1, Math.ceil(most / LINK_STEP)));
+      const from = new Map(l.at);
+      for (let k = 1; k <= steps; k++) {
+        const f = k / steps;
+        const q = Float64Array.from(l.q);
+        // a step where it cannot be put together (it locks up) leaves it where it was
+        if (!solveLinkage(L, (g) => (from.get(g) ?? 0) + f * ((want.get(g) ?? 0) - (from.get(g) ?? 0)), q)) break;
+        l.q.set(q);
+        for (const [g, a] of want) l.at.set(g, (from.get(g) ?? 0) + f * (a - (from.get(g) ?? 0)));
+      }
+    });
+  }
+
+  /** The world transform that moves a link's bodies from where the design draws them. */
+  linkTransform(linkage: number, link: number, out = new Matrix4()): Matrix4 {
+    const L = this.mech.linkages[linkage];
+    return linkMatrix(L, link, this.links[linkage].q, out);
   }
 
   /** Advances by dt seconds of simulated time. Returns true when something moved. */
@@ -60,6 +98,7 @@ export class Motion {
         moved = true;
       }
     }
+    if (moved) this.followLinks();
     return moved;
   }
 

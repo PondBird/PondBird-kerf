@@ -102,7 +102,8 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'modify.appearance', label: 'Appearance', key: 'A', icon: 'palette', group: 'Modify', hint: 'Material and colour of the selected parts', also: 'material colour color paint', enabled: selected, run: () => openAppearance(app) },
     { id: 'modify.drop', label: 'Drop to the ground', icon: 'align', group: 'Modify', hint: 'Put the selected parts down on the grid', enabled: selected, run: () => app.dropSelected() },
     // assemble
-    { id: 'assemble.joint', label: 'Joint', key: 'J', icon: 'connect', group: 'Assemble', hint: 'Connect parts: a gear on a shaft, a pin in a hole, gears meshing', also: 'connect mate shaft gear', enabled: design, run: () => app.startTool('connect') },
+    { id: 'assemble.joint', label: 'Joint', key: 'J', icon: 'connect', group: 'Assemble', hint: 'Connect parts: a gear on a shaft, a pin in a hole or slot, a pin through a bar end, gears meshing', also: 'connect mate shaft gear pin slot', enabled: design, run: () => app.startTool('connect') },
+    { id: 'assemble.attach', label: 'Attach automatically', key: 'Shift+J', icon: 'attach', group: 'Assemble', hint: 'Attach every pin, gear and shaft that is roughly in place: the selected parts, or all', also: 'auto snap connect fit pin hole slot mate join', enabled: () => app.mode !== 'simulate', run: () => app.attachParts() },
     { id: 'assemble.components', label: 'Insert component…', icon: 'motor', group: 'Assemble', hint: 'Motors, fans, batteries, sensors, screws', also: 'library part motor fan battery', run: () => openLibrary(app) },
     { id: 'assemble.wire', label: 'Route wire', key: 'W', icon: 'route', group: 'Assemble', hint: 'Run a wire, tube or hose between two parts', also: 'cable hose tube', enabled: () => app.mode !== 'simulate', run: () => (app.routing ? app.cancelRoute() : app.startRoute()) },
     // inspect

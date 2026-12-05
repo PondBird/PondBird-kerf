@@ -92,6 +92,7 @@ export const ICONS = {
   draw: '<path d="M4 20l1.2-4.6L16.6 4a2 2 0 0 1 2.8 2.8L8 18.2z"/><path d="M14.5 6.2l3.3 3.3"/>',
   align: '<path d="M12 3v18"/><rect x="5" y="6" width="14" height="4.5" rx="1"/><rect x="8" y="13.5" width="8" height="4.5" rx="1"/>',
   connect: '<circle cx="8" cy="12" r="4.5"/><circle cx="8" cy="12" r="1.5"/><path d="M12.5 12H21M17.5 9l3.5 3-3.5 3"/>',
+  attach: '<path d="M5 4h4.5v7.5a2.5 2.5 0 0 0 5 0V4H19v7.5a7 7 0 0 1-14 0z"/><path d="M5 8h4.5M14.5 8H19"/>',
   grid: '<path d="M4 4h16v16H4z"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"/>',
   printer3d: '<path d="M4 21V4h16v17"/><path d="M4 8h16"/><path d="M10.5 8h3v2.5L12 12.5l-1.5-2z"/><path d="M8 21v-3.5h8V21"/><path d="M2.5 21h19"/>',
   learn: '<path d="M3 8.5L12 4l9 4.5-9 4.5z"/><path d="M7 10.5v5c1.5 1.4 3.2 2 5 2s3.5-.6 5-2v-5M21 8.5v6"/>',
