@@ -28,6 +28,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+        env:
+          # the account server's address; when set, the app needs a Kerf account (worker/README.md)
+          VITE_KERF_SERVER: ${{ vars.KERF_SERVER_URL }}
 
       - name: Publish dist/ to the gh-pages branch
         working-directory: dist

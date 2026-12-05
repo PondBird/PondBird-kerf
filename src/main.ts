@@ -24,6 +24,9 @@ import { openHelp } from './ui/help';
 import { openDesigns } from './ui/designs-dialog';
 import { openPrint } from './ui/print-dialog';
 import { BACKEND } from '@backend';
+import { ACCOUNTS, refresh } from './account';
+import { guardAccount, requireAccount } from './ui/account-screen';
+import { createAccountButton } from './ui/account-menu';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
@@ -32,8 +35,16 @@ import { CABLES, cableType } from './core/route';
 
 async function start() {
   const root = document.getElementById('app')!;
+  // the geometry kernel loads while the sign-in screen is up
+  const kernel = initKernel(wasmUrl);
+  kernel.catch(() => {});
+  if (ACCOUNTS) {
+    await requireAccount();
+    guardAccount();
+    void refresh();
+  }
   try {
-    await initKernel(wasmUrl);
+    await kernel;
   } catch (e) {
     root.querySelector('.boot-text')!.textContent = 'The geometry kernel could not load. This browser needs WebAssembly support; try a current Chrome, Edge, Firefox or Safari.';
     root.querySelector('.boot')!.classList.add('failed');
@@ -83,7 +94,7 @@ async function start() {
     h('div', { class: 'doc' }, docName, fileBtn, saveBadge),
     h('div', { class: 'top-history' }, undoBtn, redoBtn),
     h('nav', { class: 'mode-tabs', role: 'tablist', 'aria-label': 'Workspace' }, modeTabs),
-    h('div', { class: 'top-right' }, assistantToggle, helpBtn, settingsBtn));
+    h('div', { class: 'top-right' }, assistantToggle, helpBtn, settingsBtn, createAccountButton(() => showSettings())));
 
   // ---------------------------------------------------------------- panels
   const toolbar = createToolbar(app);

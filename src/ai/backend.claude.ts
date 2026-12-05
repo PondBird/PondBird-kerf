@@ -26,7 +26,14 @@ const TIERS: [ModelTier, string][] = [
 export const BACKEND: typeof WebBackend = {
   settingsTitle: 'Settings',
   intro: 'Ask for a part, a change, or a check. The assistant builds in the viewport and can run a stress test. It uses your Claude account: the first time you send a message, Claude asks you to allow it.',
-  note: 'Uses your Claude account. Every reply is one undo step.',
+
+  composerNote(): string {
+    return 'Uses your Claude account. Every reply is one undo step.';
+  },
+
+  onChange(fn: () => void): void {
+    whenSampleKnown(fn);
+  },
 
   chipLabel(s: Settings): string {
     return TIER_LABEL[s.tier] ?? TIER_LABEL.default;

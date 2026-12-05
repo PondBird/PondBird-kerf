@@ -12,6 +12,11 @@ import type { AssistantBackend, AssistantError, Effort } from './types';
 import { extLink, keySetup, maskKey, modelLabel } from '../ui/keysetup';
 import { ICONS } from '../ui/icons';
 import { h, svgIcon, toast } from '../ui/dom';
+import { ACCOUNTS, account, onAccountChange, sharedAssistant, sharedModel } from '../account';
+import { usageText } from '../ui/account-menu';
+
+/** "Haiku 5.5" from "claude-haiku-5-5". */
+const shortModel = (id: string) => (MODELS.find((m) => m.id === id)?.label ?? id).replace('Claude ', '');
 
 /** Kerf inside Claude, where the assistant runs on the viewer's own Claude account. */
 export const KERF_IN_CLAUDE_URL = 'https://claude.ai/artifact/JRBmHtc2Ac1oaJmGnAmHKz';
@@ -23,20 +28,40 @@ export function createBackend(ctx: ToolContext, settings: () => Settings): Assis
 export const BACKEND = {
   settingsTitle: 'Settings and API key',
   intro: 'Ask for a part, a change, or a check. The assistant builds in the viewport, looks at the result, and can run a stress test.',
-  note: 'The assistant edits your design directly. Every reply is one undo step.',
 
-  chipLabel(s: Settings): string {
-    const m = MODELS.find((x) => x.id === s.model);
-    return m ? m.label.replace('Claude ', '') : s.model;
+  /** The line under the message box. */
+  composerNote(app: App): string {
+    if (!app.settings.apiKey && sharedAssistant()) return `${usageText() ?? 'Free assistant, with a daily allowance.'} Every reply is one undo step.`;
+    return 'The assistant edits your design directly. Every reply is one undo step.';
   },
 
-  /** True when the assistant can take a message. */
+  /** Calls back when something the assistant panel shows may have changed (sign-in, allowance). */
+  onChange(fn: () => void): void {
+    onAccountChange(fn);
+  },
+
+  chipLabel(s: Settings): string {
+    if (!s.apiKey && sharedAssistant()) return `${shortModel(sharedModel())}, free`;
+    return shortModel(s.model);
+  },
+
+  /** True when the assistant can take a message: the person's own key, or a Kerf account's free allowance. */
   ready(app: App): boolean {
-    return !!app.settings.apiKey;
+    return !!app.settings.apiKey || sharedAssistant();
   },
 
   /** Shown in the chat panel until the assistant is ready. */
   setupCard(app: App, onReady: () => void): HTMLElement {
+    if (ACCOUNTS && account()) {
+      // signed in, but the server has no API key yet (or cannot be reached)
+      return h('div', { class: 'key-card' },
+        h('h3', {}, 'The free assistant is not on yet'),
+        h('p', {}, 'Kerf\'s free assistant is not available right now. You can use your own Anthropic API key instead; setup takes about two minutes.'),
+        keySetup(app, onReady),
+        h('div', { class: 'key-alt' },
+          h('p', {}, h('strong', {}, 'No API key? '), 'Open Kerf in Claude instead. There the assistant uses your Claude account and plan. Save your design to a file first (File, Save to file) and open it there.'),
+          extLink(KERF_IN_CLAUDE_URL, 'Open Kerf in Claude', 'btn small ext-btn')));
+    }
     return h('div', { class: 'key-card' },
       h('h3', {}, 'Set up the assistant'),
       h('p', {}, 'The assistant is Claude, working directly on your design. It runs on your own Anthropic API key, and setup takes about two minutes.'),
@@ -48,6 +73,12 @@ export const BACKEND = {
 
   /** A control shown with an error, such as a link to fix it. */
   errorAction(err: AssistantError, openSettings: () => void): HTMLElement | null {
+    if (err.code === 'kerf_user_limit' || err.code === 'kerf_daily_limit') {
+      return h('span', { class: 'btn-row' },
+        h('button', { class: 'btn small', type: 'button', onclick: openSettings }, 'Use your own API key'),
+        extLink(KERF_IN_CLAUDE_URL, 'Open Kerf in Claude', 'btn small ext-btn'));
+    }
+    if (err.code === 'kerf_signin') return null;
     if (err.kind === 'auth') return h('button', { class: 'btn small', type: 'button', onclick: openSettings }, 'Open settings');
     if (err.kind === 'billing') return extLink(CONSOLE_BILLING_URL, 'Open Billing', 'btn small ext-btn');
     return null;
@@ -105,8 +136,10 @@ export const BACKEND = {
 
     return {
       fieldsets: [
-        h('fieldset', {}, h('legend', {}, 'Your Anthropic API key'), keyBox),
-        h('fieldset', {}, h('legend', {}, 'Assistant'),
+        h('fieldset', {}, h('legend', {}, ACCOUNTS ? 'Your own Anthropic API key (optional)' : 'Your Anthropic API key'),
+          ACCOUNTS ? h('p', { class: 'hint' }, `Without one, the assistant runs on ${shortModel(sharedModel())} with your account's free daily allowance. With your own key there is no daily limit, you choose the model, and Anthropic bills your account.`) : null,
+          keyBox),
+        h('fieldset', {}, h('legend', {}, ACCOUNTS ? 'Assistant with your own key' : 'Assistant'),
           h('div', { class: 'field wide' }, h('label', { for: 'set-model' }, 'Model'), model),
           h('div', { class: 'field wide' }, h('label', { for: 'set-effort' }, 'Effort'), effort,
             h('p', { class: 'hint' }, 'Higher effort plans and checks more before replying, and uses more tokens.'))),

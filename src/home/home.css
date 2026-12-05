@@ -155,3 +155,7 @@ main > section { scroll-margin-top: 16px; }
   html { scroll-behavior: auto; }
   * { transition: none !important; }
 }
+
+/* Text for when the site needs a Kerf account (vite.config.ts marks <html class="accounts">). */
+html:not(.accounts) [data-accounts='on'], html.accounts [data-accounts='off'] { display: none; }
+.steps-title { font-size: 15px; margin: 18px 0 8px; }

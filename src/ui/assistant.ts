@@ -106,6 +106,7 @@ export function createAssistant(app: App, openSettings: () => void) {
       renderEmpty();
     },
   }, svgIcon(ICONS.newchat, 17));
+  const note = h('p', { class: 'composer-note' });
   const el = h('aside', { class: 'assistant', 'aria-label': 'Design assistant' },
     h('header', { class: 'assistant-head' },
       h('div', { class: 'assistant-title' }, svgIcon(ICONS.sparkle, 17), h('h2', {}, 'Assistant')),
@@ -113,12 +114,13 @@ export function createAssistant(app: App, openSettings: () => void) {
     log,
     attachRow,
     h('div', { class: 'composer' }, attachBtn, input, sendBtn, fileInput),
-    h('p', { class: 'composer-note' }, BACKEND.note));
+    note);
 
   let running: AbortController | null = null;
 
   function renderModel() {
     modelLabel.textContent = BACKEND.chipLabel(app.settings);
+    note.textContent = BACKEND.composerNote(app);
   }
 
   function setupCard(): HTMLElement {
@@ -360,17 +362,19 @@ export function createAssistant(app: App, openSettings: () => void) {
     }
   });
 
+  const refresh = () => {
+    renderModel();
+    if (!running && BACKEND.ready(app) && log.querySelector('.key-card')) {
+      log.replaceChildren();
+      renderEmpty();
+    }
+  };
+  BACKEND.onChange(refresh);
   renderModel();
   renderEmpty();
   return {
     el,
     focus: () => input.focus(),
-    refresh: () => {
-      renderModel();
-      if (!running && BACKEND.ready(app) && log.querySelector('.key-card')) {
-        log.replaceChildren();
-        renderEmpty();
-      }
-    },
+    refresh,
   };
 }

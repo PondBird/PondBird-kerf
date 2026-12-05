@@ -26,7 +26,8 @@ export type AssistantErrorKind =
   | 'other';
 
 export class AssistantError extends Error {
-  constructor(message: string, readonly kind: AssistantErrorKind) {
+  /** code: the server's error type, when there is one (such as kerf_user_limit). */
+  constructor(message: string, readonly kind: AssistantErrorKind, readonly code = '') {
     super(message);
   }
 }

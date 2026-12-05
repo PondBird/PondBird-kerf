@@ -1,0 +1,12 @@
+{
+  "name": "kerf-assistant",
+  "private": true,
+  "description": "Kerf's shared assistant: sign-in accounts and a capped proxy to the Claude API",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

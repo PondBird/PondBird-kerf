@@ -34,7 +34,7 @@
           <a class="btn primary" href="app/">Open Kerf</a>
           <a class="btn ghost" href="#templates">Start from a template</a>
         </div>
-        <p class="note">Best on a laptop or desktop, in a current Chrome, Edge, Firefox or Safari.</p>
+        <p class="note">Best on a laptop or desktop, in a current Chrome, Edge, Firefox or Safari.<span data-accounts="on"> You sign up with an email and a password the first time.</span></p>
         </div>
       </div>
 
@@ -147,8 +147,11 @@
 
       <section class="wrap key" id="key" aria-labelledby="key-title">
         <div class="copy">
-          <h2 id="key-title">Use your own Claude API key</h2>
-          <p>Everyone who uses the assistant connects their own Anthropic account. There are no Kerf accounts, and no Kerf server ever sees your key: it stays in your browser and is sent only to Anthropic, who bill your account for what the assistant uses. Everything else in Kerf works without a key.</p>
+          <h2 id="key-title" data-accounts="off">Use your own Claude API key</h2>
+          <p data-accounts="off">Everyone who uses the assistant connects their own Anthropic account. There are no Kerf accounts, and no Kerf server ever sees your key: it stays in your browser and is sent only to Anthropic, who bill your account for what the assistant uses. Everything else in Kerf works without a key.</p>
+          <h2 id="key-title-accounts" data-accounts="on">The assistant comes with your account</h2>
+          <p data-accounts="on">Every Kerf account includes a free daily allowance of the design assistant, on Claude Haiku 5.5. For more than that, or a stronger model, connect your own Anthropic API key. Your key stays in your browser and is sent only to Anthropic, who bill your account for what the assistant uses.</p>
+          <h3 class="steps-title" data-accounts="on">To use your own key</h3>
           <ol class="steps">
             <li><strong>Sign in to the Claude Console.</strong> Creating an account is free. <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Open the API keys page</a></li>
             <li><strong>Add credit</strong> under Billing if your account is new.</li>
@@ -160,7 +163,10 @@
           <h3 id="privacy-title">What leaves your computer</h3>
           <dl>
             <dt>Assistant requests</dt>
-            <dd>Your message, the design and pictures of the model go to api.anthropic.com with your key.</dd>
+            <dd data-accounts="off">Your message, the design and pictures of the model go to api.anthropic.com with your key.</dd>
+            <dd data-accounts="on">Your message, the design and pictures of the model go to Anthropic: through Kerf's server on the free allowance, which keeps only how much you used, or straight to api.anthropic.com with your own key.</dd>
+            <dt data-accounts="on">Your account</dt>
+            <dd data-accounts="on">Your email, your name if you give one, and a hash of your password: the password itself never leaves your browser. Delete the account at any time from the account menu.</dd>
             <dt>Everything else</dt>
             <dd>Designs, simulations and exports stay in your browser. Designs save there automatically; use Save to file to keep a copy.</dd>
             <dt>Your key</dt>
@@ -197,7 +203,7 @@
       <section class="cta" aria-labelledby="cta-title">
         <div class="wrap">
           <h2 id="cta-title">Open Kerf and start a design</h2>
-          <p>Free to use, with nothing to install. Designs save in your browser.</p>
+          <p>Free to use, with nothing to install. Designs save in your browser.<span data-accounts="on"> Create your free account when it opens.</span></p>
           <a class="btn primary" href="app/">Open Kerf</a>
         </div>
       </section>

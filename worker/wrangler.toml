@@ -1,0 +1,24 @@
+# Kerf's account server. Deployed by .github/workflows/assistant-server.yml; see README.md.
+name = "kerf-assistant"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kerf-assistant"
+database_id = "__D1_ID__"
+migrations_dir = "migrations"
+
+# Limits and settings. Change them here and push; the server redeploys.
+# Secrets (the Anthropic API key, SESSION_SECRET) are not here: see README.md.
+[vars]
+ALLOWED_ORIGINS = "https://pondbird.github.io,http://localhost:5173,http://localhost:4173"
+MODEL = "claude-haiku-5-5"
+# each account's allowance per UTC day, in US dollars of API use (about 15 to 25 replies on Haiku 5.5)
+USER_DAILY_USD = "0.25"
+# everyone together per UTC day: the most this server can spend in a day
+DAILY_USD = "3"
+PER_MINUTE = "40"
+MAX_TOKENS = "32000"
+SIGNUPS_PER_DAY = "5"

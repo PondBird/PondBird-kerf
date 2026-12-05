@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { SERVER, forgetSession, refresh as refreshAccount, sessionToken, sharedAssistant, sharedModel } from '../account';
 import { SYSTEM_PROMPT } from './prompt';
 import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
@@ -43,24 +44,39 @@ export class DesignAssistant implements AssistantBackend {
     return 6;
   }
 
+  /**
+   * True when replies run on the free allowance of a Kerf account, through Kerf's server,
+   * rather than on the person's own API key. Their own key wins when they have one.
+   */
+  private shared(): boolean {
+    return !this.settings().apiKey && sharedAssistant();
+  }
+
   private getClient(): Anthropic {
     const { apiKey } = this.settings();
-    if (!apiKey) throw new AssistantError('Add your Anthropic API key in Settings to use the assistant.', 'auth');
-    if (!this.client || this.clientKey !== apiKey) {
+    const shared = this.shared();
+    if (!apiKey && !shared) throw new AssistantError('Add your Anthropic API key in Settings to use the assistant.', 'auth');
+    const id = shared ? `shared:${sessionToken()}` : apiKey;
+    if (!this.client || this.clientKey !== id) {
       this.client = this.clientFactory
-        ? this.clientFactory(apiKey)
-        : new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 2 });
-      this.clientKey = apiKey;
+        ? this.clientFactory(shared ? sessionToken() : apiKey)
+        : shared
+          // the server checks the Kerf sign-in and adds its own key
+          ? new Anthropic({ apiKey: null, authToken: sessionToken(), baseURL: SERVER, dangerouslyAllowBrowser: true, maxRetries: 1 })
+          : new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 2 });
+      this.clientKey = id;
     }
     return this.client;
   }
 
   private params(): Anthropic.Beta.MessageCreateParamsStreaming | any {
-    const { model, effort } = this.settings();
+    const shared = this.shared();
+    const model = shared ? sharedModel() : this.settings().model;
+    const effort = shared ? 'medium' : this.settings().effort;
     const isHaiku = model.startsWith('claude-haiku');
     const p: Record<string, unknown> = {
       model,
-      max_tokens: 64000,
+      max_tokens: shared ? 32000 : 64000,
       system: [{ type: 'text', text: SYSTEM_PROMPT }],
       tools: this.tools,
       messages: this.messages,
@@ -69,7 +85,7 @@ export class DesignAssistant implements AssistantBackend {
       output_config: { effort },
       cache_control: { type: 'ephemeral' },
     };
-    if (!isHaiku) {
+    if (!isHaiku && !shared) {
       p.betas = ['server-side-fallback-2026-07-01', 'thinking-display-updates-2026-08-18'];
       // If a safety classifier declines, the API retries on a recommended fallback model.
       p.fallbacks = 'default';
@@ -79,6 +95,7 @@ export class DesignAssistant implements AssistantBackend {
 
   async send(text: string, events: AgentEvents, signal: AbortSignal, images: ChatImage[] = []): Promise<void> {
     const client = this.getClient();
+    const shared = this.shared();
     const { store, engine } = this.ctx;
     this.messages.push({
       role: 'user',
@@ -120,7 +137,7 @@ export class DesignAssistant implements AssistantBackend {
           retries = 0;
         } catch (err) {
           if (signal.aborted) return;
-          if (err instanceof Anthropic.APIError) throw toAssistantError(err);
+          if (err instanceof Anthropic.APIError) throw shared ? sharedError(err) : toAssistantError(err);
           // Unparseable streamed tool input or a dropped connection: re-issue this step.
           if (retries++ >= 2) throw new AssistantError('The connection to Claude dropped. Try again.', 'network');
           continue;
@@ -174,8 +191,31 @@ export class DesignAssistant implements AssistantBackend {
       throw new AssistantError(`Stopped after ${MAX_STEPS} steps. Ask the assistant to continue if it was not finished.`, 'other');
     } finally {
       store.endBatch();
+      // the allowance left, for the panel
+      if (shared) void refreshAccount();
     }
   }
+}
+
+/** Errors from Kerf's server, which speaks the API's error format with its own types. */
+function sharedError(err: InstanceType<typeof Anthropic.APIError>): AssistantError {
+  const body = err.error as { error?: { type?: string; message?: string } } | undefined;
+  const type = body?.error?.type ?? '';
+  const message = body?.error?.message ?? '';
+  if (type === 'kerf_signin') {
+    forgetSession();
+    return new AssistantError('Your Kerf sign-in has ended. Sign in again, then send your message again.', 'auth', type);
+  }
+  if (type === 'kerf_user_limit' || type === 'kerf_daily_limit') return new AssistantError(message, 'usage', type);
+  if (type === 'kerf_slow_down') return new AssistantError(message, 'rate', type);
+  if (type === 'kerf_blocked' || type === 'kerf_unavailable') return new AssistantError(message, 'unavailable', type);
+  if (type === 'request_too_large') return new AssistantError(message, 'other', type);
+  if (err instanceof Anthropic.APIConnectionError) return new AssistantError('Could not reach Kerf\'s assistant server. Check your connection.', 'network');
+  if (err instanceof Anthropic.InternalServerError || err.status === 529) {
+    return new AssistantError('Claude is overloaded right now. Try again in a moment.', 'overloaded');
+  }
+  if (err instanceof Anthropic.RateLimitError) return new AssistantError('The free assistant is busy. Wait a minute and try again.', 'rate');
+  return new AssistantError(message || err.message || 'Something went wrong talking to Claude.', 'other', type);
 }
 
 function toAssistantError(err: InstanceType<typeof Anthropic.APIError>): AssistantError {

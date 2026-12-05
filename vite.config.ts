@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 
 const here = (p: string) => resolve(import.meta.dirname, p);
 
@@ -11,7 +11,16 @@ const here = (p: string) => resolve(import.meta.dirname, p);
 // Relative paths (base './') let either build run at any URL.
 export default defineConfig(({ mode }) => {
   const artifact = mode === 'artifact';
+  // Kerf accounts are on when the website is built with the account server's address
+  // (src/account.ts). The home page's text about accounts follows, with no flash.
+  const accounts = !artifact && !!(process.env.VITE_KERF_SERVER || loadEnv(mode, here('.'), 'VITE_').VITE_KERF_SERVER);
   return {
+    plugins: [{
+      name: 'kerf-accounts',
+      transformIndexHtml: (html: string) => accounts
+        ? html.replace('<html lang="en">', '<html lang="en" class="accounts">').replace('aria-labelledby="key-title"', 'aria-labelledby="key-title-accounts"')
+        : html,
+    }],
     base: './',
     // the app page is the root of the artifact build, so it is emitted as index.html
     root: artifact ? here('app') : here('.'),
