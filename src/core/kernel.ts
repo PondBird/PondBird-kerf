@@ -542,6 +542,20 @@ export class GeometryEngine {
     return m.transform(toMat4(worldMatrix(doc, id)));
   }
 
+  /**
+   * The bounding box of a node's solid measured in another frame: `toFrame` takes world
+   * coordinates into it. Null when the node has no solid.
+   */
+  boxIn(doc: Doc, id: string, toFrame: Matrix4): { min: Vec3; max: Vec3 } | null {
+    const m = this.localSolid(doc, id);
+    if (!m) return null;
+    const t = m.transform(toMat4(toFrame.clone().multiply(worldMatrix(doc, id))));
+    const b = t.boundingBox();
+    t.delete();
+    if (!(b.max[0] >= b.min[0])) return null;
+    return { min: [b.min[0], b.min[1], b.min[2]], max: [b.max[0], b.max[1], b.max[2]] };
+  }
+
   dispose(): void {
     for (const m of this.cache.values()) m?.delete();
     this.cache.clear();

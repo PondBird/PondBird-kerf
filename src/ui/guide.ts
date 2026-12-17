@@ -19,7 +19,7 @@ interface Step {
   /** What to do, in the user's words. */
   text: string;
   done(c: Check): boolean;
-  /** CSS selector of the control to point at with "Show me". */
+  /** CSS selector of the control to point at with "Show me"; alternatives split by ' || ', the first found wins. */
   point?: string;
   /** What "Do it for me" does. */
   doIt?(app: App, c: Check): void;
@@ -207,7 +207,7 @@ export const GUIDES: Guide[] = [
       },
       {
         title: 'Add a gear',
-        text: 'With the motor selected, click Gear in the toolbar. Kerf picks a gear that suits the motor and puts it straight on the shaft.',
+        text: 'With the motor selected, click Gear in the toolbar. Kerf picks a gear that suits the motor and puts it just past the end of the shaft.',
         point: '.toolbar .tool[title^="Involute spur gear"]',
         done: (c) => c.parts('gear').some((g) => !c.doc.nodes[g.top]?.component),
         doIt: (app, c) => {
@@ -218,8 +218,8 @@ export const GUIDES: Guide[] = [
       },
       {
         title: 'Connect the gear to the shaft',
-        text: 'If the gear is not on the shaft yet, drag it close to the shaft and let go: it snaps on. Or choose Connect, click the gear, then the shaft. Its hole is sized to grip the shaft.',
-        point: '.toolbar .tool[title^="Put a gear on a motor"]',
+        text: 'Click Attach in the bar over the view: the gear goes on the end of the shaft, outside the motor, with its hole sized to grip the shaft. If the bar has gone, drag the gear close to the shaft and it comes back. Or choose Connect, click the gear, then the shaft.',
+        point: '.attach-bar:not([hidden]) .btn.primary || .toolbar .tool[title^="Put a gear on a motor"]',
         done: (c) => {
           const motors = c.motors();
           return motors.length > 0 && c.mechanism().groups.some((g) => g.drivers.some((d) => motors.includes(d))
@@ -235,7 +235,7 @@ export const GUIDES: Guide[] = [
       },
       {
         title: 'Add a gear that meshes',
-        text: 'Select the gear and click Gear again: the new one meshes with it, with twice the teeth so it turns at half the speed. Or drag any gear near it and let go.',
+        text: 'Select the gear and click Gear again: the new one meshes with it, with twice the teeth so it turns at half the speed. Or drag any gear near it and click Attach.',
         point: '.toolbar .tool[title^="Involute spur gear"]',
         done: (c) => c.mechanism().meshes.length > 0,
         doIt: (app, c) => {
@@ -276,7 +276,7 @@ export function createGuideCard(app: App) {
 
   const pointAt = (sel?: string) => {
     if (!sel) return;
-    const target = document.querySelector<HTMLElement>(sel);
+    const target = sel.split(' || ').map((q) => document.querySelector<HTMLElement>(q)).find((t) => t);
     if (!target) return;
     target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     target.classList.remove('guide-pulse');

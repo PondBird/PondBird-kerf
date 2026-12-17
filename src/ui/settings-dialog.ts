@@ -34,7 +34,7 @@ export function openSettings(app: App, onSaved: () => void) {
         h('div', { class: 'field' }, h('label', { for: 'set-snap' }, 'Move snap (mm)'), snapMove),
         h('div', { class: 'field' }, h('label', { for: 'set-angle' }, 'Rotate snap (°)'), snapAngle)),
       h('p', { class: 'hint' }, '0 turns snapping off.'),
-      h('label', { class: 'check', for: 'set-autoconnect' }, autoConnect, 'Connect parts dropped close together: gears mesh, and gears and wheels go onto motor shafts')),
+      h('label', { class: 'check', for: 'set-autoconnect' }, autoConnect, 'Offer to attach a part you move close to where it goes: an Attach button meshes gears, or puts a gear on a shaft or a pin in a hole')),
     h('div', { class: 'dialog-actions' },
       h('button', { class: 'btn', type: 'submit', value: 'cancel' }, 'Cancel'),
       h('button', { class: 'btn primary', type: 'submit', value: 'save' }, 'Save settings'))));

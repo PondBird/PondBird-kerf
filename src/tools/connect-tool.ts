@@ -118,7 +118,7 @@ export function createConnectTool(app: App): BuildTool {
       const mover = first;
       const doc = app.store.doc;
       let res: ReturnType<typeof connect> | undefined;
-      const ok = app.tryApply(`Connect ${doc.nodes[mover.body]?.name ?? 'part'}`, (d) => { res = connect(d, mover, f, fit.get()); return true; });
+      const ok = app.tryApply(`Connect ${doc.nodes[mover.body]?.name ?? 'part'}`, (d) => { res = connect(d, mover, f, fit.get(), app.engine); return true; });
       first = null;
       hover = null;
       draw();

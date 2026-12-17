@@ -333,6 +333,8 @@ fieldset.vec .input-wrap::before { position: absolute; left: 8px; top: 50%; tran
 .route-bar svg { color: var(--blue); }
 .route-bar select { height: 28px; }
 .route-info { color: var(--text-2); font-size: 12px; }
+.route-bar.attach-bar { top: auto; bottom: 84px; max-width: calc(100% - 24px); }
+.attach-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
 .statusbar {
   position: absolute; left: 0; right: 0; bottom: 0; height: 28px; display: flex; align-items: center; gap: 16px; padding: 0 12px;
   background: var(--panel); border-top: 1px solid var(--line); font-size: 12px; color: var(--text-2);

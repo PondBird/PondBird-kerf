@@ -33,8 +33,8 @@ import { createDrillTool } from './tools/drill-tool';
 import { createDrawTool } from './tools/draw-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
-import { alignBodies, roundFeatures, type AlignHow, type Box as AlignBox, type Fit } from './core/features';
-import { addMeshingGear, attachAll, autoConnect, nearSnap, snapDropped } from './core/build';
+import { alignBodies, connect, roundFeatures, type AlignHow, type Box as AlignBox, type ConnectResult, type Fit } from './core/features';
+import { addMeshingGear, attachAll, autoConnect, nearSnap, placeOffTip, snapFit } from './core/build';
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
@@ -102,6 +102,11 @@ export class App {
   /** The cable type Route uses next. */
   cable = storage.get('kerf.cable') ?? DEFAULT_CABLE;
   status = '';
+  /**
+   * A connection Kerf offers after a part is moved or added close to where it could
+   * go: the Attach button over the view. Nothing connects until it is clicked.
+   */
+  attachOffer: { text: string; mover: string; run: (d: Doc) => ConnectResult } | null = null;
   /** The manufacturing issue picked in the panel, marked more strongly on the model. */
   dfmFocus: { body: string; issue: string } | null = null;
   /** True while some bodies have changed and are waiting to be checked. */
@@ -179,9 +184,11 @@ export class App {
     this.viewport.snap = { move: this.settings.snapMove, angle: this.settings.snapAngle };
     this.viewport.applySnap();
     this.viewport.onFacePick = (kind, face) => (kind === 'fixed' ? this.addFixed(face) : this.addLoad(face));
-    this.viewport.onMoved = (id) => this.snapDropped(id);
+    this.viewport.onMoved = (id) => this.offerSnap(id);
     this.store.subscribe((e) => {
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
+      // an offer is for the design as it was: any change takes it away
+      if (e.doc) this.attachOffer = null;
       if (e.doc || e.selection) this.tool?.refresh?.();
       if (e.doc) this.evaluate();
       if (e.doc) this.refreshWorkPlane();
@@ -421,6 +428,7 @@ export class App {
 
   setMode(mode: Mode) {
     if (this.mode === mode) return;
+    this.attachOffer = null;
     this.cancelMount();
     this.stopTool();
     this.hideGrid();
@@ -649,8 +657,8 @@ export class App {
       this.addMeshingGear(target!, z < 30 ? 2 * z : Math.max(10, Math.round(z / 2)));
       return;
     }
-    const onShaft = targetFeatures.some((f) => f.kind === 'shaft' && /shaft/i.test(f.label));
-    let connected: ReturnType<typeof autoConnect> | null = null;
+    const shaft = targetFeatures.find((f) => f.kind === 'shaft' && /shaft/i.test(f.label));
+    const onShaft = !!shaft && !doc.nodes[target!].parent;
     const targetBox = target ? this.worldBox(target) : null;
     const scene = this.viewport.sceneBounds();
     let selectAfter: string[] = [];
@@ -679,9 +687,8 @@ export class App {
       }
       const r = (v: number) => Number(v.toFixed(3));
       setWorldTransform(d, nid, [r(pos.x), r(pos.y), r(pos.z)]);
-      if (onShaft) {
-        try { connected = autoConnect(d, nid, target!, 'grip'); } catch { /* left on top */ }
-      }
+      // a gear for a motor waits just past the end of its shaft, for Attach
+      if (onShaft) placeOffTip(d, nid, shaft!, this.engine);
       return nid;
     });
     if (!id) return;
@@ -689,10 +696,10 @@ export class App {
     if (shape === 'hole' && selectAfter.length === 2) {
       this.setStatus(`Hole placed through ${doc.nodes[target!]?.name}. Move it into place, then choose Cut.`);
     }
-    if (connected) {
-      const c = connected as ReturnType<typeof autoConnect>;
-      this.setStatus(`${c.message} Select the gear and use Add a meshing gear, or add a Gear with it selected, to drive another.`);
-      if (c.warning) toast(c.warning, 'info', 8000);
+    if (onShaft) {
+      const name = this.store.doc.nodes[id]?.name ?? 'the gear';
+      this.attachOffer = { text: `Attach ${name} to the ${shaft!.label}?`, mover: id, run: (d) => autoConnect(d, id, target!, 'grip', this.engine) };
+      this.setStatus(`${name} is ready to go on the shaft: click Attach to put it on, at the end of the shaft.`);
     }
   }
 
@@ -708,21 +715,15 @@ export class App {
     // a motor added with a gear, pulley or wheel selected: its shaft goes into the selected part's bore
     const targetBore = sel.length === 1 && !doc.nodes[sel[0]].component
       && roundFeatures(doc, sel[0]).some((f) => f.kind === 'bore' || f.kind === 'gear');
-    let connected: ReturnType<typeof autoConnect> | null = null;
+    let offer = false;
     const nid = this.tryApply('Add component', (d) => {
       const top = insertComponent(d, id, options);
       const m = this.engine.worldSolid(d, top);
       if (!m) return top;
       const b = m.boundingBox();
       m.delete();
-      if (targetBore && roundFeatures(d, top).some((f) => f.kind === 'shaft' && /shaft/i.test(f.label))) {
-        const c = targetBox!.getCenter(new Vector3());
-        dropAt(d, top, b, c.x, c.y, targetBox!.max.z);
-        try {
-          connected = autoConnect(d, top, sel[0], 'grip');
-          return top;
-        } catch { /* nothing fits: leave it on top */ }
-      }
+      // a motor for a gear: on top of it, offered to Attach
+      offer = targetBore && roundFeatures(d, top).some((f) => f.kind === 'shaft' && /shaft/i.test(f.label));
       if (targetBox) {
         const c = targetBox.getCenter(new Vector3());
         dropAt(d, top, b, c.x, c.y, targetBox.max.z);
@@ -735,10 +736,11 @@ export class App {
     if (!nid) return;
     this.store.select([nid]);
     this.viewport.fitAll();
-    if (connected) {
-      const c = connected as ReturnType<typeof autoConnect>;
-      this.setStatus(c.message);
-      toast(c.warning ?? c.message, 'info', c.warning ? 8000 : 5000);
+    if (offer) {
+      const doc2 = this.store.doc;
+      const name = doc2.nodes[nid]?.name ?? 'the motor', other = doc2.nodes[sel[0]]?.name ?? 'the part';
+      this.attachOffer = { text: `Attach the shaft of ${name} to ${other}?`, mover: nid, run: (d) => autoConnect(d, nid, sel[0], 'grip', this.engine) };
+      this.setStatus(`Added ${name}. Click Attach to put ${other} on its shaft.`);
       return;
     }
     this.setStatus(`Added ${this.store.doc.nodes[nid].name}. Its parts are listed under it in Parts: select one to change its size.`);
@@ -883,7 +885,7 @@ export class App {
       return;
     }
     let res: ReturnType<typeof autoConnect> | undefined;
-    const ok = this.tryApply('Connect', (d) => { res = autoConnect(d, sel[1], sel[0], fit); return true; });
+    const ok = this.tryApply('Connect', (d) => { res = autoConnect(d, sel[1], sel[0], fit, this.engine); return true; });
     if (!ok || !res) return;
     this.setStatus(res.message);
     toast(res.warning ?? res.message, 'info', res.warning ? 8000 : 5000);
@@ -924,24 +926,45 @@ export class App {
   }
 
   /**
-   * After a body is dropped: if it is close to a gear it could mesh with, or a
-   * shaft it could go on, connect them. One undo puts it back where it was dropped.
+   * After a body is moved: if it is close to a gear it could mesh with, or a shaft or
+   * hole it could go on, offer to attach them with a button. Nothing moves until it is
+   * clicked, so moving parts never changes the parts round them.
    */
-  snapDropped(id: string) {
-    if (!this.settings.autoConnect) return;
-    let res: ReturnType<typeof snapDropped> = null;
-    try {
-      // a trial run first, so nothing is added to the undo history when nothing is close
-      if (!nearSnap(this.store.doc, id)) return;
-      this.store.apply('Snap together', (d) => { res = snapDropped(d, id); });
-    } catch (e) {
-      toast(`Could not connect them: ${(e as Error).message}`, 'info', 6000);
-      return;
+  offerSnap(id: string) {
+    this.attachOffer = null;
+    if (this.settings.autoConnect && this.mode === 'design' && this.store.doc.nodes[id]) {
+      const doc = this.store.doc;
+      let snap: ReturnType<typeof nearSnap> = null;
+      try { snap = nearSnap(doc, id); } catch { snap = null; }
+      if (snap) {
+        const s = snap;
+        const name = doc.nodes[s.mover.body]?.name ?? 'the part';
+        const text = s.kind === 'mesh' ? `Mesh ${name} with ${doc.nodes[s.target.body]?.name ?? 'the gear'}?` : `Attach ${name} to the ${s.target.label}?`;
+        this.attachOffer = { text, mover: s.mover.body, run: (d) => connect(d, s.mover, s.target, snapFit(s), this.engine) };
+      }
     }
-    if (!res) return;
-    const r = res as NonNullable<ReturnType<typeof snapDropped>>;
-    this.setStatus(`${r.message} Ctrl+Z puts it back where you dropped it.`);
-    toast(r.warning ?? `${r.snap.kind === 'mesh' ? 'Meshed' : 'Connected'}: ${r.message}`, 'info', r.warning ? 8000 : 4000);
+    this.emit();
+  }
+
+  /** Attaches what the Attach button offers, in one undo step. */
+  acceptAttach() {
+    const offer = this.attachOffer;
+    if (!offer) return;
+    this.attachOffer = null;
+    let res: ConnectResult | undefined;
+    this.tryApply('Attach', (d) => { res = offer.run(d); return true; });
+    if (!res) return this.emit();
+    const r = res as ConnectResult;
+    const body = r.body ?? offer.mover;
+    if (this.store.doc.nodes[body]) this.store.select([body]);
+    this.setStatus(`${r.message} Ctrl+Z undoes it.`);
+    toast(r.warning ?? r.message, 'info', r.warning ? 8000 : 5000);
+  }
+
+  dismissAttach() {
+    if (!this.attachOffer) return;
+    this.attachOffer = null;
+    this.emit();
   }
 
   /** Adds a gear that meshes with the selected one. */

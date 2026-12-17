@@ -12,7 +12,7 @@ import { addPart, cutInto, decompose, getNode, setWorldTransform, topLevelOf, wo
 import type { GeometryEngine } from './kernel';
 import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
-import { connect, isRotor, radialDistance, roundFeatures, type ConnectResult, type Fit, type RoundFeature } from './features';
+import { axisRoom, connect, isRotor, radialDistance, roundFeatures, type BoxSource, type ConnectResult, type Fit, type RoundFeature } from './features';
 
 const V = (v: Vec3) => new Vector3(v[0], v[1], v[2]);
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -289,6 +289,22 @@ export function addMeshingGear(doc: Doc, gearBody: string, teeth: number, opts: 
   return { id, result: connect(doc, mine, g) };
 }
 
+/**
+ * Puts a new part with a bore (a gear, a pulley) on the line of a shaft, just past the
+ * shaft's free end and square to it, ready to attach. Runs inside an edit.
+ */
+export function placeOffTip(doc: Doc, part: string, shaft: RoundFeature, boxes?: BoxSource, gap = 2) {
+  const bore = roundFeatures(doc, part).find((f) => f.kind === 'bore' || f.kind === 'gear');
+  if (!bore || doc.nodes[part]?.kind !== 'part') return;
+  const room = axisRoom(doc, shaft, boxes);
+  const free = (t: number) => room.clear.some(([c0, c1]) => Math.abs(c0 - t) < 1e-3 || Math.abs(c1 - t) < 1e-3);
+  const out = free(shaft.t1) || !free(shaft.t0) ? 1 : -1;
+  const d = V(shaft.dir).normalize();
+  const half = (bore.t1 - bore.t0) / 2;
+  const centre = V(shaft.origin).addScaledVector(d, (out > 0 ? shaft.t1 : shaft.t0) + out * (gap + half));
+  place(doc, part, frameFor(centre, d));
+}
+
 /** How well two features go together: lower is better, Infinity when they do not. */
 function pairScore(a: RoundFeature, b: RoundFeature): number {
   if (a.kind === 'gear' && b.kind === 'gear') return a.gear!.module === b.gear!.module ? 0 : Infinity;
@@ -311,7 +327,7 @@ function pairScore(a: RoundFeature, b: RoundFeature): number {
  * bore onto a motor's shaft, a pin into a hole, two gears of the same module
  * into mesh. `mover` is the body that moves.
  */
-export function autoConnect(doc: Doc, mover: string, target: string, fit?: Fit): ConnectResult {
+export function autoConnect(doc: Doc, mover: string, target: string, fit?: Fit, boxes?: BoxSource): ConnectResult {
   const A = roundFeatures(doc, topLevelOf(doc, mover));
   const B = roundFeatures(doc, topLevelOf(doc, target));
   let best: [RoundFeature, RoundFeature] | null = null;
@@ -330,7 +346,7 @@ export function autoConnect(doc: Doc, mover: string, target: string, fit?: Fit):
   let [ma, tb] = best;
   if (ma.kind === 'gear' && tb.kind === 'shaft') ma = A.find((f) => f.kind === 'bore' && f.node === ma.node) ?? ma;
   if (tb.kind === 'gear' && ma.kind === 'shaft') tb = B.find((f) => f.kind === 'bore' && f.node === tb.node) ?? tb;
-  return connect(doc, ma, tb, fit);
+  return connect(doc, ma, tb, fit, boxes);
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +377,29 @@ function relation(a: RoundFeature, b: RoundFeature) {
 }
 
 /**
+ * Whether a shaft and a bore are near enough in size to belong together, so going
+ * together would not change either much: a thin rod lying in a wide tube does not
+ * go in the tube. A gear's bore is made to fit its shaft, while the gear has room.
+ */
+export function sizesSuit(doc: Doc, shaft: RoundFeature, bore: RoundFeature): boolean {
+  const sd = 2 * shaft.radius, bd = 2 * bore.radius;
+  const n = doc.nodes[bore.node];
+  if (bore.resize === 'bore_diameter' && n?.kind === 'part') {
+    const pitch = (n.params.module ?? 0) * (n.params.teeth ?? 0);
+    return !pitch || sd <= 0.6 * pitch;
+  }
+  return bd <= 1.5 * sd + 1 && sd <= 1.5 * bd + 1;
+}
+
+/** A bore that already has a shaft of its own body in it, such as a gear joined onto its axle. */
+function filled(all: RoundFeature[], bore: RoundFeature): boolean {
+  const d = V(bore.dir).normalize();
+  return all.some((f) => f.body === bore.body && f.kind === 'shaft' && f.node !== bore.node
+    && Math.abs(V(f.dir).normalize().dot(d)) > 0.999 && radialDistance(bore, centreOf(f)) < Math.max(0.05, 0.2 * bore.radius)
+    && relation(f, bore).overlap > 0.05);
+}
+
+/**
  * The connection a body was dropped close to, if any: a gear near another gear
  * of the same module, roughly the right distance apart, or a bore, gear or pin
  * near a shaft or hole it could go on. Returns null when nothing is close or
@@ -369,9 +408,10 @@ function relation(a: RoundFeature, b: RoundFeature) {
 export function nearSnap(doc: Doc, body: string): Snap | null {
   const top = topLevelOf(doc, body);
   if (doc.nodes[top]?.parent) return null;
-  const mine = roundFeatures(doc, top);
+  const all = roundFeatures(doc).filter((f) => doc.nodes[f.body]?.visible !== false);
+  const mine = all.filter((f) => f.body === top);
   if (!mine.length) return null;
-  const others = roundFeatures(doc).filter((f) => f.body !== top);
+  const others = all.filter((f) => f.body !== top);
   const COS = Math.cos((20 * Math.PI) / 180);
   let best: Snap | null = null;
   let bestScore = Infinity;
@@ -395,7 +435,10 @@ export function nearSnap(doc: Doc, body: string): Snap | null {
       const other = shaft === a ? b : a;
       // (a pin near the end of a bar or a slot is left for Connect or Attach: joining on a drop would surprise)
       if (!shaft || other.kind !== 'bore') continue;
-      if (exact && rel.sideways < 0.01 && Math.abs(other.radius - shaft.radius) < 0.6) return null;
+      // already on it: lined up exactly, and in it or on it
+      if (exact && rel.sideways < 0.01 && rel.overlap > 0.1 && Math.abs(other.radius - shaft.radius) < 0.6) return null;
+      // not a rod lying inside a wide tube, nor a bore that already has its own shaft in it
+      if (!sizesSuit(doc, shaft, other) || filled(all, other)) continue;
       const isShaft = /shaft/i.test(shaft.label);
       const reach = Math.max(3, 1.5 * other.radius);
       // a real shaft may be a little short of the part; any other cylinder has to go into it
@@ -409,12 +452,16 @@ export function nearSnap(doc: Doc, body: string): Snap | null {
   return best;
 }
 
-/** Snaps a dropped body onto what it was dropped close to. Returns null if nothing was close. */
-export function snapDropped(doc: Doc, body: string): (ConnectResult & { snap: Snap }) | null {
+/** How a snap goes together: a motor's own shaft grips what goes on it; anything else takes Connect's usual fit. */
+export function snapFit(snap: Snap): Fit | undefined {
+  return snap.kind === 'shaft' && /shaft/i.test((snap.mover.kind === 'shaft' ? snap.mover : snap.target).label) ? 'grip' : undefined;
+}
+
+/** Connects a body to what it is close to (see nearSnap). Returns null if nothing is close. */
+export function snapDropped(doc: Doc, body: string, boxes?: BoxSource): (ConnectResult & { snap: Snap }) | null {
   const snap = nearSnap(doc, body);
   if (!snap) return null;
-  const grip = snap.kind === 'shaft' && /shaft/i.test((snap.mover.kind === 'shaft' ? snap.mover : snap.target).label);
-  return { ...connect(doc, snap.mover, snap.target, grip ? 'grip' : undefined), snap };
+  return { ...connect(doc, snap.mover, snap.target, snapFit(snap), boxes), snap };
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +530,8 @@ function attachCandidates(doc: Doc, scope: Set<string> | null): Candidate[] {
         out.push({ a: shaft, b: other, score: off / other.radius, exact: false });
         continue;
       }
-      // a pin in or over a hole or slot, a gear's bore on a shaft
+      // a pin in or over a hole or slot, a gear's bore on a shaft; not a rod lying in a wide tube
+      if (other.kind === 'bore' && (!sizesSuit(doc, shaft, other) || filled(all, other))) continue;
       const reach = Math.max(2, 1.5 * other.radius);
       if (off > reach || rel.overlap < -Math.max(2, 0.5 * (shaft.t1 - shaft.t0))) continue;
       const size = Math.abs(other.radius - shaft.radius) / Math.max(other.radius, shaft.radius, 0.5);
@@ -556,7 +604,7 @@ export function attachAll(doc: Doc, engine: GeometryEngine, scope?: string[]): A
     const before = new Set(doc.order);
     let r: ConnectResult;
     try {
-      r = connect(doc, mover, target, attachFit(doc, c));
+      r = connect(doc, mover, target, attachFit(doc, c), engine);
     } catch (e) {
       res.warnings.push(`${getNode(doc, mover.body).name} and ${getNode(doc, target.body).name}: ${(e as Error).message}`);
       continue;

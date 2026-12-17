@@ -211,6 +211,100 @@ export function isRotor(doc: Doc, id: string): boolean {
   return false;
 }
 
+/** Something that measures a part's box in a given frame: the geometry engine. */
+export interface BoxSource {
+  boxIn(doc: Doc, id: string, toFrame: Matrix4): Box | null;
+}
+
+/**
+ * The room along a shaft or bore's axis, measured from its origin: the stretches of a
+ * shaft that stand clear of the rest of its body (a motor's shaft starts inside the
+ * motor), and whether a bore is closed at its start or end (a blind hole).
+ */
+export interface AxisRoom {
+  clear: Array<[number, number]>;
+  closed0: boolean;
+  closed1: boolean;
+  /** The stretch of a bore inside its body: a hole cut a little longer than the plate is as long as the plate. */
+  span: [number, number];
+}
+
+/** Where the rest of a feature's body lies along its axis, from the parts' boxes measured along the axis. */
+export function axisRoom(doc: Doc, f: RoundFeature, boxes?: BoxSource): AxisRoom {
+  const room: AxisRoom = { clear: [[f.t0, f.t1]], closed0: false, closed1: false, span: [f.t0, f.t1] };
+  if (!boxes || !doc.nodes[f.node]) return room;
+  const toFrame = worldMatrix(doc, f.node).invert();
+  // a part blocks the axis where its box goes right round it, not where it only reaches the side
+  const m = Math.max(0.01, Math.min(0.5, 0.25 * f.radius));
+  const spans: Array<[number, number]> = [];
+  const walk = (id: string) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    if (n.kind !== 'part') { n.children.forEach(walk); return; }
+    if (id === f.node || isCutter(doc, id)) return;
+    const b = boxes.boxIn(doc, id, toFrame);
+    if (b && b.min[0] < -m && b.max[0] > m && b.min[1] < -m && b.max[1] > m) spans.push([b.min[2], b.max[2]]);
+  };
+  walk(f.body);
+  if (f.kind === 'shaft') {
+    let clear = room.clear;
+    for (const [a, b] of spans) {
+      clear = clear.flatMap(([c0, c1]): Array<[number, number]> => (b <= c0 + 1e-3 || a >= c1 - 1e-3 ? [[c0, c1]]
+        : ([[c0, Math.min(c1, a)], [Math.max(c0, b), c1]] as Array<[number, number]>).filter(([x, y]) => y - x > 0.05)));
+    }
+    if (clear.length) room.clear = clear;
+  } else {
+    const past = 0.2;
+    const over = spans.filter(([a, b]) => a < f.t1 && b > f.t0);
+    if (isCutter(doc, f.node) && over.length) {
+      const lo = Math.max(f.t0, Math.min(...over.map(([a]) => a))), hi = Math.min(f.t1, Math.max(...over.map(([, b]) => b)));
+      if (hi - lo > 0.05) room.span = [lo, hi];
+    }
+    room.closed0 = spans.some(([a, b]) => a < f.t0 - past && b > f.t0 - past);
+    room.closed1 = spans.some(([a, b]) => a < f.t1 + past && b > f.t1 + past);
+  }
+  return room;
+}
+
+/**
+ * How far to slide a bore along a shaft, both measured along the same axis as they are
+ * now, so it sits on a bare stretch of the shaft (outside the rest of the shaft's body)
+ * and the shaft does not go through the closed end of a blind hole. As near where it is
+ * as that allows, then flush with the nearer end of the room when it is close to one.
+ * `fits` is false when no bare stretch is long enough: then the bore goes against the
+ * body and sticks out past the shaft's free end.
+ */
+export function boreSlide(S: [number, number], clear: Array<[number, number]>, B: [number, number], closed0 = false, closed1 = false): { u: number; fits: boolean } {
+  const [S0, S1] = S, [B0, B1] = B;
+  const options: Array<{ lo: number; hi: number; fits: boolean }> = [];
+  for (const [c0, c1] of clear) {
+    const lo = c0 - B0, hi = c1 - B1;
+    if (lo <= hi + 1e-9) {
+      // a blind hole: the shaft stops at its closed end
+      const lo2 = closed1 ? Math.max(lo, S1 - B1) : lo;
+      const hi2 = closed0 ? Math.min(hi, S0 - B0) : hi;
+      options.push(lo2 <= hi2 + 1e-9 ? { lo: lo2, hi: hi2, fits: true } : { lo, hi, fits: true });
+      continue;
+    }
+    const lowBlocked = c0 > S0 + 0.01, highBlocked = c1 < S1 - 0.01;
+    if (lowBlocked && !highBlocked) options.push({ lo, hi: lo, fits: false });
+    else if (highBlocked && !lowBlocked) options.push({ lo: hi, hi, fits: false });
+    // a short pin goes all the way into a longer bore
+    else if (!lowBlocked && !highBlocked) options.push({ lo: hi, hi: lo, fits: true });
+    else options.push({ lo: (lo + hi) / 2, hi: (lo + hi) / 2, fits: false });
+  }
+  let best = options[0], at = Math.max(best.lo, Math.min(best.hi, 0));
+  for (const o of options.slice(1)) {
+    const v = Math.max(o.lo, Math.min(o.hi, 0));
+    if (Math.abs(v) < Math.abs(at) - 1e-9) { best = o; at = v; }
+  }
+  // close to an end of the room: up to its own length, or a third of the room, at least 2 mm
+  const snap = Math.max(2, Math.min(B1 - B0, (best.hi - best.lo) / 3));
+  const toLo = at - best.lo, toHi = best.hi - at;
+  if (Math.min(toLo, toHi) <= snap) at = toLo <= toHi ? best.lo : best.hi;
+  return { u: at, fits: best.fits };
+}
+
 export interface ConnectResult {
   message: string;
   /** Something the person may want to check, such as a hole too small for the shaft. */
@@ -354,9 +448,11 @@ function pinInSlot(doc: Doc, mover: RoundFeature, target: RoundFeature, fit: Fit
 
 /**
  * Moves the body that `mover` belongs to so it connects to `target`. Runs
- * inside an edit (it changes the document).
+ * inside an edit (it changes the document). A part going onto a shaft goes to
+ * the nearer end of the shaft's bare stretch, never into the body the shaft
+ * comes out of; `boxes` (the geometry engine) measures where that body is.
  */
-export function connect(doc: Doc, mover: RoundFeature, target: RoundFeature, fit?: Fit): ConnectResult {
+export function connect(doc: Doc, mover: RoundFeature, target: RoundFeature, fit?: Fit, boxes?: BoxSource): ConnectResult {
   if (mover.body === target.body) throw new Error('Those are on the same part. Pick a round feature on another part to connect to.');
   if (getNode(doc, mover.body).parent) throw new Error('That part is inside a group. Ungroup it first.');
   const moverName = doc.nodes[mover.body].name, targetName = doc.nodes[target.body].name;
@@ -420,25 +516,34 @@ export function connect(doc: Doc, mover: RoundFeature, target: RoundFeature, fit
   const L = m1 - m0;
   const to = V(tgt.origin);
   const s0 = mo.clone().sub(to).dot(d);
-  // where along the axis it goes
-  let from: number;
-  const shaftTip = () => {
-    // the free end of a shaft is the one farther from the middle of its part
-    const box = bodyCentre(doc, tgt.body);
-    const mid = box.clone().sub(to).dot(d);
-    return mid < (tgt.t0 + tgt.t1) / 2 ? 'end' : 'start';
-  };
+  // where along the axis it goes, measured from the target's origin
+  const at = s0 + m0;
+  let from = (tgt.t0 + tgt.t1) / 2 - L / 2;
   let warning: string | undefined;
-  if (tgt.kind === 'shaft' && mov.kind === 'bore') {
-    // onto the shaft, flush with its tip
-    from = shaftTip() === 'end' ? tgt.t1 - L : tgt.t0;
-    if (L > (tgt.t1 - tgt.t0) * 0.8) warning = `${moverName} is about as long as the shaft or longer, so it may run into ${targetName}. Move it along the shaft if it does.`;
-  } else if (tgt.kind === 'shaft' && mov.kind === 'shaft') {
-    // end to end, at the tip
-    from = shaftTip() === 'end' ? tgt.t1 : tgt.t0 - L;
-  } else {
-    // into the hole or bore, centred along it
-    from = (tgt.t0 + tgt.t1) / 2 - L / 2;
+  if (mov.kind === 'shaft' || tgt.kind === 'shaft') {
+    // the room round each axis, with the mover's put on the target's axis as it lies now
+    const rt = axisRoom(doc, tgt, boxes);
+    const rm = axisRoom(doc, mov, boxes);
+    const onAxis = ([a, b]: [number, number]): [number, number] => (flip ? [s0 - b, s0 - a] : [s0 + a, s0 + b]);
+    const mClosed0 = flip ? rm.closed1 : rm.closed0, mClosed1 = flip ? rm.closed0 : rm.closed1;
+    if (tgt.kind === 'shaft' && mov.kind === 'bore') {
+      // onto the shaft: on its bare stretch, at the end nearer where it is
+      const r = boreSlide([tgt.t0, tgt.t1], rt.clear, onAxis(rm.span), mClosed0, mClosed1);
+      from = at + r.u;
+      if (!r.fits) warning = `${moverName} is longer than the bare part of the shaft, so it sticks out past the end. Use a thinner part or a longer shaft if that is not what you want.`;
+    } else if (tgt.kind === 'bore' && mov.kind === 'shaft') {
+      // the shaft into the hole from the side it is on: the bore slides along the shaft by u, so the shaft moves by −u
+      const r = boreSlide([at, at + L], rm.clear.map(onAxis), rt.span, rt.closed0, rt.closed1);
+      from = at - r.u;
+      if (!r.fits) warning = `The hole in ${targetName} is longer than the bare part of the shaft, so the shaft does not go all the way in.`;
+    } else if (tgt.kind === 'shaft' && mov.kind === 'shaft') {
+      // end to end, at the free end nearer the mover
+      const free = [tgt.t0, tgt.t1].filter((t) => rt.clear.some(([c0, c1]) => Math.abs(c0 - t) < 1e-3 || Math.abs(c1 - t) < 1e-3));
+      const ends = free.length ? free : [tgt.t0, tgt.t1];
+      const mid = at + L / 2;
+      const end = ends.reduce((a, b) => (Math.abs(b - mid) < Math.abs(a - mid) ? b : a));
+      from = end === tgt.t1 ? tgt.t1 : tgt.t0 - L;
+    }
   }
   const radial = to.clone().sub(mo);
   radial.addScaledVector(d, -radial.dot(d));
@@ -478,21 +583,6 @@ export function connect(doc: Doc, mover: RoundFeature, target: RoundFeature, fit
     }
   }
   return { message, warning };
-}
-
-/** The middle of a body's parts, from their placements (used to tell which end of a shaft is free). */
-function bodyCentre(doc: Doc, body: string): Vector3 {
-  const pts: Vector3[] = [];
-  const walk = (id: string) => {
-    const n = doc.nodes[id];
-    if (!n) return;
-    pts.push(new Vector3().setFromMatrixPosition(worldMatrix(doc, id)));
-    if (n.kind !== 'part') n.children.forEach(walk);
-  };
-  walk(body);
-  const c = new Vector3();
-  for (const p of pts) c.add(p);
-  return c.multiplyScalar(1 / Math.max(1, pts.length));
 }
 
 // ---------------------------------------------------------------------------

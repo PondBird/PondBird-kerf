@@ -168,8 +168,14 @@ async function start() {
     svgIcon(ICONS.grid, 16), gridText,
     drawOnGrid,
     gridClose);
+  // what a moved or added part could attach to: nothing connects until Attach is clicked
+  const attachText = h('span', { class: 'attach-text' });
+  const attachBar = h('div', { class: 'route-bar attach-bar', role: 'group', 'aria-label': 'Attach', hidden: true },
+    svgIcon(ICONS.attach, 16), attachText,
+    h('button', { class: 'btn small primary', type: 'button', onclick: () => app.acceptAttach() }, 'Attach'),
+    h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.dismissAttach() }, 'Not now'));
   let shownTool: unknown = null;
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -230,6 +236,8 @@ async function start() {
       drawOnGrid.hidden = app.mode !== 'design';
       gridClose.textContent = app.view2d ? 'Back to 3D' : 'Hide grid';
     }
+    attachBar.hidden = !app.attachOffer || app.mode !== 'design' || !!app.tool || !!app.routing || !!app.mounting;
+    attachText.textContent = app.attachOffer?.text ?? '';
     toolBar.hidden = !app.tool;
     if (app.tool && (shownTool !== app.tool || shownLabel !== app.tool.label)) {
       const op = app.tool.kind === 'combine' ? (app.tool as { op?: 'union' | 'subtract' | 'intersect' }).op : undefined;
@@ -331,6 +339,7 @@ async function start() {
         else if (app.routing) app.cancelRoute();
         else if (app.mounting) app.cancelMount();
         else if (app.facePick) app.setFacePick(null);
+        else if (app.attachOffer) app.dismissAttach();
         else if (app.viewport.cancelPushPull()) { /* the drag is undone; push/pull stays on */ }
         else if (app.viewport.pushPull) app.viewport.setPushPull(false);
         else if (app.viewport.measuring) app.viewport.setMeasuring(false);
