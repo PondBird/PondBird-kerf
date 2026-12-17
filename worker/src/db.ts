@@ -60,12 +60,32 @@ export async function endSession(db: D1Database, hash: string) {
   await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(hash).run();
 }
 
-/** Deletes the account and signs it out everywhere. Usage rows keep only the opaque id, for today's totals. */
+/** Deletes the account, its designs, and signs it out everywhere. Usage rows keep only the opaque id, for today's totals. */
 export async function deleteUser(db: D1Database, userId: string) {
   await db.batch([
     db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM designs WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM users WHERE id = ?').bind(userId),
   ]);
+}
+
+/** Stores a password-reset link's hash; any earlier link for the account stops working. */
+export async function addReset(db: D1Database, userId: string, tokenHash: string, expiresAt: number) {
+  await db.batch([
+    db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId),
+    db.prepare('INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, ?)').bind(tokenHash, userId, expiresAt),
+  ]);
+}
+
+/** The account a password-reset link is for, while it still works. */
+export async function resetUser(db: D1Database, tokenHash: string, now = Date.now()): Promise<User | null> {
+  return db.prepare('SELECT u.* FROM password_resets r JOIN users u ON u.id = r.user_id WHERE r.token_hash = ? AND r.expires_at > ?')
+    .bind(tokenHash, now).first<User>();
+}
+
+export async function endResets(db: D1Database, userId: string) {
+  await db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId).run();
 }
 
 export async function userSpend(db: D1Database, userId: string, day = utcDay()): Promise<number> {
@@ -105,8 +125,11 @@ export async function clearCounter(db: D1Database, key: string, window: number) 
 export async function tidy(db: D1Database, now = Date.now()) {
   await db.batch([
     // windows are minutes, quarter hours or days since 1970; every key kind is cleared after two days
-    db.prepare("DELETE FROM counters WHERE (key LIKE 'm:%' AND window < ?) OR (key LIKE 'f:%' AND window < ?) OR (key LIKE 's:%' AND window < ?)")
-      .bind(Math.floor(now / 60_000) - 10, Math.floor(now / 900_000) - 4, Math.floor(now / 86_400_000) - 2),
+    db.prepare("DELETE FROM counters WHERE (key LIKE 'm:%' AND window < ?) OR (key LIKE 'f:%' AND window < ?) OR (key LIKE 's:%' AND window < ?) OR (key LIKE 'r:%' AND window < ?)")
+      .bind(Math.floor(now / 60_000) - 10, Math.floor(now / 900_000) - 4, Math.floor(now / 86_400_000) - 2, Math.floor(now / 3_600_000) - 48),
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now),
+    db.prepare('DELETE FROM password_resets WHERE expires_at < ?').bind(now),
+    // deleted designs are remembered for 90 days, for devices that have not been back since
+    db.prepare('DELETE FROM designs WHERE deleted = 1 AND updated < ?').bind(now - 90 * 86_400_000),
   ]);
 }

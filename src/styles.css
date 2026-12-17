@@ -843,6 +843,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 }
 .save-badge:hover { background: var(--navy-2); color: #fff; }
 .save-badge.failed, .save-badge.off { color: #ffb4a8; }
+.save-badge.local { color: #ffd98a; }
 .save-badge.saving .icon, .save-badge.connecting .icon { animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .save-badge .icon { animation: none !important; } }

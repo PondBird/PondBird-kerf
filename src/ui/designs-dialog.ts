@@ -20,6 +20,9 @@ export function when(ms: number): string {
 /** Where designs are kept, in a sentence. */
 export function whereSaved(app: App): string {
   if (app.saveInfo.state === 'off') return app.saveInfo.message;
+  if (app.saveInfo.where === 'account') {
+    return `Designs save to your Kerf account as you work, so they are here whenever you sign in, on any device. Only you can see them.${app.saveInfo.state === 'local' ? ` ${app.saveInfo.message}` : ''}`;
+  }
   return app.saveInfo.where === 'claude'
     ? 'Designs save to your Claude account as you work, so they are here whenever you open Kerf in Claude, on any device. Only you can see them.'
     : 'Designs save in this browser as you work. To move one to another computer, use File, Save to file there and Open file here.';

@@ -1,12 +1,13 @@
 // The home page is static HTML. This module brings in its fonts and styles and, when Kerf
 // accounts are on, the sign-in box: Open Kerf and the template cards open it for anyone not
-// signed in, and the app sends people here with ?signin when they arrive signed out.
+// signed in, and the app sends people here with ?signin when they arrive signed out. An
+// emailed link to set a new password opens it too.
 import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
 import '@fontsource/ibm-plex-sans/600.css';
 import './home.css';
 import { ACCOUNTS, account } from '../account';
-import { openSignIn, safeNext } from './signin';
+import { openSignIn, resetTokenIn, safeNext } from './signin';
 
 if (ACCOUNTS) {
   // a plain click on a link into the app signs in first; a click to open it in a new tab
@@ -25,8 +26,14 @@ if (ACCOUNTS) {
     signInBtn.addEventListener('click', () => openSignIn({ view: 'signin', next: 'app/' }));
   }
 
+  // an emailed link to set a new password: #reset=… on the home page
+  const resetToken = resetTokenIn(location.hash);
   const query = new URLSearchParams(location.search);
-  if (query.has('signin')) {
+  if (resetToken) {
+    // keep the token out of the address bar and history once read
+    history.replaceState(null, '', location.pathname);
+    openSignIn({ view: 'reset', resetToken, next: 'app/' });
+  } else if (query.has('signin')) {
     const next = safeNext(query.get('next'), location.href);
     // a reload, or Back from the app, should not open it again
     history.replaceState(null, '', location.pathname + location.hash);

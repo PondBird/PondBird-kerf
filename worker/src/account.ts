@@ -3,12 +3,14 @@
  * (PBKDF2-SHA256, 600,000 rounds, salted with the email) and sends only the result, so
  * the password never leaves the browser and the slow hashing does not use the server's
  * small CPU allowance. Here that result is hashed again with a random salt before it is
- * stored. With no email service there are no reset emails: each account gets a recovery
- * code, shown once, that can set a new password.
+ * stored. A forgotten password is reset with a link emailed to the account, when an
+ * email service is set up (see email.ts); each account also gets a recovery code, which
+ * the website shows once only while there is no email service.
  */
-import { bump, clearCounter, createSession, createUser, deleteUser, endSessions, peek, setPassword, touchUser, userByEmail } from './db';
-import type { Env, User } from './types';
-import { apiError, json, limits, pbkdf2, randomToken, sameString, sha256 } from './util';
+import { addReset, bump, clearCounter, createSession, createUser, deleteUser, endResets, endSessions, peek, resetUser, setPassword, touchUser, userByEmail } from './db';
+import { emailOn, resetEmail, sendEmail } from './email';
+import type { Env, ExecutionContext, User } from './types';
+import { allowedOrigins, apiError, json, limits, pbkdf2, randomToken, sameString, sha256 } from './util';
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /** The browser's stretched password: 32 bytes as base64url. */
@@ -145,6 +147,78 @@ export async function recover(req: Request, env: Env, cors: Headers): Promise<Re
   return json({ token, recoveryCode: next, user: publicUser(user) }, 200, cors);
 }
 
+const HOUR = 3_600_000;
+/** A reset link works this long. */
+const RESET_MS = HOUR;
+/** Reset emails an hour, to one account and from one address. */
+const RESETS_PER_ACCOUNT = 3;
+const RESETS_PER_ADDRESS = 10;
+
+/** The website's home page a reset link opens, from what the website says it is: only an allowed origin. */
+function homePage(env: Env, raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length > 500) return null;
+  try {
+    const u = new URL(raw);
+    if (!allowedOrigins(env).includes(u.origin)) return null;
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+const RESET_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const resetToken = (v: unknown): string | null => (typeof v === 'string' && RESET_TOKEN.test(v) ? v : null);
+
+/**
+ * Emails a link to set a new password. The answer is the same whether or not there is
+ * an account with that email, and the email goes out after it, so neither tells.
+ */
+export async function forgotPassword(req: Request, env: Env, ctx: ExecutionContext, cors: Headers): Promise<Response> {
+  if (!emailOn(env)) return apiError(501, 'kerf_no_email', 'Kerf cannot send emails yet. Use the recovery code you saved when you created your account.', cors);
+  const b = await readBody(req);
+  const mail = email(b.email);
+  const home = homePage(env, b.home);
+  if (!mail || !home) return badInput(cors, 'Enter the email address you signed up with.');
+  const addr = await address(req, env);
+  const hour = Math.floor(Date.now() / HOUR);
+  const [mine, here] = await Promise.all([peek(env.DB, `r:${mail}`, hour), peek(env.DB, `r:${addr}`, hour)]);
+  if (mine >= RESETS_PER_ACCOUNT || here >= RESETS_PER_ADDRESS) {
+    return apiError(429, 'kerf_slow_down', 'Too many reset emails asked for. Check your inbox and spam folder, or wait an hour and try again.', { ...cors, 'retry-after': '3600' });
+  }
+  await Promise.all([bump(env.DB, `r:${mail}`, hour), bump(env.DB, `r:${addr}`, hour)]);
+  const user = await userByEmail(env.DB, mail);
+  if (user && !user.blocked) {
+    const token = randomToken(32);
+    await addReset(env.DB, user.id, await sha256(token), Date.now() + RESET_MS);
+    ctx.waitUntil(sendEmail(env, mail, resetEmail(`${home}#reset=${token}`, user.name)));
+  }
+  return json({ ok: true }, 200, cors);
+}
+
+/** Which account a reset link is for, so the page can say so and stretch the new password with the email. */
+export async function checkReset(req: Request, env: Env, cors: Headers): Promise<Response> {
+  const t = resetToken((await readBody(req)).token);
+  const user = t ? await resetUser(env.DB, await sha256(t)) : null;
+  if (!user || user.blocked) return apiError(410, 'kerf_link_expired', 'This link has expired or has been used. Ask for a new one with Forgot your password?', cors);
+  return json({ email: user.email }, 200, cors);
+}
+
+/** Sets a new password with an emailed link. The link stops working, and other devices are signed out. */
+export async function resetPassword(req: Request, env: Env, cors: Headers): Promise<Response> {
+  const b = await readBody(req);
+  const t = resetToken(b.token);
+  const k = key(b.key);
+  if (!t || !k) return badInput(cors, 'Enter a new password.');
+  const user = await resetUser(env.DB, await sha256(t));
+  if (!user || user.blocked) return apiError(410, 'kerf_link_expired', 'This link has expired or has been used. Ask for a new one with Forgot your password?', cors);
+  await endResets(env.DB, user.id);
+  await setPassword(env.DB, user.id, await hashKey(k, env));
+  await endSessions(env.DB, user.id);
+  await clearCounter(env.DB, `f:${user.email}`, Math.floor(Date.now() / QUARTER_HOUR));
+  const token = await createSession(env.DB, user.id);
+  return json({ token, user: publicUser(user) }, 200, cors);
+}
+
 /** Checks the current password for a change made while signed in. */
 async function confirmPassword(req: Request, env: Env, user: User, k: string | null, cors: Headers): Promise<Response | null> {
   if (!k) return badInput(cors, 'Enter your password.');
@@ -166,6 +240,7 @@ export async function changePassword(req: Request, env: Env, user: User, session
   if (refused) return refused;
   await setPassword(env.DB, user.id, await hashKey(next, env));
   await endSessions(env.DB, user.id, sessionHash);
+  await endResets(env.DB, user.id);
   return json({ ok: true }, 200, cors);
 }
 

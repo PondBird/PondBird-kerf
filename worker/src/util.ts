@@ -57,7 +57,7 @@ export function corsHeaders(env: Env, req: Request): Record<string, string> {
   if (!originAllowed(env, origin)) return {};
   return {
     'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': req.headers.get('Access-Control-Request-Headers') ?? 'authorization, content-type',
     'Access-Control-Expose-Headers': 'request-id, retry-after, x-should-retry',
     'Access-Control-Max-Age': '86400',

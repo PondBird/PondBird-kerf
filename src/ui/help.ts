@@ -1,4 +1,5 @@
 import type { App } from '../app';
+import { ACCOUNTS } from '../account';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
 import { openStart, quickGuide } from './start';
@@ -50,7 +51,9 @@ const KEYS: [string, string][] = [
 const TIPS: [string, string][] = [
   ['Saving', __ARTIFACT__
     ? 'Kerf saves each design to your Claude account as you work, private to you, so it is there whenever you open Kerf in Claude on any device. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list.'
-    : 'Kerf saves each design in this browser as you work. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To move a design to another computer, use File, Save to file.'],
+    : ACCOUNTS
+      ? 'Kerf saves each design to your Kerf account as you work, so it is there when you sign in on another device. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To keep a copy of your own, use File, Save to file.'
+      : 'Kerf saves each design in this browser as you work. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To move a design to another computer, use File, Save to file.'],
   ['Cutting', 'Select the body you want to keep first, then shift-click the parts to cut away, and choose Cut. Holes and slots stay editable inside the result.'],
   ['Push/pull', 'Press Q (or E to extrude), then drag a flat face. The ends of boxes, cylinders, slots, gears and holes change that part\'s size and the opposite face stays put. Any other flat face grows a new extrusion, or cuts a pocket if you push it in. Hold Alt to always extrude, Shift for 0.1 mm steps.'],
   ['Components', 'Components in the toolbar adds motors, steppers, servos, bearings, screws, nuts, T-slot extrusion, boards, fans and batteries at their datasheet sizes. With a body selected, the component goes on top of it. Its parts stay editable in the Parts list.'],
@@ -74,7 +77,7 @@ const TIPS: [string, string][] = [
   ['Patterns', 'Pattern repeats the selection in a row, a grid, a circle (bolt circles) or a mirror image.'],
   ['Stress tests', 'Fix the faces that are bolted or resting on something, push on the face that carries the load, and run. Red is the highest stress. A safety factor under 1.5 means the part is close to yielding.'],
   ['Assistant', 'Be specific about sizes, material and loads. Each reply is one undo step, so you can always step back.'],
-  ...(__ARTIFACT__ ? [] : [['Your account', 'The round button at the top right shows your account and how much of today\'s free assistant allowance is used. Change your password, sign out or delete the account there. Forgot your password? Sign in from the Kerf home page and choose Forgot your password?, with the recovery code you saved when you signed up.'] as [string, string]]),
+  ...(__ARTIFACT__ ? [] : [['Your account', 'The round button at the top right shows your account and how much of today\'s free assistant allowance is used. Change your password, sign out or delete the account there. Forgot your password? On the Kerf home page choose Sign in, then Forgot your password?: Kerf emails you a link to set a new one, or asks for the recovery code you saved when you signed up.'] as [string, string]]),
 ];
 
 export function openHelp(app: App) {

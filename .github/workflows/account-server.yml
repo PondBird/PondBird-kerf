@@ -1,6 +1,7 @@
 # Deploys Kerf's account server (worker/) to Cloudflare: the accounts the website signs in
-# with, and the free assistant. Does nothing until the CLOUDFLARE_API_TOKEN and
-# CLOUDFLARE_ACCOUNT_ID secrets are set. Setup: worker/README.md.
+# with, their saved designs, password reset emails and the free assistant. Does nothing
+# until the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are set. Setup:
+# worker/README.md.
 name: Deploy account server
 
 on:
@@ -71,13 +72,22 @@ jobs:
       - name: Deploy
         if: steps.check.outputs.ready == 'true'
         working-directory: worker
-        run: npx wrangler deploy | tee deploy.log
+        env:
+          # the sender of password reset emails, like: Kerf <no-reply@your-domain.com>
+          EMAIL_FROM: ${{ vars.KERF_EMAIL_FROM }}
+        run: |
+          if [ -n "$EMAIL_FROM" ]; then
+            npx wrangler deploy --var "EMAIL_FROM:$EMAIL_FROM" | tee deploy.log
+          else
+            npx wrangler deploy | tee deploy.log
+          fi
 
       - name: Set the secrets
         if: steps.check.outputs.ready == 'true'
         working-directory: worker
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
         run: |
           have=$(npx wrangler secret list --format json 2>/dev/null || echo '[]')
           if ! printf '%s' "$have" | grep -q '"SESSION_SECRET"'; then
@@ -86,6 +96,9 @@ jobs:
           if [ -n "$ANTHROPIC_API_KEY" ]; then
             printf '%s' "$ANTHROPIC_API_KEY" | npx wrangler secret put ANTHROPIC_API_KEY
           fi
+          if [ -n "$RESEND_API_KEY" ]; then
+            printf '%s' "$RESEND_API_KEY" | npx wrangler secret put RESEND_API_KEY
+          fi
 
       - name: Summary
         if: steps.check.outputs.ready == 'true'
@@ -93,6 +106,8 @@ jobs:
         env:
           SERVER_VAR: ${{ vars.KERF_SERVER_URL }}
           HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_EMAIL_KEY: ${{ secrets.RESEND_API_KEY != '' }}
+          EMAIL_FROM: ${{ vars.KERF_EMAIL_FROM }}
         run: |
           url=$(grep -o 'https://[A-Za-z0-9.-]*\.workers\.dev' deploy.log | head -1)
           {
@@ -108,5 +123,11 @@ jobs:
             if [ "$HAS_KEY" != "true" ]; then
               echo ""
               echo "The free assistant is off until the **ANTHROPIC_API_KEY** secret is added and this workflow runs again. Accounts work without it."
+            fi
+            echo ""
+            if [ "$HAS_EMAIL_KEY" = "true" ] && [ -n "$EMAIL_FROM" ]; then
+              echo "Password reset emails are on, sent from \`$EMAIL_FROM\`."
+            else
+              echo "Password reset emails are off, so forgotten passwords are reset with the recovery code. To turn them on, add the **RESEND_API_KEY** secret and the **KERF_EMAIL_FROM** variable (worker/README.md, Emails), then run this workflow again."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

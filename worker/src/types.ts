@@ -46,6 +46,12 @@ export interface Env {
   PASSWORD_ROUNDS?: string;
   /** Testing only: where to send API requests instead of api.anthropic.com. */
   UPSTREAM?: string;
+  /** Secret: a Resend API key, for the emails that reset passwords. */
+  RESEND_API_KEY?: string;
+  /** Who those emails come from, at a domain verified with Resend: Kerf <accounts@example.com> */
+  EMAIL_FROM?: string;
+  /** Testing only: where to send emails instead of Resend's API. */
+  EMAIL_API?: string;
 }
 
 export interface User {

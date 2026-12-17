@@ -270,9 +270,10 @@ async function start() {
   }
   function renderSave() {
     const { state, where, message } = app.saveInfo;
-    const place = where === 'claude' ? 'your Claude account' : 'this browser';
+    const place = where === 'claude' ? 'your Claude account' : where === 'account' ? 'your Kerf account' : 'this browser';
     const [text, title] = {
       saved: ['Saved', `Saved to ${place}. Click to see all your designs.`],
+      local: ['Saved here', `${message} Click to see your designs.`],
       pending: ['Saving…', `Saving to ${place} in a moment.`],
       saving: ['Saving…', `Saving to ${place}.`],
       connecting: ['Loading…', 'Loading your designs from your Claude account.'],
@@ -379,7 +380,7 @@ async function start() {
     }
     if (app.store.doc.order.length || storage.get('kerf.seen')) return;
     // inside Claude this browser may forget; designs in the account say they have been here
-    if (__ARTIFACT__ && (await app.listDesigns().catch(() => [])).length) return;
+    if ((__ARTIFACT__ || app.designs.where === 'account') && (await app.listDesigns().catch(() => [])).length) return;
     storage.set('kerf.seen', '1');
     if (!document.querySelector('dialog[open]')) openStart(app, { firstVisit: true });
   });

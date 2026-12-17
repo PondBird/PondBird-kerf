@@ -85,7 +85,7 @@ describe('account server: website only', () => {
 
   it('says whether the assistant is set up', async () => {
     const r = await call('/config');
-    expect(await r.json()).toEqual({ model: 'claude-haiku-5-5', assistant: true });
+    expect(await r.json()).toEqual({ model: 'claude-haiku-5-5', assistant: true, email: false });
   });
 });
 
@@ -253,5 +253,131 @@ describe('account server: the Messages API on the server key', () => {
     expect(costOf('claude-haiku-5-5', { ...u, input_tokens: 50_000, output_tokens: 0 })).toBeCloseTo(0.005, 9);
     expect(costOf('claude-haiku-5-5', u)).toBeCloseTo(0.5 + 2.5, 6);
     expect(costOf('claude-unknown', { ...u, output_tokens: 0 })).toBe(4);
+  });
+});
+
+describe('account server: designs on the account', () => {
+  const put = (token: string, id: string, body: object) =>
+    call(`/designs/${id}`, { method: 'PUT', headers: { ...authed(token), 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const list = async (token: string) => ((await (await call('/designs', { headers: authed(token) })).json()) as { designs: { id: string; updated: number; deleted: boolean; name: string }[] }).designs;
+
+  it('lets the website save and list with PUT and DELETE', async () => {
+    const pre = await call('/designs/dabc123', { method: 'OPTIONS', headers: { 'Access-Control-Request-Method': 'PUT' } });
+    expect(pre.headers.get('Access-Control-Allow-Methods')).toMatch(/PUT/);
+    expect(pre.headers.get('Access-Control-Allow-Methods')).toMatch(/DELETE/);
+  });
+
+  it('keeps each account\'s designs, the latest change winning', async () => {
+    const a = await signIn('1');
+    const b = await signIn('2');
+    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 2, updated: 1000, data: 'j:{"v":1}' })).status).toBe(200);
+    expect(await list(a)).toEqual([{ id: 'dabc123', name: 'Bracket', bodies: 2, updated: 1000, deleted: false }]);
+    const got = await (await call('/designs/dabc123', { headers: authed(a) })).json() as { data: string; name: string };
+    expect(got).toMatchObject({ name: 'Bracket', data: 'j:{"v":1}' });
+    // an older copy arriving late does not overwrite it; a newer one does
+    const late = await put(a, 'dabc123', { name: 'Old', bodies: 1, updated: 900, data: 'j:{"v":0}' });
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ saved: false, updated: 1000 });
+    expect((await put(a, 'dabc123', { name: 'Bracket 2', bodies: 3, updated: 2000, data: 'j:{"v":2}' })).status).toBe(200);
+    expect((await list(a))[0]).toMatchObject({ name: 'Bracket 2', updated: 2000 });
+    // nobody else sees it
+    expect(await list(b)).toEqual([]);
+    expect((await call('/designs/dabc123', { headers: authed(b) })).status).toBe(404);
+    expect((await call('/designs', {})).status).toBe(401);
+  });
+
+  it('remembers a deletion so other devices drop their copies, until a newer save', async () => {
+    const a = await signIn();
+    await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 1000, data: 'j:{}' });
+    expect((await call('/designs/dabc123', { method: 'DELETE', headers: { ...authed(a), 'content-type': 'application/json' }, body: JSON.stringify({ updated: 3000 }) })).status).toBe(200);
+    expect(await list(a)).toEqual([{ id: 'dabc123', name: 'Bracket', bodies: 1, updated: 3000, deleted: true }]);
+    expect((await call('/designs/dabc123', { headers: authed(a) })).status).toBe(404);
+    // a device that changed it before the deletion does not bring it back; one after does
+    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 2500, data: 'j:{}' })).status).toBe(409);
+    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 4000, data: 'j:{}' })).status).toBe(200);
+    expect((await list(a))[0].deleted).toBe(false);
+  });
+
+  it('refuses designs that are too large or not designs, and deletes them with the account', async () => {
+    const a = await signUp('ada@example.com', 'correct-horse');
+    const big = await put(a.token, 'dbig0001', { name: 'Big', bodies: 1, updated: 1000, data: `z:${'A'.repeat(1_000_001)}` });
+    expect(big.status).toBe(413);
+    expect((await put(a.token, 'dbad0001', { name: 'Bad', updated: 1000, data: '{"not":"packed"}' })).status).toBe(400);
+    expect((await put(a.token, 'bad id!', { name: 'Bad', updated: 1000, data: 'j:{}' })).status).toBe(404);
+    await put(a.token, 'dabc123', { name: 'Bracket', bodies: 1, updated: 1000, data: 'j:{}' });
+    expect((await post('/account/delete', { key: keyFor('correct-horse') }, authed(a.token))).status).toBe(200);
+    expect(env.DB.raw.prepare('SELECT COUNT(*) AS n FROM designs').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('account server: forgotten passwords by email', () => {
+  const HOME = `${SITE}/PondBird-kerf/`;
+  const emailEnv = () => Object.assign(env, { RESEND_API_KEY: 're_test', EMAIL_FROM: 'Kerf <accounts@example.com>', EMAIL_API: 'https://email.test/emails' });
+  const sentLink = () => {
+    const mail = upstream.find((u) => u.url === 'https://email.test/emails');
+    return mail ? String(mail.body.text).match(/https:\S+#reset=([A-Za-z0-9_-]+)/) : null;
+  };
+
+  it('says when there is no email service, and the recovery code still works then', async () => {
+    const cfg = await (await call('/config')).json();
+    expect(cfg.email).toBe(false);
+    const r = await post('/auth/forgot', { email: 'ada@example.com', home: HOME });
+    expect(r.status).toBe(501);
+    expect((await r.json()).error.type).toBe('kerf_no_email');
+  });
+
+  it('emails a one-time link, sets a new password with it, and signs out everywhere else', async () => {
+    emailEnv();
+    expect((await (await call('/config')).json()).email).toBe(true);
+    const { token: old } = await signUp('ada@example.com', 'correct-horse', 'Ada');
+    mockFetch(() => new Response('{"id":"e1"}', { status: 200 }));
+    const r = await post('/auth/forgot', { email: 'ADA@example.com ', home: `${HOME}?signin=1#x` });
+    expect(r.status).toBe(200);
+    await Promise.all(pending);
+    const mail = upstream.find((u) => u.url === 'https://email.test/emails')!;
+    expect(mail.init.headers).toMatchObject({ authorization: 'Bearer re_test' });
+    expect(mail.body).toMatchObject({ from: 'Kerf <accounts@example.com>', to: ['ada@example.com'], subject: 'Set a new Kerf password' });
+    expect(mail.body.text).toMatch(/Hello Ada,/);
+    const link = sentLink()!;
+    expect(link[0].startsWith(`${HOME}#reset=`)).toBe(true);
+    // the link says whose account it is, then sets the password
+    const check = await post('/auth/reset/check', { token: link[1] });
+    expect(await check.json()).toEqual({ email: 'ada@example.com' });
+    const reset = await post('/auth/reset', { token: link[1], key: keyFor('new-horse-battery') });
+    expect(reset.status).toBe(200);
+    const body = await reset.json() as { token: string; user: object };
+    expect(body.user).toEqual({ name: 'Ada', email: 'ada@example.com' });
+    expect((await call('/me', { headers: authed(body.token) })).status).toBe(200);
+    expect((await call('/me', { headers: authed(old) })).status).toBe(401);
+    expect((await post('/auth/signin', { email: 'ada@example.com', key: keyFor('new-horse-battery') })).status).toBe(200);
+    expect((await post('/auth/signin', { email: 'ada@example.com', key: keyFor('correct-horse') })).status).toBe(401);
+    // it works once
+    expect((await post('/auth/reset', { token: link[1], key: keyFor('another-one-here') })).status).toBe(410);
+    expect((await post('/auth/reset/check', { token: link[1] })).status).toBe(410);
+  });
+
+  it('answers the same for an unknown email, sends nothing, and refuses other sites\' links', async () => {
+    emailEnv();
+    mockFetch(() => new Response('{}', { status: 200 }));
+    const r = await post('/auth/forgot', { email: 'nobody@example.com', home: HOME });
+    expect(r.status).toBe(200);
+    await Promise.all(pending);
+    expect(sentLink()).toBeNull();
+    await signUp('ada@example.com');
+    expect((await post('/auth/forgot', { email: 'ada@example.com', home: 'https://evil.example/' })).status).toBe(400);
+    await Promise.all(pending);
+    expect(sentLink()).toBeNull();
+  });
+
+  it('limits reset emails, and a link stops working after an hour', async () => {
+    emailEnv();
+    await signUp('ada@example.com');
+    mockFetch(() => new Response('{}', { status: 200 }));
+    for (let i = 0; i < 3; i++) expect((await post('/auth/forgot', { email: 'ada@example.com', home: HOME })).status).toBe(200);
+    expect((await post('/auth/forgot', { email: 'ada@example.com', home: HOME })).status).toBe(429);
+    await Promise.all(pending);
+    const link = [...upstream].reverse().map((u) => String(u.body?.text ?? '').match(/#reset=([A-Za-z0-9_-]+)/)).find(Boolean)!;
+    env.DB.raw.prepare('UPDATE password_resets SET expires_at = ?').run(Date.now() - 1);
+    expect((await post('/auth/reset', { token: link[1], key: keyFor('new-horse-battery') })).status).toBe(410);
   });
 });

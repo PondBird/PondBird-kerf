@@ -7,10 +7,18 @@ key. Until it is set up, the website works as before: open to anyone, assistant 
 person's own key.
 
 What it holds, per account: the email, the name if one was given, a salted hash of the
-password, a hash of the recovery code, and how much of the assistant the account used each
-day. Passwords never reach it: the browser stretches the password (PBKDF2-SHA256, 600,000
-rounds) and sends only the result. Kerf sends no emails, so a forgotten password is reset
-with the recovery code shown when the account was created.
+password, a hash of the recovery code, the account's designs, and how much of the assistant
+the account used each day. Passwords never reach it: the browser stretches the password
+(PBKDF2-SHA256, 600,000 rounds) and sends only the result.
+
+Designs are saved to the account as people work, so they open on any device signed in to
+it. Each browser keeps a copy too, so Kerf keeps working offline and sends the changes
+when it is back online; when two devices change the same design, the later change wins.
+An account can hold up to 1,000 designs and 50 MB.
+
+A forgotten password is reset with an emailed link once emails are set up (see Emails
+below). Until then Kerf sends no emails, and people reset it with the recovery code shown
+when they created the account.
 
 ## Costs
 
@@ -44,6 +52,31 @@ with the recovery code shown when the account was created.
    for an account.
 
 Changes to `worker/` redeploy the server by themselves after that.
+
+## Emails (optional): reset a forgotten password with a link
+
+Without this, people reset a forgotten password with the recovery code they saved when
+they signed up. With it, Forgot your password? emails them a link instead, and new
+accounts are not shown a recovery code. Kerf sends no other emails.
+
+You need a domain of your own to send from (Resend does not allow sending from Gmail,
+Outlook and the like), and a free [Resend](https://resend.com) account.
+
+1. **Add your domain to Resend.** Sign up, open **Domains**, **Add Domain**, and enter
+   your domain (or a subdomain such as `mail.your-domain.com`). Add the DNS records Resend
+   shows at the company that runs your domain's DNS, then wait until Resend shows the domain
+   as verified (usually minutes).
+2. **Create a Resend API key.** Open **API Keys**, **Create API Key**, choose **Sending
+   access** for that domain, and copy the key.
+3. **Tell GitHub.** In **Settings**, **Secrets and variables**, **Actions**:
+   - on the **Secrets** tab, add `RESEND_API_KEY` with the key from step 2;
+   - on the **Variables** tab, add `KERF_EMAIL_FROM` with the sender, for example
+     `Kerf <no-reply@your-domain.com>` (the address must be on the verified domain).
+4. **Redeploy.** Run **Deploy account server** from the **Actions** tab. Its summary says
+   "Password reset emails are on". The website needs no redeploy: it asks the server.
+
+The link in the email opens the Kerf home page, works for an hour, and works once. Each
+account can ask for 3 emails an hour, and each internet address for 10.
 
 ## Running it
 

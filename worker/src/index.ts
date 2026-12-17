@@ -4,7 +4,9 @@
  * API key, up to a daily allowance. Runs as a Cloudflare Worker with a D1
  * database. Setup: worker/README.md.
  */
-import { changePassword, deleteAccount, publicUser, recover, signIn, signUp } from './account';
+import { changePassword, checkReset, deleteAccount, forgotPassword, publicUser, recover, resetPassword, signIn, signUp } from './account';
+import { deleteDesign, getDesign, listDesigns, putDesign, validDesignId } from './designs';
+import { emailOn } from './email';
 import { daySpend, endSession, sessionUser, tidy, touchUser, userSpend } from './db';
 import { proxyMessages, usageInfo } from './proxy';
 import type { Env, ExecutionContext } from './types';
@@ -32,11 +34,14 @@ export default {
     if (path === '/') return new Response('Kerf assistant server. Sign in from the Kerf website.', { headers: { 'content-type': 'text/plain' } });
 
     if (path === '/config' && req.method === 'GET') {
-      return json({ model: limits(env).model, assistant: !!env.ANTHROPIC_API_KEY }, 200, cors);
+      return json({ model: limits(env).model, assistant: !!env.ANTHROPIC_API_KEY, email: emailOn(env) }, 200, cors);
     }
     if (req.method === 'POST' && path === '/auth/signup') return signUp(req, env, cors);
     if (req.method === 'POST' && path === '/auth/signin') return signIn(req, env, cors);
     if (req.method === 'POST' && path === '/auth/recover') return recover(req, env, cors);
+    if (req.method === 'POST' && path === '/auth/forgot') return forgotPassword(req, env, ctx, cors);
+    if (req.method === 'POST' && path === '/auth/reset/check') return checkReset(req, env, cors);
+    if (req.method === 'POST' && path === '/auth/reset') return resetPassword(req, env, cors);
 
     const session = await sessionUser(env.DB, bearer(req));
     if (!session) return apiError(401, 'kerf_signin', 'Your Kerf sign-in has ended. Sign in again.', cors);
@@ -59,6 +64,14 @@ export default {
     }
     if (path === '/account/password' && req.method === 'POST') return changePassword(req, env, user, hash, cors);
     if (path === '/account/delete' && req.method === 'POST') return deleteAccount(req, env, user, cors);
+    if (path === '/designs' && req.method === 'GET') return listDesigns(env, user, cors);
+    if (path.startsWith('/designs/')) {
+      const id = decodeURIComponent(path.slice('/designs/'.length));
+      if (!validDesignId(id)) return apiError(404, 'not_found_error', 'Not found.', cors);
+      if (req.method === 'GET') return getDesign(env, user, id, cors);
+      if (req.method === 'PUT') return putDesign(req, env, user, id, cors);
+      if (req.method === 'DELETE') return deleteDesign(req, env, user, id, cors);
+    }
     if (path === '/v1/messages' && req.method === 'POST') {
       return proxyMessages(req, env, ctx, user, cors, url.search);
     }

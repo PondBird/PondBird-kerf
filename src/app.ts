@@ -21,6 +21,8 @@ import { createBackend } from '@backend';
 import type { AssistantBackend } from './ai/types';
 import { getUserSpace, saveToViewer } from './claude';
 import { BrowserDesigns, ClaudeDesigns, newDesignId, type DesignMeta, type DesignStore } from './designs';
+import { ACCOUNTS, account, onAccountChange } from './account';
+import { AccountDesigns, accountPrefix, claimBrowserDesigns } from './account-designs';
 import { loadSettings, saveSettings, type Settings } from './settings';
 import { describeFace, toFaceRef, type PlanarFace } from './sim/faces';
 import { DEFAULT_SIM, runSimulation, simSetup, simStamp, SimError, type SimResult } from './sim/run';
@@ -65,10 +67,11 @@ interface SimState {
 
 /** How the open design is kept, for the indicator in the top bar. */
 export interface SaveInfo {
-  state: 'saved' | 'saving' | 'pending' | 'failed' | 'off' | 'connecting';
-  /** Where designs are kept: this browser, or the viewer's Claude account. */
-  where: 'browser' | 'claude';
-  /** What went wrong, for 'failed' and 'off'. */
+  /** 'local': saved in this browser, not yet on the Kerf account (offline, signed out). */
+  state: 'saved' | 'saving' | 'pending' | 'failed' | 'off' | 'connecting' | 'local';
+  /** Where designs are kept: this browser, the Kerf account, or the viewer's Claude account. */
+  where: 'browser' | 'account' | 'claude';
+  /** What went wrong, for 'failed', 'off' and 'local'. */
   message: string;
 }
 
@@ -120,9 +123,10 @@ export class App {
   costOpen = storage.get('kerf.cost') === 'open';
   private costMemo: { doc: Doc; q: number; dfm: boolean; evaluated: EvalResult | null; report: CostReport } | null = null;
   private listeners = new Set<() => void>();
-  /** Where designs are saved: this browser, or (inside Claude) the viewer's Claude account. */
+  /** Where designs are saved: this browser, the Kerf account, or (inside Claude) the viewer's Claude account. */
   designs: DesignStore;
-  private local = new BrowserDesigns();
+  /** This browser's copies: of the Kerf account's designs when signed in, else this browser's own. */
+  private local: BrowserDesigns;
   /** The open design's id in the list. */
   designId: string;
   saveInfo: SaveInfo;
@@ -136,7 +140,18 @@ export class App {
   ready: Promise<void> = Promise.resolve();
 
   constructor() {
-    this.designs = this.local;
+    const signedIn = ACCOUNTS && !__ARTIFACT__ ? account() : null;
+    if (signedIn) {
+      // the account's designs, with copies here so the page opens at once and works offline
+      this.local = new BrowserDesigns(accountPrefix(signedIn.email));
+      const store = new AccountDesigns(this.local, undefined, claimBrowserDesigns(this.local, signedIn.email));
+      store.onProblem = (problem) => this.setSave(problem ? 'local' : 'saved', problem ?? '');
+      this.designs = store;
+      onAccountChange(() => { if (!account()) store.leave(); });
+    } else {
+      this.local = new BrowserDesigns();
+      this.designs = this.local;
+    }
     // inside Claude the list comes from the viewer's account, once it answers
     const last = __ARTIFACT__ ? null : this.local.current();
     const doc = last ? this.local.loadNow(last) : null;
@@ -146,11 +161,14 @@ export class App {
     this.savedDoc = this.store.doc;
     this.saveInfo = {
       state: __ARTIFACT__ ? 'connecting' : this.local.works ? 'saved' : 'off',
-      where: 'browser',
+      where: __ARTIFACT__ ? 'browser' : this.designs.where,
       message: this.local.works ? '' : 'This browser is not letting Kerf store anything (private browsing, or storage switched off), so designs are lost when the page closes. Use File, Save to file to keep a copy.',
     };
     if (!__ARTIFACT__) this.local.watch((id) => this.changedElsewhere(id));
-    window.addEventListener('pagehide', () => void this.flushSave());
+    window.addEventListener('pagehide', () => {
+      void this.flushSave();
+      if (this.designs instanceof AccountDesigns) this.designs.flush();
+    });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this.flushSave(); });
     this.assistant = createBackend(
       {
@@ -203,6 +221,7 @@ export class App {
     this.viewport.fitAll();
     this.scheduleDfm();
     if (__ARTIFACT__) this.ready = this.connectAccount();
+    else if (this.designs instanceof AccountDesigns) this.ready = this.connectKerfAccount(this.designs);
   }
 
   onChange(fn: () => void) {
@@ -262,14 +281,16 @@ export class App {
     const doc = this.store.doc;
     const id = this.designId;
     const store = this.designs;
-    if (store === this.local) {
-      // synchronous, so it finishes even while the page is closing
+    if (store === this.local || store instanceof AccountDesigns) {
+      // synchronous, so it finishes even while the page is closing; the account gets it a moment later
       try {
-        this.local.saveNow(id, doc);
+        if (store instanceof AccountDesigns) store.saveNow(id, doc);
+        else this.local.saveNow(id, doc);
         this.local.setCurrent(id);
         this.savedDoc = doc;
         this.listed = true;
-        this.setSave('saved');
+        const problem = store instanceof AccountDesigns ? store.problem : null;
+        this.setSave(problem ? 'local' : 'saved', problem ?? '');
       } catch (e) {
         this.setSave('failed', e instanceof Error ? e.message : String(e));
       }
@@ -339,6 +360,31 @@ export class App {
     this.scheduleSave();
   }
 
+  /**
+   * On the website with Kerf accounts: brings this browser and the account into step. On a
+   * new device, or with nothing open, it opens the latest design from the account; if the
+   * open design changed on another device, it shows that version.
+   */
+  private async connectKerfAccount(store: AccountDesigns): Promise<void> {
+    const before = this.store.doc;
+    const list = await store.list();
+    if (this.store.doc === before && !this.listed && !before.order.length) {
+      const want = list[0];
+      const doc = want ? await store.load(want.id).catch(() => null) : null;
+      if (doc && this.store.doc === before) {
+        this.designId = want!.id;
+        this.listed = true;
+        this.savedDoc = doc;
+        this.loadDoc(doc);
+      }
+    } else if (store.newerThere(this.designId)) {
+      await this.changedElsewhere(this.designId);
+    }
+    store.setCurrent(this.designId);
+    store.watch((id) => this.changedElsewhere(id));
+    this.emit();
+  }
+
   /** Another tab or device saved a design. If it is the open one and nothing here is waiting to be saved, show their version. */
   private async changedElsewhere(id: string) {
     if (id !== this.designId || this.store.doc !== this.savedDoc) return;
@@ -349,7 +395,7 @@ export class App {
     this.resetResults();
     this.store.load(doc);
     this.store.select(keep);
-    toast('This design was changed in another window, so it now shows those changes.');
+    toast('This design was changed in another window or on another device, so it now shows those changes.');
   }
 
   listDesigns(): Promise<DesignMeta[]> {

@@ -1,9 +1,11 @@
 /**
  * Where designs are kept: a list of them, each saved as you work. On the
- * website they stay in this browser. Inside Claude each viewer's designs are
- * saved to their own private space on the artifact, so their Claude account
- * is their Kerf account: the designs follow them to any device, and nobody
- * else (the artifact's owner included) can read them.
+ * website with Kerf accounts they are saved to the account (account-designs.ts),
+ * with a copy in this browser; without accounts they stay in this browser.
+ * Inside Claude each viewer's designs are saved to their own private space on
+ * the artifact, so their Claude account is their Kerf account: the designs
+ * follow them to any device, and nobody else (the artifact's owner included)
+ * can read them.
  */
 import type { Doc } from './core/types';
 import { storage } from './storage';
@@ -17,8 +19,8 @@ export interface DesignMeta {
 }
 
 export interface DesignStore {
-  /** 'browser': this browser only. 'claude': the viewer's Claude account. */
-  readonly where: 'browser' | 'claude';
+  /** 'browser': this browser only. 'account': the Kerf account. 'claude': the viewer's Claude account. */
+  readonly where: 'browser' | 'account' | 'claude';
   list(): Promise<DesignMeta[]>;
   load(id: string): Promise<Doc | null>;
   /** Rejects with a message a person can act on when it cannot be saved. */
@@ -41,24 +43,33 @@ export function isDoc(doc: unknown): doc is Doc {
   return !!d && d.version === 1 && typeof d.nodes === 'object' && !!d.nodes && Array.isArray(d.order);
 }
 
-const metaOf = (id: string, doc: Doc): DesignMeta => ({ id, name: doc.name, updated: Date.now(), bodies: doc.order.length });
+export const metaOf = (id: string, doc: Doc, updated = Date.now()): DesignMeta => ({ id, name: doc.name, updated, bodies: doc.order.length });
 
 // ---------------------------------------------------------------- this browser
 
-const INDEX = 'kerf.designs';
-const CURRENT = 'kerf.current';
 const OLD_AUTOSAVE = 'kerf.autosave';
-const key = (id: string) => `kerf.design.${id}`;
 
+/**
+ * Designs in this browser's storage, under a prefix: 'kerf' for the designs of this
+ * browser, or one per Kerf account for that account's copies (see account-designs.ts).
+ */
 export class BrowserDesigns implements DesignStore {
   readonly where = 'browser' as const;
   /** False when the browser will not store anything (private browsing, storage switched off). */
   readonly works: boolean;
+  private readonly INDEX: string;
+  private readonly CURRENT: string;
 
-  constructor() {
+  constructor(readonly prefix = 'kerf') {
+    this.INDEX = `${prefix}.designs`;
+    this.CURRENT = `${prefix}.current`;
     this.works = storage.set('kerf.probe', '1');
     storage.remove('kerf.probe');
-    this.migrate();
+    if (prefix === 'kerf') this.migrate();
+  }
+
+  private key(id: string) {
+    return `${this.prefix}.design.${id}`;
   }
 
   /** Earlier versions kept one design, overwritten by each new one; it becomes the first in the list. */
@@ -69,9 +80,9 @@ export class BrowserDesigns implements DesignStore {
       const doc = JSON.parse(old);
       if (isDoc(doc) && doc.order.length) {
         const id = newDesignId();
-        if (storage.set(key(id), old)) {
+        if (storage.set(this.key(id), old)) {
           this.writeIndex([metaOf(id, doc), ...this.readIndex()]);
-          storage.set(CURRENT, id);
+          storage.set(this.CURRENT, id);
         } else return;
       }
     } catch {
@@ -82,7 +93,7 @@ export class BrowserDesigns implements DesignStore {
 
   private readIndex(): DesignMeta[] {
     try {
-      const list = JSON.parse(storage.get(INDEX) ?? '[]');
+      const list = JSON.parse(storage.get(this.INDEX) ?? '[]');
       return Array.isArray(list) ? list.filter((m) => m && typeof m.id === 'string') : [];
     } catch {
       return [];
@@ -90,13 +101,28 @@ export class BrowserDesigns implements DesignStore {
   }
 
   private writeIndex(list: DesignMeta[]): boolean {
-    return storage.set(INDEX, JSON.stringify(list));
+    return storage.set(this.INDEX, JSON.stringify(list));
+  }
+
+  /** The designs kept here, newest first. */
+  readList(): DesignMeta[] {
+    return this.readIndex().sort((a, b) => b.updated - a.updated);
+  }
+
+  /** This browser's entry for a design, if it has one. */
+  meta(id: string): DesignMeta | null {
+    return this.readIndex().find((m) => m.id === id) ?? null;
+  }
+
+  /** The design as stored here, as JSON. */
+  raw(id: string): string | null {
+    return storage.get(this.key(id));
   }
 
   /** Synchronous, so the page opens straight onto the last design. */
   loadNow(id: string): Doc | null {
     try {
-      const doc = JSON.parse(storage.get(key(id)) ?? 'null');
+      const doc = JSON.parse(storage.get(this.key(id)) ?? 'null');
       return isDoc(doc) ? doc : null;
     } catch {
       return null;
@@ -111,13 +137,22 @@ export class BrowserDesigns implements DesignStore {
     return this.loadNow(id);
   }
 
-  /** Synchronous, so it can run while the page is closing. */
-  saveNow(id: string, doc: Doc) {
-    if (!storage.set(key(id), JSON.stringify(doc))) {
+  /** Synchronous, so it can run while the page is closing. `updated` is when it changed: now, or a copy's own time. */
+  saveNow(id: string, doc: Doc, updated = Date.now()) {
+    this.saveRaw(metaOf(id, doc, updated), JSON.stringify(doc));
+  }
+
+  saveRaw(meta: DesignMeta, json: string) {
+    if (!storage.set(this.key(meta.id), json)) {
       throw new Error('This browser would not store the design (its storage is full or switched off). Use File, Save to file to keep a copy.');
     }
-    const list = this.readIndex().filter((m) => m.id !== id);
-    this.writeIndex([metaOf(id, doc), ...list]);
+    const list = this.readIndex().filter((m) => m.id !== meta.id);
+    this.writeIndex([meta, ...list]);
+  }
+
+  removeNow(id: string) {
+    storage.remove(this.key(id));
+    this.writeIndex(this.readIndex().filter((m) => m.id !== id));
   }
 
   async save(id: string, doc: Doc) {
@@ -125,22 +160,29 @@ export class BrowserDesigns implements DesignStore {
   }
 
   async remove(id: string) {
-    storage.remove(key(id));
-    this.writeIndex(this.readIndex().filter((m) => m.id !== id));
+    this.removeNow(id);
   }
 
   current() {
-    const id = storage.get(CURRENT);
-    return id && storage.get(key(id)) ? id : this.readIndex().sort((a, b) => b.updated - a.updated)[0]?.id ?? null;
+    const id = storage.get(this.CURRENT);
+    return id && storage.get(this.key(id)) ? id : this.readIndex().sort((a, b) => b.updated - a.updated)[0]?.id ?? null;
   }
 
   setCurrent(id: string) {
-    storage.set(CURRENT, id);
+    storage.set(this.CURRENT, id);
+  }
+
+  /** Removes every design kept under this prefix. */
+  clear() {
+    for (const m of this.readIndex()) storage.remove(this.key(m.id));
+    storage.remove(this.INDEX);
+    storage.remove(this.CURRENT);
   }
 
   watch(fn: (id: string) => void) {
+    const start = `${this.prefix}.design.`;
     window.addEventListener('storage', (e) => {
-      if (e.key?.startsWith('kerf.design.')) fn(e.key.slice('kerf.design.'.length));
+      if (e.key?.startsWith(start)) fn(e.key.slice(start.length));
     });
   }
 }
@@ -165,7 +207,7 @@ export interface Db {
 /** A document body may be 256 KiB; designs are stored gzipped, which shrinks them several times. */
 const MAX_BYTES = 250 * 1024;
 
-async function pack(text: string): Promise<string> {
+export async function pack(text: string): Promise<string> {
   if (typeof CompressionStream === 'undefined') return `j:${text}`;
   const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
   const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
@@ -174,7 +216,7 @@ async function pack(text: string): Promise<string> {
   return `z:${btoa(bin)}`;
 }
 
-async function unpack(s: string): Promise<string> {
+export async function unpack(s: string): Promise<string> {
   if (s.startsWith('j:')) return s.slice(2);
   const bin = atob(s.slice(2));
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
@@ -256,11 +298,11 @@ export class ClaudeDesigns implements DesignStore {
   }
 
   current() {
-    return storage.get(CURRENT);
+    return storage.get('kerf.current');
   }
 
   setCurrent(id: string) {
-    storage.set(CURRENT, id);
+    storage.set('kerf.current', id);
     this.follow(id);
   }
 

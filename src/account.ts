@@ -93,25 +93,41 @@ export async function stretch(email: string, password: string, rounds = PASSWORD
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function api<T>(path: string, body?: object, auth = false): Promise<T> {
+async function api<T>(path: string, body?: object, auth = false, opts: { method?: string; keepalive?: boolean; ok?: number[] } = {}): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${SERVER}${path}`, {
-      method: body ? 'POST' : 'GET',
+      method: opts.method ?? (body ? 'POST' : 'GET'),
       headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(auth ? { authorization: `Bearer ${token}` } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       cache: 'no-store',
+      keepalive: opts.keepalive,
     });
   } catch {
     throw new AccountError('Could not reach Kerf. Check your connection and try again.', 'network');
   }
   const data = await res.json().catch(() => null) as { error?: { type?: string; message?: string } } | null;
-  if (!res.ok) {
+  if (!res.ok && !opts.ok?.includes(res.status)) {
     const code = data?.error?.type ?? 'error';
     if (auth && res.status === 401 && code === 'kerf_signin') forget();
     throw new AccountError(data?.error?.message ?? `Kerf's server answered ${res.status}. Try again in a moment.`, code, res.status);
   }
   return data as T;
+}
+
+/** A request to Kerf's server as the signed-in account (designs). `ok` lists statuses that are answers, not errors. */
+export function accountRequest<T>(method: 'GET' | 'PUT' | 'DELETE', path: string, body?: object, opts: { keepalive?: boolean; ok?: number[] } = {}): Promise<T> {
+  return api<T>(path, body, true, { ...opts, method });
+}
+
+interface Config { model: string; assistant: boolean; email?: boolean }
+let config: Promise<Config | null> | null = null;
+
+/** What the server offers: the free assistant, and emails to reset a password. Asked once a visit. */
+export function serverConfig(): Promise<Config | null> {
+  if (!ACCOUNTS) return Promise.resolve(null);
+  config ??= api<Config>('/config').catch(() => { config = null; return null; });
+  return config;
 }
 
 interface Signed { token: string; user: Account; recoveryCode?: string }
@@ -136,6 +152,26 @@ export async function recover(email: string, recoveryCode: string, password: str
   remember(r.token, r.user);
   void refresh();
   return r.recoveryCode!;
+}
+
+/**
+ * Emails a link to set a new password, to the address given if it has an account. `home`
+ * is the home page the link opens. Throws kerf_no_email when the server sends no emails.
+ */
+export async function forgotPassword(email: string, home: string): Promise<void> {
+  await api('/auth/forgot', { email: normalEmail(email), home });
+}
+
+/** The email of the account an emailed link is for; throws kerf_link_expired when it no longer works. */
+export async function resetLinkEmail(resetToken: string): Promise<string> {
+  return (await api<{ email: string }>('/auth/reset/check', { token: resetToken })).email;
+}
+
+/** Sets a new password with an emailed link, and signs in. */
+export async function resetPassword(resetToken: string, email: string, password: string): Promise<void> {
+  const r = await api<Signed>('/auth/reset', { token: resetToken, key: await stretch(email, password) });
+  remember(r.token, r.user);
+  void refresh();
 }
 
 export async function changePassword(currentPassword: string, password: string): Promise<void> {
@@ -164,15 +200,16 @@ export async function signOut(): Promise<void> {
 export async function refresh(): Promise<'ok' | 'signed-out' | 'offline'> {
   if (!ACCOUNTS || !token) return 'signed-out';
   try {
-    const [me, config] = await Promise.all([
+    const [me, cfg] = await Promise.all([
       api<{ user: Account; usage: Usage; model: string }>('/me', undefined, true),
-      api<{ model: string; assistant: boolean }>('/config'),
+      api<Config>('/config'),
     ]);
+    config = Promise.resolve(cfg);
     current = me.user;
     storage.set(ACCOUNT_KEY, JSON.stringify(me.user));
     today = me.usage;
-    model = config.model || model;
-    assistantOn = config.assistant;
+    model = cfg.model || model;
+    assistantOn = cfg.assistant;
     changed();
     return 'ok';
   } catch (e) {

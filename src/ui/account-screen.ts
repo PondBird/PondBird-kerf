@@ -131,7 +131,7 @@ function passwordDialog(opts: {
 
 export function openChangePassword() {
   passwordDialog({
-    title: 'Change password', text: 'Other devices signed in to this account are signed out. Your recovery code stays the same.',
+    title: 'Change password', text: 'Other devices signed in to this account are signed out. A recovery code you saved still works.',
     confirm: 'Change password', working: 'Changing…', fields: ['current', 'new'],
     run: async ({ current, next }) => { await changePassword(current, next); toast('Password changed.'); },
   });
@@ -140,7 +140,7 @@ export function openChangePassword() {
 export function openDeleteAccount() {
   passwordDialog({
     title: 'Delete your Kerf account?',
-    text: 'Your account is deleted and signed out everywhere, and cannot be brought back. Designs saved in this browser are not deleted. To use Kerf again you would create a new account.',
+    text: 'Your account and the designs saved to it are deleted, you are signed out everywhere, and none of it can be brought back. To keep a design, open it and use File, Save to file first. To use Kerf again you would create a new account.',
     confirm: 'Delete account', working: 'Deleting…', danger: true, fields: ['current'],
     run: async ({ current }) => {
       leaving = true;
