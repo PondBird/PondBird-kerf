@@ -13,7 +13,7 @@ migrations_dir = "migrations"
 # Limits and settings. Change them here and push; the server redeploys.
 # Secrets (the Anthropic API key, SESSION_SECRET) are not here: see README.md.
 [vars]
-ALLOWED_ORIGINS = "https://pondbird.github.io,http://localhost:5173,http://localhost:4173"
+ALLOWED_ORIGINS = "https://kerfcreate.com,https://www.kerfcreate.com,https://pondbird.github.io,http://localhost:5173,http://localhost:4173"
 MODEL = "claude-haiku-5-5"
 # each account's allowance per UTC day, in US dollars of API use (about 15 to 25 replies on Haiku 5.5)
 USER_DAILY_USD = "0.25"

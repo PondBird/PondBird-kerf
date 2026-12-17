@@ -2,13 +2,15 @@
 
 Parametric 3D design and stress simulation for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
 
-**Use it online:** https://pondbird.github.io/PondBird-kerf/ (home page) or go straight to the app at https://pondbird.github.io/PondBird-kerf/app/
+**Use it online:** https://kerfcreate.com (home page) or go straight to the app at https://kerfcreate.com/app/ . Until the domain is set up, the site is at https://pondbird.github.io/PondBird-kerf/ , which then sends visitors to the domain.
 
 ## Website
 
 The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket`, `gear-drive` and `gear-pair`.
 
 It is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds both pages and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
+
+**Your own domain.** The deploy workflow serves the site at the domain in its `SITE_DOMAIN` setting (`kerfcreate.com`) as soon as that domain's DNS points at GitHub Pages, and GitHub then sends the github.io address there. In the domain's DNS (for a Cloudflare domain: the domain, DNS, Records), add four `A` records for the domain itself (name `@`) with the values `185.199.108.153`, `185.199.109.153`, `185.199.110.153` and `185.199.111.153`, and a `CNAME` record named `www` with the value `pondbird.github.io`, all set to DNS only (grey cloud) rather than proxied. Then run **Deploy website**. Once GitHub has made the certificate (Settings → Pages shows it), tick **Enforce HTTPS** there. The account server must allow the domain too: it is in `ALLOWED_ORIGINS` in `worker/wrangler.toml`. Browsers keep sign-ins and saved keys per address, so people sign in again on the new one; designs saved to accounts come back with the sign-in.
 
 The home page pictures in `src/home/img/` are real screenshots of the app.
 
