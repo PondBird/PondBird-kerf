@@ -287,7 +287,7 @@ export interface PhysicsBodySetting {
 export interface PhysicsSettings {
   /** Down along -Z, m/s²: 9.81 on Earth, 0 in space. */
   gravity: number;
-  /** A floor under the lowest part. */
+  /** The ground grid is a floor: parts land on it, and loose ones drawn below it start on it. */
   floor: boolean;
   /** By top-level body id. */
   bodies: Record<string, PhysicsBodySetting>;

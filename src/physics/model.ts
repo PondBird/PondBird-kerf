@@ -94,6 +94,8 @@ export interface PhysBody {
   gears: boolean;
   /** From the design's pose to where the physics starts (gears turned so their teeth sit in gaps). */
   start: Matrix4;
+  /** mm to raise it at the start: a loose assembly drawn partly below the grid starts standing on it. */
+  lift?: number;
 }
 
 export interface PhysJoint {
@@ -144,7 +146,7 @@ export interface PhysicsModel {
   joints: PhysJoint[];
   motors: PhysMotor[];
   gears: PhysGear[];
-  /** Height of the floor's top, or null for no floor. */
+  /** Height of the floor's top (the grid, 0), or null for no floor. */
   floor: number | null;
   /** The design's size, mm (the diagonal of its bounding box). */
   size: number;
@@ -533,6 +535,42 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     }
     for (const b of bodies) if (b.spin) maxOmega = Math.max(maxOmega, Math.abs(b.spin.omega));
 
+    // ---------------------------------------------------------------- the grid is the floor
+    // A loose assembly drawn partly below the grid starts standing on it, all its parts raised together
+    // (the floor would only push it up slowly). Anything held fixed stays where it is drawn.
+    const floor = settings.floor ? 0 : null;
+    if (floor !== null) {
+      const link = bodies.map((_, i) => i);
+      const top = (i: number): number => (link[i] === i ? i : (link[i] = top(link[i])));
+      const tie = (a: number, b: number) => { if (a >= 0 && b >= 0) link[top(a)] = top(b); };
+      for (const j of joints) tie(j.a, j.b);
+      for (const m of motors) tie(m.rotor, m.housing);
+      for (const g of gears) { tie(g.a, g.b); tie(g.a, g.supportA); tie(g.b, g.supportB); }
+      const lowest = new Map<number, number>(), held = new Set<number>();
+      bodies.forEach((b, i) => {
+        const r = top(i);
+        if (b.fixed) held.add(r);
+        let lo = lowest.get(r) ?? Infinity;
+        for (const piece of b.pieces) {
+          const P = piece.mesh.positions;
+          for (let k = 2; k < P.length; k += 3) if (P[k] < lo) lo = P[k];
+        }
+        lowest.set(r, lo);
+      });
+      const sunk = new Map<number, string[]>();
+      bodies.forEach((b, i) => {
+        const r = top(i), lo = lowest.get(r)!;
+        if (held.has(r) || !(lo < floor - 0.01)) return;
+        b.lift = floor - lo;
+        if (!sunk.has(r)) sunk.set(r, []);
+        sunk.get(r)!.push(b.name);
+      });
+      for (const names of sunk.values()) {
+        const what = names.length > 2 ? `${names[0]} and the parts joined to it` : names.join(' and ');
+        notes.push(`${what} ${names.length > 1 ? 'are' : 'is'} drawn below the grid, so ${names.length > 1 ? 'they start' : 'it starts'} standing on it.`);
+      }
+    }
+
     // motors have a spinning armature inside: without it a bare shaft would spin up in an instant
     for (const m of motors) {
       const body = bodies[m.rotor];
@@ -550,7 +588,6 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       hi.max(new Vector3(...b.max));
     }
     const size = Number.isFinite(lo) ? hi.clone().sub(all).length() : 100;
-    const floor = settings.floor && Number.isFinite(lo) ? lo : null;
     const gravity = Math.max(0, settings.gravity);
     if (gravity > 0 && !bodies.some((b) => b.fixed) && floor === null) notes.push('Nothing holds the design and there is no floor, so it falls. Turn the floor on, or select a part and choose Fixed in place.');
     for (const t of mech.trains) if (t.jammed) notes.push(t.jammed);

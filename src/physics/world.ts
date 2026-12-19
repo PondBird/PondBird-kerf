@@ -133,14 +133,23 @@ export class PhysicsWorld {
     };
     model.bodies.forEach((b) => this.segs.push(this.addBody(b)));
     if (model.floor !== null) {
+      // a slab with its top on the grid, as deep as it is wide, so anything below the grid is inside it and pushed up
       const S = Math.max(2000, model.size * 20);
-      const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(0, 0, model.floor - 10));
-      this.world.createCollider(R.ColliderDesc.cuboid(S, S, 10).setFriction(0.6).setRestitution(0.3), floor);
+      const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(0, 0, model.floor - S));
+      this.world.createCollider(R.ColliderDesc.cuboid(S, S, S).setFriction(0.6).setRestitution(0.3), floor);
     }
     for (const j of model.joints) this.addJoint(j);
     this.addMotors();
     this.addGears();
     this.addSoftSprings();
+    // assemblies drawn partly below the grid start standing on it: every part of one raised together, so joints still line up
+    model.bodies.forEach((b, i) => {
+      if (!b.lift) return;
+      for (const seg of this.segs[i]) {
+        const t = seg.rb.translation();
+        seg.rb.setTranslation({ x: t.x, y: t.y, z: t.z + b.lift }, true);
+      }
+    });
   }
 
   // ---------------------------------------------------------------- building

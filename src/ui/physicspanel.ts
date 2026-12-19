@@ -61,7 +61,7 @@ export function createPhysicsPanel(app: App) {
     const sel = h('select', { id: 'ph-speed', onchange: () => app.setPhysicsSpeed(Number(sel.value)) },
       SPEEDS.map(([name, v]) => h('option', { value: String(v), selected: Math.abs(v - speed) < 1e-9 }, name)));
     return [
-      h('label', { class: 'check' }, floor, 'Floor under the design'),
+      h('label', { class: 'check', title: 'Parts land on the grid. Parts drawn below it start standing on it.' }, floor, 'The grid is the floor'),
       h('div', { class: 'field' }, h('label', { for: 'ph-speed' }, 'Show it at'), sel),
     ];
   }

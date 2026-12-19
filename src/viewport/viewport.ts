@@ -386,7 +386,9 @@ export class Viewport {
     const box = this.sceneBounds();
     const size = box.isEmpty() ? 200 : Math.max(200, box.getSize(new Vector3()).length() * 3);
     const c = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
-    const z = box.isEmpty() ? 0 : Math.min(0, box.min.z);
+    // in Physics with a floor, parts stand on the grid: shadows fall there
+    const floor = this.physicsMode ? this.physicsView?.world?.model.floor : null;
+    const z = floor !== null && floor !== undefined ? floor : box.isEmpty() ? 0 : Math.min(0, box.min.z);
     this.ground.scale.set(size, size, 1);
     this.ground.position.set(c.x, c.y, z - 0.02);
     const s = this.sun.shadow.camera as OrthographicCamera;
@@ -1338,6 +1340,7 @@ export class Viewport {
     }
     this.physicsMode = on;
     if (!on) this.physicsView?.clear();
+    this.updateGround();
     this.refreshSelection();
   }
 
@@ -1352,6 +1355,8 @@ export class Viewport {
       this.scene.add(this.physicsView.root);
     }
     this.physicsView.show(model, world);
+    this.updateGround();
+    this.invalidate();
   }
 
   /** Pauses or plays, and sets slow motion. */

@@ -67,7 +67,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 
 **Physics**
 - Real-world physics for the whole design, run live in the browser on the Rapier engine. Parts fall, slide, roll, bounce, spin and knock into each other, each with its own material's weight, friction and bounciness, and the mass and inertia of its exact shape.
-- Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. A floor under the design, or none. Slow motion down to 40× slower.
+- Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. The grid is the floor: parts drawn up in the air fall onto it, and loose parts drawn below it start standing on it. You can turn the floor off. Slow motion down to 40× slower.
 - Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
 - Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
 - Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. The conveyor belt component carries what sits on it at the belt speed you set.

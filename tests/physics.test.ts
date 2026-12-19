@@ -116,6 +116,24 @@ describe('gravity', () => {
     expect(rubber).toBeGreaterThan(steel + 5);
     expect(rubber).toBeLessThan(100);
   });
+
+  it('uses the grid as the floor: parts drawn in the air fall to it, parts drawn below it start on it', () => {
+    const doc = createDoc();
+    // nothing else under it: it still falls all the way to the grid, not onto a floor at its own height
+    const high = addPart(doc, { shape: 'sphere', name: 'High ball', params: { diameter: 20 }, position: [0, 0, 100] });
+    const sunk = addPart(doc, { shape: 'box', name: 'Sunk box', params: { width: 40, depth: 40, height: 20 }, position: [100, 0, -60] });
+    const held = addPart(doc, { shape: 'box', name: 'Held box', params: { width: 20, depth: 20, height: 20 }, position: [-100, 0, -30] });
+    physics(doc, { bodies: { [held]: { hold: 'fixed' } } });
+    const { model, world } = simulate(doc, 0.6);
+    expect(model.floor).toBe(0);
+    const at = (id: string, p: Vector3) => now(world, model.bodies.findIndex((b) => b.bodies.includes(id)), p);
+    expect(at(high, new Vector3(0, 0, 100)).z).toBeCloseTo(10, 0);
+    // lifted at the start rather than pushed up slowly through the floor
+    expect(at(sunk, new Vector3(100, 0, -60)).z).toBeCloseTo(10, 0);
+    expect(model.notes.some((n) => n.startsWith('Sunk box is drawn below the grid'))).toBe(true);
+    // a part held in place stays where it is drawn
+    expect(at(held, new Vector3(-100, 0, -30)).z).toBeCloseTo(-30, 3);
+  });
 });
 
 describe('spinning', () => {
@@ -174,6 +192,29 @@ describe('motors and gears', () => {
     const corner = now(world, base, new Vector3(55, 30, 0));
     expect(Math.abs(corner.z)).toBeLessThan(1);
     expect(corner.distanceTo(new Vector3(55, 30, 0))).toBeLessThan(10);
+  });
+
+  it('stands a gear drive drawn below the grid on it, all its parts raised together, and it still runs', { timeout: 60000 }, () => {
+    const doc = gearDriveDoc();
+    for (const id of doc.order) {
+      const n = doc.nodes[id];
+      n.position = [n.position[0], n.position[1], n.position[2] - 25];
+    }
+    const engine = new GeometryEngine();
+    const model = buildPhysicsModel(doc, engine);
+    const base = model.bodies.findIndex((b) => b.bodies.some((id) => doc.nodes[id].name === 'Base plate'));
+    expect(model.bodies.filter((b) => b.lift).length).toBe(model.bodies.length);
+    expect(model.bodies[base].lift).toBeCloseTo(25, 1);
+    const world = new PhysicsWorld(R, model);
+    for (let i = 0; i < Math.round(0.4 / world.dt); i++) world.step();
+    const corner = now(world, base, new Vector3(55, 30, -25));
+    expect(Math.abs(corner.z)).toBeLessThan(1);
+    const g = model.gears[0];
+    const w0 = world.segs[base][0].rb.angvel();
+    const wa = world.segs[g.a][0].rb.angvel(), wb = world.segs[g.b][0].rb.angvel();
+    const about = (w: { x: number; y: number; z: number }, a: number[]) => (w.x - w0.x) * a[0] + (w.y - w0.y) * a[1] + (w.z - w0.z) * a[2];
+    expect(Math.abs(about(wa, g.axisA))).toBeGreaterThan(100);
+    expect(about(wb, g.axisB) / about(wa, g.axisA)).toBeCloseTo(g.ratio, 2);
   });
 });
 
