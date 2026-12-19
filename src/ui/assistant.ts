@@ -176,7 +176,7 @@ export function createAssistant(app: App, openSettings: () => void) {
         class: 'msg-image', type: 'button', 'aria-label': `Enlarge ${img.name}`, onclick: () => showImage(img.url, img.name),
       }, h('img', { src: img.url, alt: img.name })))) : null,
       text));
-    const turn = h('div', { class: 'msg assistant' });
+    const turn = h('div', { class: 'msg reply' });
     log.append(turn);
     log.scrollTop = log.scrollHeight;
 

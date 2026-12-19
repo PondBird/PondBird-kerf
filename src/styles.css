@@ -97,6 +97,8 @@ h2, h3 { margin: 0; }
 .mode-tab:hover { color: #fff; }
 .mode-tab[aria-selected='true'] { color: #fff; border-bottom-color: var(--blue); }
 .top-right { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+/* only the design's name gives way when the bar is short of room */
+.topbar > :not(.doc), .doc > :not(.doc-name), .top-history > *, .top-right > *, .mode-tab { flex-shrink: 0; }
 
 /* ------------------------------------------------------------------ toolbar */
 .toolbar { background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
@@ -376,8 +378,8 @@ fieldset.vec .input-wrap::before { position: absolute; left: 8px; top: 50%; tran
 .key-row { display: flex; gap: 6px; }
 .key-row .btn { flex: none; white-space: nowrap; }
 .msg.user { align-self: flex-end; max-width: 88%; background: var(--navy); color: #fff; padding: 8px 12px; border-radius: 12px 12px 3px 12px; white-space: pre-wrap; }
-.msg.assistant { display: flex; flex-direction: column; gap: 6px; }
-.msg.assistant > .btn { align-self: flex-start; }
+.msg.reply { display: flex; flex-direction: column; gap: 6px; }
+.msg.reply > .btn { align-self: flex-start; }
 .md p, .md ul, .md ol { margin: 0 0 8px; }
 .md ul, .md ol { padding-left: 20px; }
 .md li { margin-bottom: 3px; }
@@ -627,6 +629,13 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
   .work { grid-template-columns: 270px minmax(0, 1fr) 0; }
   .assistant { position: fixed; top: 48px; right: 0; bottom: 0; width: min(380px, 92vw); z-index: 30; box-shadow: -10px 0 30px rgba(11, 29, 58, 0.15); }
   .topbar input.doc-name { width: 170px; }
+  .topbar { gap: 10px; }
+  .mode-tabs { margin-left: 0; }
+  .mode-tab { padding: 0 10px; }
+}
+@media (max-width: 1040px) {
+  /* the workspace tabs as icons; each keeps its name for screen readers and as a tooltip */
+  .mode-tab { font-size: 0; gap: 0; padding: 0 12px; }
 }
 @media (max-width: 700px) {
   .start-body, .help-body { grid-template-columns: minmax(0, 1fr); }
@@ -643,6 +652,16 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
   .legend { width: 128px; }
   .legend-body { height: 140px; }
   .status-right { display: none; }
+}
+@media (max-width: 480px) {
+  .topbar { gap: 6px; padding: 0 8px; }
+  .brand { font-size: 0; gap: 0; }
+  .mode-tab { padding: 0 8px; }
+  .top-right { gap: 2px; }
+}
+@media (max-width: 400px) {
+  /* designs still save; My designs is in the File menu */
+  .topbar .save-badge { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
