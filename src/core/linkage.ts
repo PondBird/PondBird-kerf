@@ -498,6 +498,23 @@ export function solveLinkage(L: Linkage, angleOf: (group: number) => number, q: 
           const dd: P2 = [-d[1], d[0]];
           r[k + 2] += dd[0] * w[1] - dd[1] * w[0] - (d[0] * S.r[0] + d[1] * S.r[1]);
         }
+        // the slot's ends are stops: a pin that reaches one pushes the slot along with it
+        // (a free bar hung on a crank pin is dragged round); a slot that cannot move locks up
+        const along = d[0] * w[0] + d[1] * w[1];
+        if (Math.abs(along) > j.half) {
+          C.push(along - Math.sign(along) * j.half);
+          const e = row();
+          if (P.link >= 0) {
+            const k = 3 * P.link;
+            e[k] += d[0]; e[k + 1] += d[1];
+            e[k + 2] += -d[0] * P.r[1] + d[1] * P.r[0];
+          }
+          if (S.link >= 0) {
+            const k = 3 * S.link;
+            e[k] -= d[0]; e[k + 1] -= d[1];
+            e[k + 2] += -d[1] * w[0] + d[0] * w[1] - (-d[0] * S.r[1] + d[1] * S.r[0]);
+          }
+        }
       }
     }
     const worst = Math.max(0, ...C.map(Math.abs));

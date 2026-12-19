@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { Vector3 } from 'three';
 import { initKernel, GeometryEngine } from '../src/core/kernel';
-import { addPart, createDoc, worldMatrix } from '../src/core/doc';
+import { addPart, combine, createDoc, worldMatrix } from '../src/core/doc';
 import { insertComponent } from '../src/core/components';
 import { attachAll, cutInto, drillHole } from '../src/core/build';
 import { analyzeMechanism, solveMechanism } from '../src/core/mechanism';
@@ -130,6 +130,47 @@ describe('pins and links', () => {
     }
     expect(hi - lo).toBeGreaterThan(0.3);
     expect(hi - lo).toBeLessThan(Math.PI);
+  });
+
+  it('carries a slotted bar hanging freely on a pin joined into a gear, and the gear keeps turning', () => {
+    // as in the picture: a pin made one solid with the gear, a bar with a slot hung on it, nothing else holding the bar
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const motor = insertComponent(doc, 'dc-motor-130');
+    const gear0 = addPart(doc, { shape: 'gear', name: 'Gear', params: { module: 1, teeth: 40, thickness: 4, bore_diameter: 2 }, position: [0, 0, 6] });
+    const pin = addPart(doc, { shape: 'cylinder', name: 'Cylinder', params: { diameter: 2.7, height: 8 }, position: [12, 0, 11] });
+    const gear = combine(doc, 'union', gear0, [pin], 'Gear');
+    // the slot's left end is on the pin: the bar runs out to the right
+    const bar = addPart(doc, { shape: 'slot', name: 'Bar', params: { length: 60, width: 10, height: 3 }, position: [12 + 25, 0, 12.5] });
+    const cut = addPart(doc, { shape: 'slot', name: 'Slot cut', params: { length: 30, width: 3.3, height: 5 }, position: [12 + 13.35, 0, 12.5] });
+    const slotted = cutInto(doc, bar, [cut]);
+    const m = analyzeMechanism(doc, engine);
+    expect(m.groups[0].bodies).toContain(gear);
+    expect(m.linkages).toHaveLength(1);
+    const L = m.linkages[0];
+    expect(L.jammed).toBeUndefined();
+    expect(L.links[0].bodies).toEqual([slotted]);
+    const s = solveMechanism(m, { drives: {}, loads: {} });
+    expect(s.drivers.get(motor)!.status).toBe('running');
+    expect(Math.abs(s.groups[0].rpm)).toBeGreaterThan(100);
+    // turning, the pin stays in the slot and drags the bar along at the slot's ends
+    const motion = new Motion(m);
+    motion.setState(s);
+    const dt = (2 * Math.PI / Math.abs(s.trains[0].omega)) / 36;
+    for (let k = 0; k < 36; k++) {
+      motion.tick(dt);
+      const th = motion.groupAngle(m.groups[0].index) * Math.sign(m.groups[0].axis.dir.z);
+      const pinAt = new Vector3(12 * Math.cos(th), 12 * Math.sin(th), 0);
+      const M = motion.linkTransform(0, 0);
+      // the slot's middle line, where the bar is now
+      const a = new Vector3(12 - 0.0, 0, 0).applyMatrix4(M), b = new Vector3(12 + 26.7, 0, 0).applyMatrix4(M);
+      const d = b.clone().sub(a).normalize();
+      const w = pinAt.clone().sub(a);
+      expect(Math.abs(d.x * w.y - d.y * w.x)).toBeLessThan(0.01);
+      const along = w.dot(d);
+      expect(along).toBeGreaterThan(-0.06);
+      expect(along).toBeLessThan(26.7 + 0.06);
+    }
   });
 
   it('says when a linkage locks up, and the motor jams', () => {
