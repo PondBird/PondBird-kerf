@@ -48,6 +48,7 @@ export default defineConfig(({ mode }) => {
           : { home: here('index.html'), app: here('app/index.html') },
       },
     },
-    test: { environment: 'node', include: ['tests/**/*.test.ts'], root: here('.') },
+    // geometry and physics tests are heavy, and CI machines are slower than a desk
+    test: { environment: 'node', include: ['tests/**/*.test.ts'], root: here('.'), testTimeout: 30000 },
   } as any;
 });

@@ -16,7 +16,7 @@ function box(engine: GeometryEngine, doc: ReturnType<typeof createDoc>, id: stri
 }
 
 describe('components', () => {
-  it('builds every component with every option into one solid body', () => {
+  it('builds every component with every option into one solid body', { timeout: 60000 }, () => {
     for (const c of COMPONENTS) {
       const combos: Record<string, string>[] = [{}];
       for (const o of c.options ?? []) {
