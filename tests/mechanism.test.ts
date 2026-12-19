@@ -3,6 +3,8 @@ import { initKernel, GeometryEngine } from '../src/core/kernel';
 import { addPart, createDoc, duplicate, getNode } from '../src/core/doc';
 import { insertComponent } from '../src/core/components';
 import { analyzeMechanism, dcModel, solveMechanism } from '../src/core/mechanism';
+import { Motion } from '../src/core/motion';
+import { toMat4 } from '../src/core/kernel';
 import type { Doc, RunSettings } from '../src/core/types';
 
 beforeAll(async () => {
@@ -54,6 +56,49 @@ describe('mechanism', () => {
     expect(s.groups[1].rpm / s.groups[0].rpm).toBeCloseTo(-0.5);
     // torque doubles at the bigger gear
     expect(s.groups[1].maxLoad! / s.groups[0].maxLoad!).toBeCloseTo(2);
+  });
+
+  it('starts gears placed tooth on tooth with a tooth in a gap, so they never turn through each other', () => {
+    const overlapAt = (doc: Doc, angles: number[], pinion: string, wheel: string) => {
+      const engine = new GeometryEngine();
+      const m = analyzeMechanism(doc, engine);
+      const s = solveMechanism(m, { drives: {}, loads: {} });
+      const motion = new Motion(m);
+      motion.setState(s);
+      const gi = (id: string) => m.groups.findIndex((g) => g.bodies.includes(id));
+      return angles.map((a) => {
+        motion.angles[m.groups[gi(pinion)].train] = a;
+        const p = engine.worldSolid(doc, pinion)!, w = engine.worldSolid(doc, wheel)!;
+        const pt = p.transform(toMat4(motion.rotation(gi(pinion))));
+        const wt = w.transform(toMat4(motion.rotation(gi(wheel))));
+        const both = pt.intersect(wt);
+        const v = both.volume();
+        for (const x of [p, w, pt, wt, both]) x.delete();
+        return v;
+      });
+    };
+    const turns = [0, 0.05, 0.11, 0.4, 1.3, 2.9];
+    let worst = 0;
+    // the wheel turned by different amounts by hand, some putting a tooth right on a tooth
+    for (const spin of [0, 2.25, 4.5, 6.75]) {
+      const doc = createDoc();
+      const { pinion } = motorWithGear(doc);
+      const wheel = addPart(doc, { shape: 'gear', name: 'Wheel', params: { module: 0.5, teeth: 40, thickness: 4, bore_diameter: 3 }, position: [15, 0, 6], rotation: [0, 0, spin] });
+      const v = overlapAt(doc, turns, pinion, wheel);
+      worst = Math.max(worst, ...v);
+    }
+    // one tooth overlapping another would be about 0.3 mm³ at this size
+    expect(worst).toBeLessThan(0.02);
+  });
+
+  it('jams gears whose teeth overlap without meshing, instead of turning them through each other', () => {
+    const doc = createDoc();
+    const { motor } = motorWithGear(doc);
+    addPart(doc, { shape: 'gear', name: 'Wheel', params: { module: 0.5, teeth: 40, thickness: 4 }, position: [14.2, 0, 6] });
+    const { m, s } = run(doc);
+    expect(m.meshes).toHaveLength(0);
+    expect(m.trains[0].jammed).toMatch(/Pinion and Wheel jam: their teeth overlap/);
+    expect(s.drivers.get(motor)!.status).toBe('jammed');
   });
 
   it('says when gears are too far apart to mesh', () => {

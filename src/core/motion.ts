@@ -109,9 +109,9 @@ export class Motion {
     if (t?.servo) {
       const s = this.servo.get(t.index);
       const servoRatio = this.mech.groups[t.servo.group].ratio;
-      return s ? ((s.angle - 90) * Math.PI / 180) * (g.ratio / servoRatio) : 0;
+      return (s ? ((s.angle - 90) * Math.PI / 180) * (g.ratio / servoRatio) : 0) + (g.phase ?? 0);
     }
-    return (this.angles[g.train] ?? 0) * g.ratio;
+    return (this.angles[g.train] ?? 0) * g.ratio + (g.phase ?? 0);
   }
 
   /** The world transform that turns a group's bodies from where the design draws them. */

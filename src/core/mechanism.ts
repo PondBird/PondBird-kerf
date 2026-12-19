@@ -48,6 +48,8 @@ export interface GearInfo {
   module: number;
   centre: Vector3;
   axis: Vector3;
+  /** Where tooth 0 points (the gear's own X axis), square to `axis`. */
+  x: Vector3;
   thickness: number;
 }
 
@@ -61,6 +63,13 @@ export interface TurningGroup {
   train: number;
   /** Speed relative to the train's first group. */
   ratio: number;
+  /**
+   * Turn (rad, about the axis) added to where the design draws the group, so each
+   * of its gears starts with a tooth in a gap of the gear that drives it. Gears
+   * placed by hand at the right distance but with tooth on tooth would otherwise
+   * turn through each other.
+   */
+  phase: number;
 }
 
 export interface GearMesh {
@@ -155,6 +164,7 @@ function gearsIn(doc: Doc, body: string): GearInfo[] {
         teeth: n.params.teeth ?? 20, module: n.params.module ?? 1, thickness: n.params.thickness ?? 5,
         centre: new Vector3().setFromMatrixPosition(m),
         axis: new Vector3(e[8], e[9], e[10]).normalize(),
+        x: new Vector3(e[0], e[1], e[2]).normalize(),
       });
     } else if (n.kind === 'combine') {
       for (const c of n.op === 'union' ? n.children : n.children.slice(0, 1)) walk(c);
@@ -280,7 +290,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       rotorSolids.push(rotor);
       let g = groups.find((x) => x.drivers.some((o) => sameAxis(drivers.find((k) => k.id === o)!.axis, d.axis)) && x.bodies.some((b) => Solids.gap(solids.get(b), rotor, TOUCH) < Infinity));
       if (!g) {
-        g = { index: groups.length, axis: d.axis, bodies: [], drivers: [], gears: [], train: -1, ratio: 1 };
+        g = { index: groups.length, axis: d.axis, bodies: [], drivers: [], gears: [], train: -1, ratio: 1, phase: 0 };
         groups.push(g);
       }
       g.drivers.push(d.id);
@@ -327,7 +337,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       if (!gears.length) continue;
       const g: TurningGroup = {
         index: groups.length, axis: { origin: gears[0].centre.clone(), dir: gears[0].axis.clone() },
-        bodies: [id], drivers: [], gears: [], train: -1, ratio: 1,
+        bodies: [id], drivers: [], gears: [], train: -1, ratio: 1, phase: 0,
       };
       owner.set(id, g.index);
       groups.push(g);
@@ -352,13 +362,14 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     }
   }
 
-  // 4. meshing gears
+  // 4. meshing gears, and gears whose teeth would run into each other
   const meshes: GearMesh[] = [];
+  const clashes: { a: number; b: number; why: string }[] = [];
   for (let i = 0; i < groups.length; i++) {
     for (let j = i + 1; j < groups.length; j++) {
       for (const ga of groups[i].gears) {
         for (const gb of groups[j].gears) {
-          const m = meshOf(ga, gb, groups[i].axis.dir, groups[j].axis.dir, notes);
+          const m = meshOf(ga, gb, groups[i].axis.dir, groups[j].axis.dir, notes, (why) => clashes.push({ a: i, b: j, why }));
           if (m !== null) meshes.push({ a: i, b: j, gearA: ga, gearB: gb, ratio: m });
         }
       }
@@ -394,6 +405,14 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     }
     t.drivers = t.groups.flatMap((i) => groups[i].drivers);
   }
+  // teeth that overlap without meshing stop both trains, as they would in the real thing
+  for (const c of clashes) {
+    for (const g of [c.a, c.b]) {
+      const t = trains[groups[g].train];
+      if (t && !t.jammed) t.jammed = c.why;
+    }
+  }
+  setPhases(groups, meshes, trains);
 
   // 6. linkages: links that gears carry round by pins turning freely in their holes
   const servoTrains = new Set(trains.filter((t) => t.drivers.some((id) => drivers.find((d) => d.id === id)?.spec.kind === 'servo')).map((t) => t.index));
@@ -446,8 +465,59 @@ function sameAxis(a: Axis, b: Axis): boolean {
   return Math.abs(a.dir.dot(b.dir)) > 0.999 && offAxis(b.origin, a) < 0.5;
 }
 
-/** Speed ratio if two gears mesh (b per a, about their groups' axes), else null. */
-function meshOf(ga: GearInfo, gb: GearInfo, axisA: Vector3, axisB: Vector3, notes: string[]): number | null {
+/** Signed angle from a to b about the unit axis n. */
+function angleAbout(a: Vector3, b: Vector3, n: Vector3): number {
+  return Math.atan2(new Vector3().crossVectors(a, b).dot(n), a.dot(b));
+}
+
+/** Wraps an angle into [−period/2, period/2). */
+function wrapAngle(a: number, period: number): number {
+  return a - period * Math.floor(a / period + 0.5);
+}
+
+/**
+ * The turn (about gb's group axis) that puts a tooth of gb in a gap of ga, given
+ * that ga's group is already turned by `phaseA` about its own axis.
+ */
+export function meshPhase(ga: GearInfo, axisA: Vector3, phaseA: number, gb: GearInfo, axisB: Vector3): number {
+  const d = ga.axis.clone().normalize();
+  const u = gb.centre.clone().sub(ga.centre);
+  u.addScaledVector(d, -u.dot(d));
+  if (u.lengthSq() < 1e-12) return 0;
+  u.normalize();
+  const x1 = ga.x.clone().applyAxisAngle(axisA, phaseA);
+  const p1 = (2 * Math.PI) / ga.teeth, p2 = (2 * Math.PI) / gb.teeth;
+  // a tooth of one gear meets a gap of the other: z1·β1 + z2·β2 = π, β measured from the nearest tooth to the line of centres
+  const b1 = wrapAngle(angleAbout(x1, u, d), p1);
+  const b2 = wrapAngle((Math.PI - ga.teeth * b1) / gb.teeth, p2);
+  const tooth = u.clone().negate().applyAxisAngle(d, -b2);
+  // the smallest turn that brings one of gb's teeth there (they repeat every p2)
+  const s = wrapAngle(angleAbout(gb.x, tooth, d), p2);
+  return Math.abs(s) < 1e-9 ? 0 : s * Math.sign(axisB.dot(d) || 1);
+}
+
+/** Sets each group's phase, working out from the first group of each train along its meshes. */
+function setPhases(groups: TurningGroup[], meshes: GearMesh[], trains: Train[]) {
+  for (const g of groups) g.phase = 0;
+  for (const t of trains) {
+    const done = new Set<number>([t.groups[0]]);
+    const queue = [t.groups[0]];
+    while (queue.length) {
+      const cur = queue.shift()!;
+      for (const m of meshes) {
+        const other = m.a === cur ? m.b : m.b === cur ? m.a : -1;
+        if (other < 0 || done.has(other)) continue;
+        const [mine, theirs] = m.a === cur ? [m.gearA, m.gearB] : [m.gearB, m.gearA];
+        groups[other].phase = meshPhase(mine, groups[cur].axis.dir, groups[cur].phase, theirs, groups[other].axis.dir);
+        done.add(other);
+        queue.push(other);
+      }
+    }
+  }
+}
+
+/** Speed ratio if two gears mesh (b per a, about their groups' axes), else null. `clash` hears of teeth that would run into each other. */
+function meshOf(ga: GearInfo, gb: GearInfo, axisA: Vector3, axisB: Vector3, notes: string[], clash: (why: string) => void = () => {}): number | null {
   const u = ga.axis;
   if (Math.abs(u.dot(gb.axis)) < 0.999) return null;
   const d = gb.centre.clone().sub(ga.centre);
@@ -458,8 +528,11 @@ function meshOf(ga: GearInfo, gb: GearInfo, axisA: Vector3, axisB: Vector3, note
   const tips = (ga.module * (ga.teeth + 2) + gb.module * (gb.teeth + 2)) / 2;
   if (across >= tips + 0.5) return null; // too far apart to touch
   const want = (ga.module * ga.teeth + gb.module * gb.teeth) / 2;
+  // the teeth reach into each other's path
+  const overlap = across < tips - 0.05;
   if (Math.abs(ga.module - gb.module) > 1e-3) {
     notes.push(`${ga.name} and ${gb.name} touch but cannot mesh: their modules differ (${ga.module} and ${gb.module}). Meshing gears need the same module.`);
+    if (overlap) clash(`${ga.name} and ${gb.name} jam: their teeth overlap but cannot mesh, because their modules differ.`);
     return null;
   }
   const tol = Math.max(0.1, 0.15 * ga.module);
@@ -467,6 +540,7 @@ function meshOf(ga: GearInfo, gb: GearInfo, axisA: Vector3, axisB: Vector3, note
     notes.push(across < want
       ? `${ga.name} and ${gb.name} are too close: their centres are ${fmtMm(across)} apart and need to be ${fmtMm(want)} for the teeth to mesh. They would jam.`
       : `${ga.name} and ${gb.name} nearly mesh: their centres are ${fmtMm(across)} apart and need to be ${fmtMm(want)}.`);
+    if (across < want) clash(`${ga.name} and ${gb.name} jam: their teeth overlap because their centres are ${fmtMm(across)} apart, not ${fmtMm(want)}. Use Attach or Connect to mesh them.`);
     return null;
   }
   // external gears turn opposite ways; convert to each group's own axis direction
