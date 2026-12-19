@@ -34,7 +34,7 @@ export function createToolbar(app: App) {
     { label: 'Circular pattern', hint: 'bolt circles', action: () => app.patternSelected('circular') },
     { label: 'Mirror', hint: 'across YZ', action: () => app.patternSelected('mirror') },
   ]);
-  const pushPull = tool('pushpull', 'Push/pull', 'Drag a flat face to make a part longer or shorter, or to extrude it (Q, or E to extrude)', () => {
+  const pushPull = tool('pushpull', 'Push/pull', 'Drag a face to make a part longer, shorter, wider or narrower (the inside of a hole too), or to extrude it (Q, or E to extrude)', () => {
     app.viewport.setPushPull(!app.viewport.pushPull);
     update();
   });

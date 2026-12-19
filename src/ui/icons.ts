@@ -4,6 +4,7 @@ export const ICONS = {
   pan: '<path d="M12 3v18M3 12h18"/><path d="M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"/>',
   zoom: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5h5M10.5 8v5"/>',
   lookat: '<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><path d="M12 9l-3 3h6z"/>',
+  seethrough: '<rect x="3" y="8" width="12" height="12" rx="1.5"/><path d="M9 8V5.5A1.5 1.5 0 0 1 10.5 4h9A1.5 1.5 0 0 1 21 5.5v9a1.5 1.5 0 0 1-1.5 1.5H15" stroke-dasharray="2.4 2.2"/><path d="M9 8h4.5A1.5 1.5 0 0 1 15 9.5V14" opacity=".55"/>',
   display: '<rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 20h8M12 17v3"/><path d="M7 13l3-4 3 3 2-2 2 3"/>',
   first: '<path d="M6 5v14M18 5l-9 7 9 7z"/>',
   prev: '<path d="M16 5l-9 7 9 7z"/>',

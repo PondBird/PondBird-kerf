@@ -3,6 +3,8 @@ import { initKernel, GeometryEngine, kernel } from '../src/core/kernel';
 import { addPart, createDoc, combine } from '../src/core/doc';
 import { findEdges, sharpTooBig } from '../src/core/edges';
 import { roundEdges } from '../src/core/build';
+import { EdgesGeometry } from 'three';
+import { toBufferGeometry } from '../src/core/analysis';
 
 beforeAll(async () => { await initKernel(); });
 
@@ -112,6 +114,47 @@ describe('rounding curved edges', () => {
     expect(sharpTooBig(long, 'round', 8)).toBeNull();
     expect(sharpTooBig(long, 'round', 12)).toMatch(/wider than the face beside the edge \(10 mm\): use 9\.9\d mm or less/);
     expect(() => roundEdges(doc, engine, plate, 'top', 'round', 50)).toThrow(/no top edges long enough/);
+    engine.dispose();
+  });
+
+  it('rounds the rim of a slot in one smooth piece, with no lines across the round', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const plate = addPart(doc, { shape: 'box', params: { width: 60, depth: 40, height: 10 }, position: [0, 0, 5] });
+    const slot = addPart(doc, { shape: 'slot', params: { length: 30, width: 10, height: 30 }, position: [0, 0, 5] });
+    const part = combine(doc, 'subtract', plate, [slot], 'Plate');
+    expect(roundEdges(doc, engine, part, 'top', 'round', 2)).toMatch(/Rounded 8 top edges/);
+    expect(engine.evaluate(doc).errors.get(part)).toBeUndefined();
+    const local = engine.localSolid(doc, part)!;
+    // the round used to be built from one overlapping piece per facet: tens of thousands of
+    // triangles, and an outline drawn across it at every facet
+    expect(local.getMesh().triVerts.length / 3).toBeLessThan(12000);
+    const lines = new EdgesGeometry(toBufferGeometry(local), 24).getAttribute('position');
+    let across = 0;
+    for (let i = 0; i < lines.count; i += 2) {
+      const [z1, z2] = [lines.getZ(i), lines.getZ(i + 1)];
+      const nearSlot = Math.abs(lines.getX(i)) < 22 && Math.abs(lines.getY(i)) < 12;
+      if (nearSlot && Math.min(z1, z2) > 2.5 && Math.abs(z1 - z2) > 0.05) across++;
+    }
+    expect(across).toBe(0);
+    // cut evenly all round the slot: on the straight sides, round the ends and where they meet
+    const s = engine.worldSolid(doc, part)!;
+    const has = (x: number, y: number, z: number) => {
+      const c = kernel().Manifold.cube([0.04, 0.04, 0.04], true).translate([x, y, z]);
+      const i = s.intersect(c);
+      const v = i.volume();
+      c.delete(); i.delete();
+      return v > 1e-7;
+    };
+    // a 2 mm round leaves a gap of 2(1 - 1/sqrt 2) = 0.59 mm on its diagonal
+    const d = 2 - Math.SQRT1_2 * 2;
+    // (the slot's straight sides run from x -10 to 10, and its ends are half circles about x ±10)
+    for (const [x, y, nx, ny] of [[0, 5, 0, 1], [9.9, 5, 0, 1], [10.1, -5, 0, -1], [10 + 5 * Math.SQRT1_2, 5 * Math.SQRT1_2, Math.SQRT1_2, Math.SQRT1_2], [15, 0, 1, 0], [-15, 0, -1, 0]]) {
+      // just inside the round's surface: cut away; just outside it: still solid
+      expect([x, y, has(x + nx * (d - 0.15), y + ny * (d - 0.15), 10 - (d - 0.15))]).toEqual([x, y, false]);
+      expect([x, y, has(x + nx * (d + 0.25), y + ny * (d + 0.25), 10 - (d + 0.25))]).toEqual([x, y, true]);
+    }
+    s.delete();
     engine.dispose();
   });
 });

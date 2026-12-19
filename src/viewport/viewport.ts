@@ -3,7 +3,7 @@ import {
   LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
   OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
-  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide, MOUSE,
+  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide, FrontSide, MOUSE,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -14,7 +14,7 @@ import type { EvalResult, GeometryEngine } from '../core/kernel';
 import type { DocNode, Vec3 } from '../core/types';
 import { getMaterial } from '../core/materials';
 import { worldMatrix, worldTransform, setWorldTransform, getNode, topLevelOf } from '../core/doc';
-import { applyPushPull, findPushPull, pushPullLabel, resetDoc, type PushPull } from '../core/pushpull';
+import { applyPushPull, findPushPull, findRound, pushPullLabel, resetDoc, snapPushPull, type PushPull } from '../core/pushpull';
 import type { Doc } from '../core/types';
 import { toBufferGeometry } from '../core/analysis';
 import { fmt } from '../core/expr';
@@ -67,11 +67,22 @@ interface BodyObj {
   edges: LineSegments;
   key: string;
   isCutter: boolean;
+  /** See-through mode: a depth-only copy (so front edges are drawn strong) and the hidden edges, drawn faint. */
+  see?: { depth: Mesh; hidden: LineSegments };
 }
+
+/** How solid a body looks in see-through mode. */
+const SEE_THROUGH_OPACITY = 0.22;
 
 interface GeoEntry { geometry: BufferGeometry; edges: BufferGeometry; used: boolean }
 
-const PUSH_PULL_HINT = 'Drag a flat face. The end faces of boxes, cylinders, gears and holes change that part\'s size; other faces grow an extrusion. Hold Alt to always extrude, Shift for 0.1 mm steps.';
+const PUSH_PULL_HINT = 'Drag a face. The end faces of boxes, cylinders, gears and holes change that part\'s size, and the round wall of a hole, cylinder, tube or ball changes its diameter; other flat faces grow an extrusion. Hold Alt to always extrude, Shift for 0.1 mm steps.';
+
+/** What push/pull would grab under the pointer. */
+type PushPullTarget = { id: string; point: Vector3 } & (
+  | { face: PlanarFace; round: null }
+  | { face: null; round: (PushPull & { kind: 'resize' }) | null }
+);
 
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
@@ -330,7 +341,7 @@ export class Viewport {
         }
       }
       b.group.visible = n.visible;
-      this.styleBody(b);
+      this.styleBody(id, b);
       this.placeGroup(b.group, n);
     }
     for (const [id, b] of this.bodies) {
@@ -338,6 +349,10 @@ export class Viewport {
       this.world.remove(b.group);
       if (b.mesh.material !== this.cutterMat) (b.mesh.material as Material).dispose();
       (b.edges.material as Material).dispose();
+      if (b.see) {
+        (b.see.depth.material as Material).dispose();
+        (b.see.hidden.material as Material).dispose();
+      }
       this.bodies.delete(id);
     }
     for (const [k, e] of this.geoCache) {
@@ -737,7 +752,7 @@ export class Viewport {
     if (this.pushPull) {
       const under = this.pushPullTarget(e);
       this.showPushPullFace(under);
-      this.renderer.domElement.style.cursor = under ? 'grab' : '';
+      this.renderer.domElement.style.cursor = under && (under.face || under.round) ? 'grab' : '';
       return;
     }
     const hit = this.raycast(e)[0];
@@ -767,7 +782,7 @@ export class Viewport {
 
   pushPull = false;
   private ppGroup = new Group();
-  private ppFace: { id: string; face: PlanarFace; mesh: Mesh } | null = null;
+  private ppFace: { id: string; key: PlanarFace | string; mesh: Mesh } | null = null;
   private ppDrag: {
     pp: PushPull; label: string; start: Doc; pointerId: number;
     origin: Vector3; normal: Vector3; t0: number | null; y0: number;
@@ -804,20 +819,28 @@ export class Viewport {
     return true;
   }
 
-  /** The flat face under the pointer, in its top-level body. */
-  private pushPullTarget(e: { offsetX: number; offsetY: number }): { id: string; face: PlanarFace; point: Vector3 } | null {
+  /**
+   * The face under the pointer, in its top-level body: a flat face, or a round face of
+   * a simple part (a hole wall, a cylinder side) as a ready-made resize. Both are null
+   * over a curved face that cannot be pushed or pulled.
+   */
+  private pushPullTarget(e: { offsetX: number; offsetY: number }): PushPullTarget | null {
     const hit = this.raycast(e)[0];
     if (!hit || !hit.face) return null;
     const id = hit.object.userData.id as string;
     const b = this.bodies.get(id);
     if (!b) return null;
     const local = hit.point.clone().applyMatrix4(b.group.matrixWorld.clone().invert());
-    const face = faceAt(this.facesOf(id), local, hit.face.normal);
-    return face ? { id, face, point: hit.point.clone() } : null;
+    const face = faceAt(this.facesOf(id), local, hit.face.normal) ?? null;
+    if (face) return { id, face, round: null, point: hit.point.clone() };
+    const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+    const round = findRound(this.store.doc, this.engine, id, hit.point, normal);
+    return { id, face: null, round, point: hit.point.clone() };
   }
 
-  private showPushPullFace(t: { id: string; face: PlanarFace } | null) {
-    if (this.ppFace && t && this.ppFace.id === t.id && this.ppFace.face === t.face) return;
+  private showPushPullFace(t: PushPullTarget | null) {
+    const key = t?.face ?? t?.round?.round?.key ?? null;
+    if (this.ppFace && t && key && this.ppFace.id === t.id && this.ppFace.key === key) return;
     if (this.ppFace) {
       this.ppFace.mesh.removeFromParent();
       this.ppFace.mesh.geometry.dispose();
@@ -825,10 +848,12 @@ export class Viewport {
       this.ppFace = null;
     }
     const b = t ? this.bodies.get(t.id) : null;
-    if (t && b) {
-      const mesh = this.faceMesh(t.face, COLORS.dykem, 0.32);
+    if (t && b && key) {
+      const mesh = t.face
+        ? this.faceMesh(t.face, COLORS.dykem, 0.32)
+        : this.trisMesh(t.round!.round!.tris, COLORS.dykem, 0.32, true);
       b.group.add(mesh);
-      this.ppFace = { id: t.id, face: t.face, mesh };
+      this.ppFace = { id: t.id, key, mesh };
     }
     this.invalidate();
   }
@@ -855,13 +880,17 @@ export class Viewport {
       return;
     }
     const doc = this.store.doc;
-    const pp = findPushPull(doc, this.engine, t.id, t.face, t.point, { extrude: e.altKey || e.ctrlKey || e.metaKey });
+    const pp = t.face ? findPushPull(doc, this.engine, t.id, t.face, t.point, { extrude: e.altKey || e.ctrlKey || e.metaKey }) : t.round;
     if (!pp) {
-      this.onMeasure?.('That face cannot be pushed or pulled. Try a flat face.');
+      this.onMeasure?.(t.face
+        ? 'That face cannot be pushed or pulled. Try another face.'
+        : 'Only the round walls of holes, cylinders, tubes, cones, balls, gear bores and slot ends can be pushed or pulled. This curved face is not one of those.');
       return;
     }
     const b = this.bodies.get(t.id)!;
-    const normal = t.face.normal.clone().transformDirection(b.group.matrixWorld);
+    const normal = pp.kind === 'resize' && pp.axis
+      ? new Vector3(...pp.axis).normalize()
+      : t.face!.normal.clone().transformDirection(b.group.matrixWorld);
     this.controls.enabled = false;
     this.renderer.domElement.setPointerCapture(e.pointerId);
     this.renderer.domElement.style.cursor = 'grabbing';
@@ -921,13 +950,7 @@ export class Viewport {
     }
     if (raw === null || !Number.isFinite(raw)) return null;
     const step = d.fine || !(this.snap.move > 0) ? 0.1 : this.snap.move;
-    const r = (v: number) => Number(v.toFixed(4));
-    if (d.pp.kind === 'resize') {
-      // snap the resulting size, not the distance, so a 46.5 mm part steps to 47, 48...
-      const size = Math.round((d.pp.start + d.pp.sign * raw) / step) * step;
-      return r((size - d.pp.start) * d.pp.sign);
-    }
-    return r(Math.round(raw / step) * step);
+    return snapPushPull(d.pp, raw, step);
   }
 
   private stepPushPull() {
@@ -1335,17 +1358,8 @@ export class Viewport {
   private applySimLook() {
     for (const [id, b] of this.bodies) {
       if (b.isCutter) continue;
-      const dim = this.simMode && this.simBody !== null && id !== this.simBody;
-      const m = b.mesh.material as MeshStandardMaterial;
-      if (m.transparent !== dim) {
-        m.transparent = dim;
-        m.depthWrite = !dim;
-        m.needsUpdate = true;
-      }
-      m.opacity = dim ? 0.18 : 1;
-      if (dim) (b.edges.material as LineBasicMaterial).opacity = 0.18;
-      b.mesh.castShadow = !dim;
-      if (this.simMode) m.emissiveIntensity = 0;
+      this.styleBody(id, b);
+      if (this.simMode) (b.mesh.material as MeshStandardMaterial).emissiveIntensity = 0;
     }
   }
 
@@ -1360,10 +1374,15 @@ export class Viewport {
   }
 
   faceMesh(face: PlanarFace, color: Color, opacity: number): Mesh {
+    return this.trisMesh(face.tris, color, opacity);
+  }
+
+  /** A see-through tint over triangles in a body's frame (9 numbers per triangle). */
+  private trisMesh(tris: number[], color: Color, opacity: number, bothSides = false): Mesh {
     const g = new BufferGeometry();
-    g.setAttribute('position', new Float32BufferAttribute(face.tris, 3));
+    g.setAttribute('position', new Float32BufferAttribute(tris, 3));
     const m = new Mesh(g, new MeshBasicMaterial({
-      color, transparent: true, opacity, depthWrite: false,
+      color, transparent: true, opacity, depthWrite: false, side: bothSides ? DoubleSide : FrontSide,
       polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
     }));
     m.renderOrder = 3;
@@ -1828,19 +1847,68 @@ export class Viewport {
 
   setVisualStyle(style: 'shaded' | 'edges' | 'wireframe') {
     this.visualStyle = style;
-    for (const b of this.bodies.values()) this.styleBody(b);
+    for (const [id, b] of this.bodies) this.styleBody(id, b);
     this.invalidate();
   }
 
-  private styleBody(b: { mesh: Mesh; edges: LineSegments; isCutter: boolean }) {
+  /**
+   * See-through: every body is drawn faint so what is inside shows (holes, bores,
+   * pockets, parts hidden behind others), while its edges stay sharp. Edges you
+   * could see anyway are drawn dark; edges behind a surface are drawn lighter.
+   */
+  seeThrough = false;
+
+  setSeeThrough(on: boolean) {
+    this.seeThrough = on;
+    for (const [id, b] of this.bodies) this.styleBody(id, b);
+    this.invalidate();
+  }
+
+  private styleBody(id: string, b: BodyObj) {
     if (b.isCutter) return;
     const m = b.mesh.material as MeshStandardMaterial;
     const wire = this.visualStyle === 'wireframe';
+    // in the simulation workspace, bodies other than the one tested are faded
+    const dim = this.simMode && this.simBody !== null && id !== this.simBody;
+    const see = this.seeThrough && !dim && !wire;
+    const transparent = dim || see;
+    const side = see ? DoubleSide : FrontSide;
+    if (m.transparent !== transparent || m.side !== side) {
+      m.transparent = transparent;
+      m.side = side;
+      m.needsUpdate = true;
+    }
+    m.opacity = dim ? 0.18 : see ? SEE_THROUGH_OPACITY : 1;
     // a wireframe body still answers clicks: its faces are there, just not drawn
     m.colorWrite = !wire;
-    m.depthWrite = !wire;
-    b.mesh.castShadow = !wire;
-    b.edges.visible = this.visualStyle !== 'shaded';
+    m.depthWrite = !wire && !transparent;
+    // see-through surfaces show every layer, the inside walls too
+    m.depthTest = !see;
+    b.mesh.renderOrder = see ? 1 : 0;
+    b.mesh.castShadow = !wire && !transparent;
+    const edgeMat = b.edges.material as LineBasicMaterial;
+    if (dim) edgeMat.opacity = 0.18;
+    b.edges.visible = see || this.visualStyle !== 'shaded';
+    b.edges.renderOrder = see ? 3 : 0;
+    if (see && !b.see) {
+      const depth = new Mesh(b.mesh.geometry, new MeshBasicMaterial({
+        colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+      }));
+      depth.raycast = () => {};
+      const hidden = new LineSegments(b.edges.geometry, new LineBasicMaterial({
+        color: COLORS.ink, transparent: true, opacity: 0.32, depthTest: false, depthWrite: false,
+      }));
+      hidden.raycast = () => {};
+      hidden.renderOrder = 2;
+      b.group.add(depth, hidden);
+      b.see = { depth, hidden };
+    }
+    if (b.see) {
+      b.see.depth.visible = b.see.hidden.visible = see;
+      b.see.depth.geometry = b.mesh.geometry;
+      b.see.hidden.geometry = b.edges.geometry;
+      (b.see.hidden.material as LineBasicMaterial).color.copy(edgeMat.color);
+    }
   }
 
   /** What a left-drag does: orbit (the usual), pan or zoom. In a flat 2D view it pans instead of orbiting. */

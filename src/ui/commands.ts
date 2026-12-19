@@ -13,6 +13,7 @@ import { openPrint } from './print-dialog';
 import { openHelp } from './help';
 import { openAppearance } from './appearance';
 import { goHome } from './viewcube';
+import { toggleSeeThrough } from './navbar';
 import { startCombine } from '../tools/combine-tool';
 import { toast } from './dom';
 import { Vector3 } from 'three';
@@ -90,7 +91,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'create.circular', label: 'Pattern around', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts in a circle', also: 'array circular polar', enabled: selected, run: () => app.patternSelected('circular') },
     { id: 'create.mirror', label: 'Mirror', icon: 'pattern', group: 'Create', hint: 'Mirror the selected parts', also: 'symmetry', enabled: selected, run: () => app.patternSelected('mirror') },
     // modify
-    { id: 'modify.presspull', label: 'Press Pull', key: 'Q', icon: 'pushpull', group: 'Modify', hint: 'Drag a face to make a part longer or shorter', also: 'push pull offset face', enabled: design, run: pushPull },
+    { id: 'modify.presspull', label: 'Press Pull', key: 'Q', icon: 'pushpull', group: 'Modify', hint: 'Drag a face to make a part longer, shorter or wider, or a hole bigger', also: 'push pull offset face diameter hole wall', enabled: design, run: pushPull },
     { id: 'modify.fillet', label: 'Fillet', key: 'F', icon: 'fillet', group: 'Modify', hint: 'Round edges, straight or curved', also: 'round edge radius', enabled: design, run: () => app.startTool('edges', { startKind: 'round' }) },
     { id: 'modify.chamfer', label: 'Chamfer', icon: 'fillet', group: 'Modify', hint: 'Bevel edges with a flat cut', also: 'bevel edge', enabled: design, run: () => app.startTool('edges', { startKind: 'chamfer' }) },
     { id: 'modify.hole', label: 'Hole', key: 'H', icon: 'drill', group: 'Modify', hint: 'Drill a clearance, tapped, counterbored or countersunk hole', also: 'drill tapped counterbore countersink screw', enabled: design, run: () => app.startTool('drill') },
@@ -115,6 +116,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     look('top', 'top'), look('front', 'front'), look('right', 'right'), look('back', 'back'), look('left', 'left'), look('bottom', 'bottom'),
     { id: 'view.ortho', label: 'Orthographic / perspective', icon: 'ortho', group: 'View', hint: 'Switch the camera projection', also: 'parallel projection', run: () => { app.viewport.setProjection(!app.viewport.isOrtho); app.emit(); } },
     style('shaded', 'Shaded'), style('edges', 'Shaded with visible edges'), style('wireframe', 'Wireframe'),
+    { id: 'display.seethrough', label: 'See-through', key: 'X', icon: 'seethrough', group: 'View', hint: 'Make every body see-through to look inside it, with its edges still drawn', also: 'transparent x-ray xray ghost inside hidden lines', run: () => toggleSeeThrough(app) },
     { id: 'view.grid', label: 'Ground grid on or off', icon: 'grid', group: 'View', hint: 'The grid on the ground', run: () => { app.viewport.setGroundGrid(!app.viewport.groundGridVisible); app.emit(); } },
     // edit
     { id: 'edit.undo', label: 'Undo', key: 'Ctrl+Z', icon: 'undo', group: 'Edit', hint: 'Undo the last change', enabled: () => app.store.canUndo, run: () => app.store.undo() },

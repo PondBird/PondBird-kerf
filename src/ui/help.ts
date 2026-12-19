@@ -40,6 +40,7 @@ const KEYS: [string, string][] = [
   ['M or G', 'Move the selected part'],
   ['Shift+R', 'Rotate the selected part'],
   ['W', 'Route a wire, tube or hose: click where it starts, then where it ends'],
+  ['X', 'See-through on or off: look inside the design with every edge still drawn'],
   ['Home', 'Go to the Home view (right-click the view cube to set it)'],
   ['Shift+F', 'Fit the selection, or everything'],
   ['Space', 'Run mode: pause or play the motion'],
@@ -55,7 +56,8 @@ const TIPS: [string, string][] = [
       ? 'Kerf saves each design to your Kerf account as you work, so it is there when you sign in on another device. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To keep a copy of your own, use File, Save to file.'
       : 'Kerf saves each design in this browser as you work. File, My designs lists them; a template or file opens as a new design and the one you were on stays in the list. To move a design to another computer, use File, Save to file.'],
   ['Cutting', 'Select the body you want to keep first, then shift-click the parts to cut away, and choose Cut. Holes and slots stay editable inside the result.'],
-  ['Push/pull', 'Press Q (or E to extrude), then drag a flat face. The ends of boxes, cylinders, slots, gears and holes change that part\'s size and the opposite face stays put. Any other flat face grows a new extrusion, or cuts a pocket if you push it in. Hold Alt to always extrude, Shift for 0.1 mm steps.'],
+  ['Push/pull', 'Press Q (or E to extrude), then drag a face. The ends of boxes, cylinders, slots, gears and holes change that part\'s size and the opposite face stays put. Round faces work too: drag the inside of a hole to make it wider or narrower, the side of a cylinder, tube, cone or ball to change its diameter, or the round end of a slot to make it longer. Any other flat face grows a new extrusion, or cuts a pocket if you push it in. Hold Alt to always extrude, Shift for 0.1 mm steps.'],
+  ['See-through', 'Press X, or the see-through button under the view, to make every body faint so you can see inside it: holes, bores, pockets and parts behind others. Edges that face you are drawn dark and edges behind a surface are drawn lighter. You can still pick, move and push/pull while it is on. Press X again to go back to solid.'],
   ['Components', 'Components in the toolbar adds motors, steppers, servos, bearings, screws, nuts, T-slot extrusion, boards, fans and batteries at their datasheet sizes. With a body selected, the component goes on top of it. Its parts stay editable in the Parts list.'],
   ['Mounting', 'Motors, servos, bearings, fans and boards have Mount on a face. Click a flat face of a plate and Kerf cuts the holes and openings, picks screws long enough for the plate (with washers, nuts or standoffs) and suggests gearboxes and shaft couplings that fit. Change its size later in Properties and it mounts again with the right screws.'],
   ['Manufacturing', 'Kerf checks each body as you model, for the way it will be made: 3D printing for plastics and CNC machining for metals, or injection moulding if you choose it in Properties. It flags walls too thin, holes too deep to drill, inside corners a cutter cannot make, faces a cutter or mould cannot reach, and overhangs that need support. Problems are marked on the model; click one in Properties to see why, and use its fix where there is one.'],

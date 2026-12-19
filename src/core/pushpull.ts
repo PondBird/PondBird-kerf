@@ -1,16 +1,21 @@
 /**
- * Push/pull: drag a flat face along its normal.
+ * Push/pull: drag a face along its normal.
  *
  * When the face is the end of a simple shape (a box side, the top of a cylinder,
  * a gear face, the floor of a pocket cut by a box...), the drag changes that
  * shape's length and moves it so the opposite face stays put. Any other flat face
  * is extruded: a new prism with the face's outline is joined on (pulling out) or
  * cut away (pushing in).
+ *
+ * Round faces work too: the wall of a hole, the side of a cylinder, tube, cone or
+ * ball, the bore of a gear and the round end of a slot. Dragging one changes the
+ * diameter (or, for a slot end, the length) of the part it belongs to.
  */
 import { Matrix4, Vector3, Euler, MathUtils } from 'three';
 import type { GeometryEngine } from './kernel';
-import type { Doc, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
+import type { Doc, HoleFit, HoleHead, PartNode, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { addPart, combine, getNode, localMatrix, patternInstances, updateNode, worldMatrix } from './doc';
+import { CUSTOM_HOLE, HOLE_TABLE, holeGeometry } from './holes';
 import type { PlanarFace } from '../sim/faces';
 
 type Axis = 0 | 1 | 2;
@@ -51,6 +56,19 @@ export type PushPull =
     startPos: Vec3;
     /** Unit vector in the part's parent frame along which its centre moves. */
     shift: Vec3;
+    /** How much the parameter changes per mm the face moves: 2 for a diameter, -2 for an inner diameter. Unset: 1. */
+    rate?: number;
+    /** Other parameters that change with it, such as a cone's top diameter. */
+    linked?: { param: keyof ShapeParams; start: number; rate: number }[];
+    /**
+     * A hole's wall. A plain hole takes any diameter; one with a counterbore or
+     * countersink steps through screw sizes, matching its bore or its head.
+     */
+    hole?: { mode: 'custom' | 'screw' | 'head'; fit: HoleFit; head: HoleHead; depth: number };
+    /** World direction the face moves in, when it is not the flat face's normal (a round face moves along its radius). */
+    axis?: Vec3;
+    /** A round face: its triangles in the body's frame, to highlight it, and a key that names it. */
+    round?: { key: string; tris: number[] };
   }
   | {
     kind: 'extrude';
@@ -152,13 +170,304 @@ export function findResize(doc: Doc, engine: GeometryEngine, bodyId: string, nor
   return best;
 }
 
+// ---------------------------------------------------------------------------
+// Round faces
+// ---------------------------------------------------------------------------
+
+/** Shapes with round faces that a drag can resize. */
+const ROUND_SHAPES = new Set<ShapeType>(['cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear']);
+
+type Resize = PushPull & { kind: 'resize' };
+
+/** A round face of one part, in the part's own frame. */
+interface RoundFace {
+  param: keyof ShapeParams;
+  label: string;
+  start: number;
+  rate: number;
+  /** Out of the part's material, at the point picked. */
+  normal: Vector3;
+  /** The way the face moves, out of the part's material. Unset: along the normal. */
+  axis?: Vector3;
+  /** The way the part's centre moves as it grows (a slot end), so the far end stays put. */
+  shift?: Vector3;
+  linked?: Resize['linked'];
+  hole?: Resize['hole'];
+  /** How far the point is from the true surface, in mm. */
+  miss: number;
+  name: string;
+  /** The face as a surface turned about a line along Z through `centre`; `profile(e)` is its [radius, z] outline grown by e mm. */
+  surface: { centre: Vec2; theta: [number, number]; profile: (e: number) => Vec2[] };
+}
+
+const near = (x: number, a: number, b: number, t = 0.05) => x >= Math.min(a, b) - t && x <= Math.max(a, b) + t;
+
+/** The round face of `n` that the point `p` lies on, with the body's normal there `nl` (both in the part's frame). */
+function roundFaceAt(n: PartNode, p: Vector3, nl: Vector3): RoundFace | null {
+  const P = n.params;
+  const rho = Math.hypot(p.x, p.y);
+  const radial = rho > 1e-9 ? new Vector3(p.x / rho, p.y / rho, 0) : null;
+  const found: RoundFace[] = [];
+  const add = (f: RoundFace) => { if (Math.abs(nl.dot(f.normal)) > 0.95) found.push(f); };
+  /**
+   * A wall turned about Z whose radius runs from r0 at z0 to r1 at z1. `inward`: the
+   * part's material is inside the radius (a tube's bore), so its outward normal points at the axis.
+   */
+  const wall = (r0: number, z0: number, r1: number, z1: number, inward: boolean, f: Omit<RoundFace, 'normal' | 'miss' | 'surface' | 'rate'> & { rate: number }) => {
+    if (!radial || !near(p.z, z0, z1)) return;
+    const k = (r1 - r0) / (z1 - z0);
+    const g = Math.hypot(1, k);
+    const r = r0 + k * (p.z - z0);
+    const miss = Math.abs(rho - r) / g;
+    if (miss > Math.max(0.05, Math.max(r0, r1) * 0.02)) return;
+    const out = radial.clone().addScaledVector(new Vector3(0, 0, 1), -k).normalize();
+    if (inward) out.negate();
+    const grow = inward ? -g : g;
+    add({
+      ...f, normal: out, miss,
+      surface: { centre: [0, 0], theta: [0, 360], profile: (e) => [[r0 + grow * e, z0], [r1 + grow * e, z1]] },
+    });
+  };
+  switch (n.shape) {
+    case 'cylinder': {
+      const d = P.diameter!, h = P.height!, w = P.wall ?? 0;
+      wall(d / 2, -h / 2, d / 2, h / 2, false, { name: 'side', param: 'diameter', label: 'Diameter', start: d, rate: 2 });
+      if (w > 0) {
+        const ih = P.open_top ? h - w + 1 : h - 2 * w;
+        const zc = P.open_top ? (w + 1) / 2 : 0;
+        const lo = Math.max(-h / 2, zc - ih / 2), hi = Math.min(h / 2, zc + ih / 2);
+        wall(d / 2 - w, lo, d / 2 - w, hi, true, { name: 'inside', param: 'wall', label: 'Wall', start: w, rate: 1 });
+      }
+      break;
+    }
+    case 'tube': {
+      const h = P.height!, D = P.outer_diameter!, d = P.inner_diameter!;
+      wall(D / 2, -h / 2, D / 2, h / 2, false, { name: 'outside', param: 'outer_diameter', label: 'Outer diameter', start: D, rate: 2 });
+      wall(d / 2, -h / 2, d / 2, h / 2, true, { name: 'inside', param: 'inner_diameter', label: 'Inner diameter', start: d, rate: -2 });
+      break;
+    }
+    case 'gear': {
+      const b = P.bore_diameter ?? 0, t = P.thickness!;
+      if (b > 0) wall(b / 2, -t / 2, b / 2, t / 2, true, { name: 'bore', param: 'bore_diameter', label: 'Bore', start: b, rate: -2 });
+      break;
+    }
+    case 'cone': {
+      const h = P.height!, rb = P.bottom_diameter! / 2, rt = P.top_diameter! / 2;
+      // growing the side by e widens it by e·g at every height; a pointed end stays pointed
+      const g = Math.hypot(1, (rt - rb) / h);
+      const main: keyof ShapeParams = rb > 0 ? 'bottom_diameter' : 'top_diameter';
+      const other: keyof ShapeParams = main === 'bottom_diameter' ? 'top_diameter' : 'bottom_diameter';
+      const otherStart = (other === 'top_diameter' ? rt : rb) * 2;
+      wall(rb, -h / 2, rt, h / 2, false, {
+        name: 'side', param: main, label: main === 'bottom_diameter' ? 'Bottom diameter' : 'Top diameter',
+        start: (main === 'bottom_diameter' ? rb : rt) * 2, rate: 2 * g,
+        linked: otherStart > 0 ? [{ param: other, start: otherStart, rate: 2 * g }] : undefined,
+      });
+      break;
+    }
+    case 'hole': {
+      let g;
+      try { g = holeGeometry(P.size, P.fit, P.head, P.diameter); } catch { return null; }
+      const depth = P.depth!, top = depth / 2, bot = -depth / 2, step = top - g.headDepth;
+      const hole = { fit: P.fit ?? 'normal', head: g.head, depth } as const;
+      wall(g.diameter / 2, bot, g.diameter / 2, step, false, {
+        name: 'wall', param: 'diameter', label: 'Hole diameter', start: g.diameter, rate: 2,
+        hole: { ...hole, mode: g.head === 'none' ? 'custom' : 'screw' },
+      });
+      if (g.head === 'counterbore') {
+        wall(g.headDiameter / 2, step, g.headDiameter / 2, top, false, {
+          name: 'head', param: 'diameter', label: 'Counterbore', start: g.headDiameter, rate: 2, hole: { ...hole, mode: 'head' },
+        });
+      } else if (g.head === 'countersink') {
+        wall(g.diameter / 2, step, g.headDiameter / 2, top, false, {
+          name: 'head', param: 'diameter', label: 'Countersink', start: g.headDiameter, rate: 2 * Math.SQRT2, hole: { ...hole, mode: 'head' },
+        });
+      }
+      break;
+    }
+    case 'sphere': {
+      const r = P.diameter! / 2, d = p.length();
+      if (d < 1e-9 || Math.abs(d - r) > Math.max(0.05, r * 0.02)) break;
+      add({
+        name: 'surface', param: 'diameter', label: 'Diameter', start: r * 2, rate: 2,
+        normal: p.clone().divideScalar(d), miss: Math.abs(d - r),
+        surface: { centre: [0, 0], theta: [0, 360], profile: (e) => arc(0, 0, r + e, -90, 90) },
+      });
+      break;
+    }
+    case 'torus': {
+      const R = P.major_diameter! / 2, rm = P.minor_diameter! / 2;
+      if (!radial) break;
+      const qx = rho - R, qz = p.z, q = Math.hypot(qx, qz);
+      if (q < 1e-9 || Math.abs(q - rm) > Math.max(0.05, rm * 0.02)) break;
+      add({
+        name: 'surface', param: 'minor_diameter', label: 'Thickness', start: rm * 2, rate: 2,
+        normal: radial.clone().multiplyScalar(qx / q).add(new Vector3(0, 0, qz / q)), miss: Math.abs(q - rm),
+        surface: { centre: [0, 0], theta: [0, 360], profile: (e) => arc(R, 0, rm + e, 0, 360) },
+      });
+      break;
+    }
+    case 'slot': {
+      const w = P.width!, L = P.length!, h = P.height!, r = w / 2, off = (L - w) / 2;
+      if (!near(p.z, -h / 2, h / 2)) break;
+      for (const side of [1, -1]) {
+        const dx = p.x - side * off;
+        if (dx * side < -0.05) continue;
+        const q = Math.hypot(dx, p.y);
+        if (q < 1e-9 || Math.abs(q - r) > Math.max(0.05, r * 0.02)) continue;
+        const dir = new Vector3(side, 0, 0);
+        add({
+          name: side > 0 ? 'end +x' : 'end -x', param: 'length', label: 'Length', start: L, rate: 1,
+          normal: new Vector3(dx / q, p.y / q, 0), axis: dir, shift: dir, miss: Math.abs(q - r),
+          surface: { centre: [side * off, 0], theta: side > 0 ? [-90, 90] : [90, 270], profile: (e) => [[r + e, -h / 2], [r + e, h / 2]] },
+        });
+      }
+      break;
+    }
+  }
+  found.sort((a, b) => a.miss - b.miss);
+  return found[0] ?? null;
+}
+
+/** Points on a circle in the [radius, z] plane, from angle a0 to a1 in degrees. */
+function arc(cx: number, cz: number, r: number, a0: number, a1: number): Vec2[] {
+  const n = Math.max(8, Math.ceil(Math.abs(a1 - a0) / 6));
+  return Array.from({ length: n + 1 }, (_, i) => {
+    const a = MathUtils.degToRad(a0 + ((a1 - a0) * i) / n);
+    return [cx + r * Math.cos(a), cz + r * Math.sin(a)] as Vec2;
+  });
+}
+
+/**
+ * The round face of a simple part under the pointer: `hit` is the world point, `normalW`
+ * the body's outward normal there. Dragging it changes the part's diameter (a slot end: its length).
+ */
+export function findRound(doc: Doc, engine: GeometryEngine, bodyId: string, hit: Vector3, normalW: Vector3): Resize | null {
+  const body = doc.nodes[bodyId];
+  if (!body) return null;
+  const bodyW = worldMatrix(doc, bodyId);
+  const toBody = bodyW.clone().invert();
+  const placements: { id: string; M: Matrix4 }[] = [];
+  const walk = (id: string, parent: Matrix4) => {
+    const n = doc.nodes[id];
+    if (!n || placements.length > 4000) return;
+    const M = parent.clone().multiply(localMatrix(n));
+    if (n.kind === 'part') { if (ROUND_SHAPES.has(n.shape)) placements.push({ id, M }); return; }
+    if (n.kind === 'combine') { for (const c of n.children) walk(c, M); return; }
+    for (const inst of patternInstances(n.pattern)) for (const c of n.children) walk(c, M.clone().multiply(inst));
+  };
+  walk(bodyId, bodyW.clone().multiply(localMatrix(body).invert()));
+
+  let best: (Resize & { miss: number }) | null = null;
+  for (const { id, M } of placements) {
+    const n = getNode(doc, id);
+    if (n.kind !== 'part') continue;
+    const inv = M.clone().invert();
+    const f = roundFaceAt(n, hit.clone().applyMatrix4(inv), normalW.clone().transformDirection(inv));
+    if (!f) continue;
+    const sign: 1 | -1 = normalW.clone().transformDirection(inv).dot(f.normal) > 0 ? 1 : -1;
+    // the drag runs out of the body's material, whichever way the part's material lies
+    const axis = (f.axis ?? f.normal).clone().transformDirection(M).multiplyScalar(sign);
+    const shift = f.shift ? f.shift.clone().applyMatrix4(new Matrix4().extractRotation(localMatrix(n))) : new Vector3();
+    if (best && (best.sign > sign || (best.sign === sign && best.miss <= f.miss))) continue;
+    best = {
+      kind: 'resize', bodyId, partId: id, partName: n.name, param: f.param, label: f.label,
+      start: f.start, sign, rate: f.rate, linked: f.linked, hole: f.hole,
+      startPos: [...n.position], shift: [shift.x, shift.y, shift.z],
+      axis: [axis.x, axis.y, axis.z],
+      round: { key: `${id}:${f.name}:${M.elements.map((v) => v.toFixed(3)).join(',')}`, tris: surfaceTris(f, sign, toBody.clone().multiply(M), engine.localSolid(doc, bodyId)?.boundingBox(), M, bodyW) },
+      miss: f.miss,
+    };
+  }
+  if (!best) return null;
+  const { miss: _miss, ...pp } = best;
+  void _miss;
+  return pp;
+}
+
+/**
+ * Triangles of a round face in the body's frame, lifted a hair off the surface on the
+ * body's outside so the highlight is not hidden by the facets. Clipped to the body's
+ * height range, so a cutter that pokes out of a plate is not drawn in the air.
+ */
+function surfaceTris(f: RoundFace, sign: 1 | -1, toBodyFrame: Matrix4, bodyBox: { min: ArrayLike<number>; max: ArrayLike<number> } | undefined, M: Matrix4, bodyW: Matrix4): number[] {
+  const radius = Math.max(...f.surface.profile(0).map(([r]) => Math.abs(r)), 1);
+  const lift = sign * Math.max(0.03, radius * 0.004);
+  let zmin = -Infinity, zmax = Infinity;
+  if (bodyBox) {
+    // the body's box corners, in the part's frame
+    const toPart = M.clone().invert().multiply(bodyW);
+    const zs: number[] = [];
+    for (const x of [bodyBox.min[0], bodyBox.max[0]]) for (const y of [bodyBox.min[1], bodyBox.max[1]]) for (const z of [bodyBox.min[2], bodyBox.max[2]]) {
+      zs.push(new Vector3(x, y, z).applyMatrix4(toPart).z);
+    }
+    zmin = Math.min(...zs);
+    zmax = Math.max(...zs);
+  }
+  const prof = f.surface.profile(lift);
+  const [t0, t1] = f.surface.theta;
+  const steps = Math.max(8, Math.ceil(Math.abs(t1 - t0) / 5));
+  const [cx, cy] = f.surface.centre;
+  const at = (r: number, z: number, i: number) => {
+    const a = MathUtils.degToRad(t0 + ((t1 - t0) * i) / steps);
+    return new Vector3(cx + r * Math.cos(a), cy + r * Math.sin(a), z).applyMatrix4(toBodyFrame);
+  };
+  const out: number[] = [];
+  for (let k = 0; k + 1 < prof.length; k++) {
+    let [ra, za] = prof[k], [rb, zb] = prof[k + 1];
+    // clip the profile piece to the body's height range
+    const lo = Math.max(zmin, Math.min(za, zb)), hi = Math.min(zmax, Math.max(za, zb));
+    if (hi < lo) continue;
+    if (Math.abs(zb - za) > 1e-9) {
+      const lerp = (z: number) => ra + ((rb - ra) * (z - za)) / (zb - za);
+      const [ca, cb] = za < zb ? [lo, hi] : [hi, lo];
+      [ra, rb] = [lerp(ca), lerp(cb)];
+      [za, zb] = [ca, cb];
+    }
+    for (let i = 0; i < steps; i++) {
+      const a0 = at(ra, za, i), a1 = at(ra, za, i + 1), b0 = at(rb, zb, i), b1 = at(rb, zb, i + 1);
+      for (const v of [a0, a1, b1, a0, b1, b0]) out.push(v.x, v.y, v.z);
+    }
+  }
+  return out;
+}
+
+/** The size a resize drag of `distance` mm leaves, before any screw-size step. */
+function resized(pp: PushPull & { kind: 'resize' }, distance: number): number {
+  return Math.max(MIN_SIZE, pp.start + pp.sign * (pp.rate ?? 1) * distance);
+}
+
+/**
+ * Snaps a drag so the size it leaves is a whole number of `step` mm (a 46.5 mm part
+ * steps to 47, 48...), and returns the distance that gives it. Holes that step
+ * through screw sizes are not snapped.
+ */
+export function snapPushPull(pp: PushPull, raw: number, step: number): number {
+  const r = (v: number) => Number(v.toFixed(4));
+  if (pp.kind !== 'resize') return r(Math.round(raw / step) * step);
+  if (pp.hole && pp.hole.mode !== 'custom') return r(raw);
+  const k = pp.sign * (pp.rate ?? 1);
+  const size = Math.round((pp.start + k * raw) / step) * step;
+  return r((size - pp.start) / k);
+}
+
 /** Changes `doc` to show the face moved by `distance` mm along its outward normal. */
 export function applyPushPull(doc: Doc, pp: PushPull, distance: number): void {
   if (pp.kind === 'resize') {
-    const value = Math.max(MIN_SIZE, pp.start + pp.sign * distance);
-    const grow = value - pp.start;
+    const value = resized(pp, distance);
     const n = getNode(doc, pp.partId);
-    updateNode(doc, pp.partId, { params: { [pp.param]: round(value) } });
+    if (pp.hole) {
+      const screw = pp.hole.mode === 'custom' ? null : nearestScrew(pp.hole, value);
+      updateNode(doc, pp.partId, {
+        params: screw ? { size: screw.size } : { size: CUSTOM_HOLE, diameter: round(value) },
+        name: holeName(n.name, screw ? screw.size : null, screw ? screw.diameter : round(value)),
+      });
+      return;
+    }
+    const grow = value - pp.start;
+    const params: Partial<ShapeParams> = { [pp.param]: round(value) };
+    for (const l of pp.linked ?? []) params[l.param] = round(Math.max(MIN_SIZE, l.start + pp.sign * l.rate * distance)) as never;
+    updateNode(doc, pp.partId, { params });
     n.position = pp.startPos.map((v, i) => round(v + pp.shift[i] * grow / 2)) as Vec3;
     return;
   }
@@ -176,10 +485,42 @@ export function applyPushPull(doc: Doc, pp: PushPull, distance: number): void {
   combine(doc, out ? 'union' : 'subtract', pp.bodyId, [part], `${pp.bodyName} ${out ? 'extruded' : 'pocketed'}`);
 }
 
+/**
+ * A hole's name after its size changes. Names Kerf made ("Ø30 mm hole", "M5 clearance
+ * hole", "M5 hole (Ø5.5 mm)") follow the new size; a name someone typed is kept.
+ */
+export function holeName(name: string, size: string | null, diameter: number): string {
+  const tail = / \d+$/.exec(name)?.[0] ?? '';
+  const base = name.slice(0, name.length - tail.length);
+  if (/^Ø[\d.]+ mm hole$/.test(base) || (!size && /^M[\d.]+ (clearance |tapped )?hole\b/.test(base))) {
+    return size ? `${size} hole (Ø${fmt(diameter)} mm)${tail}` : `Ø${fmt(diameter)} mm hole${tail}`;
+  }
+  if (size && /^M[\d.]+ /.test(base)) return base.replace(/^M[\d.]+/, size).replace(/\(Ø[\d.]+ mm\)/, `(Ø${fmt(diameter)} mm)`) + tail;
+  return name;
+}
+
+/** The screw size whose bore (or, for `head`, whose counterbore or countersink) is nearest `target` mm across. */
+function nearestScrew(h: NonNullable<(PushPull & { kind: 'resize' })['hole']>, target: number): { size: string; diameter: number } {
+  let best = { size: '', diameter: 0 }, bestD = Infinity;
+  for (const spec of HOLE_TABLE) {
+    let g;
+    try { g = holeGeometry(spec.size, h.fit, h.head); } catch { continue; }
+    if (g.headDepth >= h.depth) continue;
+    const d = h.mode === 'head' ? g.headDiameter : g.diameter;
+    if (Math.abs(d - target) < bestD - 1e-9) { bestD = Math.abs(d - target); best = { size: spec.size, diameter: d }; }
+  }
+  return best;
+}
+
 /** Short text for the drag label, such as "Height 46 mm"; with `done`, a sentence for the status bar. */
 export function pushPullLabel(pp: PushPull, distance: number, done = false): string {
   if (pp.kind === 'resize') {
-    const size = `${fmt(Math.max(MIN_SIZE, pp.start + pp.sign * distance))} mm`;
+    if (pp.hole && pp.hole.mode !== 'custom') {
+      const s = nearestScrew(pp.hole, resized(pp, distance));
+      const what = pp.hole.mode === 'head' ? `${pp.hole.head} ${fmt(s.diameter)} mm` : `${fmt(s.diameter)} mm`;
+      return done ? `${pp.partName}: now a hole for ${s.size} (${what})` : `Hole for ${s.size} (${what})`;
+    }
+    const size = `${fmt(resized(pp, distance))} mm`;
     return done ? `${pp.partName}: ${pp.label.toLowerCase()} is now ${size}` : `${pp.label} ${size}`;
   }
   if (Math.abs(distance) < MIN_SIZE / 2) return 'Drag to extrude';

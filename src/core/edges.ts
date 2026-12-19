@@ -7,9 +7,12 @@
  * including bodies made with Join and Cut.
  *
  * A curved edge, where a flat face meets a round side (the rim of a cylinder,
- * the edge of a hole, the rounded corners of an outline), is rounded the same
- * way along each of the narrow flat facets the round side is made of. Each
- * piece reaches a little past its ends so the pieces meet with no gaps.
+ * the edge of a hole, the rounded ends of a slot), is rounded by sweeping the
+ * same corner profile along it as one piece: the profile sits at each corner
+ * of the round side's facets, mitred, so the round's facets line up with the
+ * round side's and nothing overlaps. Straight edges that carry on from a
+ * curved one in the same direction (the sides of a slot) join the sweep, so a
+ * whole rim is rounded in one smooth piece.
  */
 import type { CrossSection, Manifold, Mat4, Vec2 as MVec2 } from 'manifold-3d';
 import type { EdgeMod, Vec3 } from './types';
@@ -421,31 +424,180 @@ export function sharpTooBig(e: SharpEdge, kind: EdgeMod['kind'], size: number): 
   return `A ${mm(size)} mm ${kind === 'round' ? 'round' : 'bevel'} is wider than the face beside the edge (${mm(w)} mm): use ${mm(most)} mm or less.`;
 }
 
-/** The pieces that round or bevel a curved edge: the corner profile run along each facet, each a little past its ends. */
+/** The piece that rounds or bevels a curved edge: the corner profile swept along it. */
 export function curvedTools(e: CurvedEdge, kind: EdgeMod['kind'], size: number): Manifold[] {
   const why = curvedTooBig(e, kind, size);
   if (why) throw new Error(why);
-  const n = e.normals.length;
-  const ext = (i: number, j: number) => {
-    if (j < 0 || j >= n) return 0;
-    const turn = Math.acos(Math.max(-1, Math.min(1, dot(e.normals[i], e.normals[j]))));
-    return setback({ n1: e.n1, n2: e.normals[i] }, kind, size) * Math.tan(Math.min(turn, 1.2) / 2) + 0.002;
-  };
-  const out: Manifold[] = [];
-  for (let i = 0; i < n; i++) {
-    const a = e.pts[i], b = e.pts[(i + 1) % e.pts.length];
-    const L = len(sub(b, a));
-    if (L < 1e-6) continue;
-    const d = mul(sub(b, a), 1 / L);
-    const before = ext(i, e.closed ? (i - 1 + n) % n : i - 1);
-    const after = ext(i, e.closed ? (i + 1) % n : i + 1);
-    const piece: SharpEdge = {
-      a: sub(a, mul(d, before)), b: add(b, mul(d, after)),
-      n1: e.n1, n2: e.normals[i], convex: e.convex, length: L + before + after,
-    };
-    out.push(edgeTool(piece, kind, size));
+  return [sweepTool({ n1: e.n1, pts: e.pts, normals: e.normals, closed: e.closed, convex: e.convex }, kind, size)];
+}
+
+/** A chain of edges along one flat face (normal n1): its corners, and the other face's outward normal along each piece. */
+export interface SweepPath {
+  n1: Vec3;
+  pts: Vec3[];
+  /** One per piece: pts[i] to pts[i + 1] (and back to pts[0] when closed). */
+  normals: Vec3[];
+  closed: boolean;
+  convex: boolean;
+}
+
+/**
+ * The corner profile of a round or bevel across an edge between faces with
+ * normals n1 and n2, as offsets from a point on the edge: a whisker past face
+ * 1, the arc (or the bevel), a whisker past face 2, and a point just outside
+ * the corner. `steps` is how many pieces the arc is made of.
+ */
+export function cornerProfile(n1: V, n2: V, convex: boolean, kind: EdgeMod['kind'], size: number, steps: number): V[] {
+  const k = Math.max(-1, Math.min(1, dot(n1, n2)));
+  const eps = Math.max(0.01, size * 0.02);
+  const s = convex ? -1 : 1;
+  const pts: V[] = [];
+  if (kind === 'chamfer') {
+    const into1 = mul(unit(sub(n2, mul(n1, k))), s), into2 = mul(unit(sub(n1, mul(n2, k))), s);
+    const p1 = mul(into1, size), p2 = mul(into2, size);
+    pts.push(add(p1, mul(n1, -s * eps)), p1, p2, add(p2, mul(n2, -s * eps)));
+  } else {
+    const c = mul(add(n1, n2), (s * size) / (1 + k));
+    const p1 = sub(c, mul(n1, s * size));
+    const p2 = sub(c, mul(n2, s * size));
+    const u1 = unit(sub(p1, c)), u2 = unit(sub(p2, c));
+    const ang = Math.acos(Math.max(-1, Math.min(1, dot(u1, u2))));
+    const w = unit(sub(u2, mul(u1, dot(u1, u2))));
+    pts.push(add(p1, mul(n1, -s * eps)));
+    for (let i = 0; i <= steps; i++) {
+      const t = (ang * i) / steps;
+      pts.push(add(c, mul(add(mul(u1, Math.cos(t)), mul(w, Math.sin(t))), size)));
+    }
+    pts.push(add(p2, mul(n2, -s * eps)));
+  }
+  pts.push(mul(add(n1, n2), -s * eps));
+  return pts;
+}
+
+/** How many pieces the arc of a round across faces n1 and n2 is made of. */
+function arcSteps(n1: V, n2: V, size: number): number {
+  const ang = Math.PI - Math.acos(Math.max(-1, Math.min(1, dot(n1, n2))));
+  // the arc turns through the angle between the faces' normals
+  const turn = Math.PI - ang;
+  return Math.max(4, Math.ceil((turn * size) / 0.35), Math.ceil(turn / ((3 * Math.PI) / 180)));
+}
+
+/**
+ * The solid swept along a chain of edges with the corner profile: at each
+ * corner the profile lies in the plane halfway between the pieces either side
+ * (stretched across so both pieces keep the right size), and neighbouring
+ * profiles are joined by flat strips. Open chains end square.
+ */
+export function sweepTool(path: SweepPath, kind: EdgeMod['kind'], size: number): Manifold {
+  const { Manifold: M, Mesh } = kernel();
+  const { n1, pts, normals, closed, convex } = path;
+  const K = pts.length;
+  const segs = normals.length;
+  const dirOf = (i: number) => unit(sub(pts[(i + 1) % K], pts[i]));
+  let steps = 4;
+  if (kind === 'round') for (const n of normals) steps = Math.max(steps, arcSteps(n1, n, size));
+  const rings: V[][] = [];
+  for (let k = 0; k < K; k++) {
+    const inSeg = k > 0 ? k - 1 : closed ? segs - 1 : -1;
+    const outSeg = k < segs ? k : -1;
+    const nv = inSeg >= 0 && outSeg >= 0 ? unit(add(normals[inSeg], normals[outSeg])) : normals[outSeg >= 0 ? outSeg : inSeg];
+    const dIn = inSeg >= 0 ? dirOf(inSeg) : null, dOut = outSeg >= 0 ? dirOf(outSeg) : null;
+    const m = dIn && dOut ? unit(add(dIn, dOut)) : (dOut ?? dIn)!;
+    // cos of half the turn: how much the profile stretches across the corner
+    const half = dOut ? dot(m, dOut) : 1;
+    const stretch = 1 / Math.max(0.5, half);
+    const h = unit(cross(m, n1));
+    rings.push(cornerProfile(n1, nv, convex, kind, size, steps).map((o) => add(pts[k], add(o, mul(h, dot(o, h) * (stretch - 1))))));
+  }
+  const P = rings[0].length;
+  const verts = new Float32Array(K * P * 3);
+  rings.forEach((r, k) => r.forEach((p, j) => verts.set(p, (k * P + j) * 3)));
+  const tris: number[] = [];
+  const at = (k: number, j: number) => (k % K) * P + (j % P);
+  for (let k = 0; k < segs; k++) {
+    for (let j = 0; j < P; j++) {
+      const a0 = at(k, j), a1 = at(k, j + 1), b0 = at(k + 1, j), b1 = at(k + 1, j + 1);
+      tris.push(a0, a1, b1, a0, b1, b0);
+    }
+  }
+  if (!closed) {
+    const c = P - 1, e = (K - 1) * P;
+    for (let j = 0; j + 2 < P; j++) {
+      tris.push(c, j + 1, j);
+      tris.push(e + c, e + j, e + j + 1);
+    }
+  }
+  const make = () => new M(new Mesh({ numProp: 3, vertProperties: verts, triVerts: new Uint32Array(tris) }));
+  let out = make();
+  if (out.volume() < 0) {
+    out.delete();
+    for (let i = 0; i < tris.length; i += 3) { const x = tris[i + 1]; tris[i + 1] = tris[i + 2]; tris[i + 2] = x; }
+    out = make();
+  }
+  if (out.status() !== 'NoError' || out.isEmpty()) {
+    out.delete();
+    throw new Error('That round could not be made along this edge. Try a smaller size.');
   }
   return out;
+}
+
+/**
+ * Joins curved edges and the straight edges that carry on from them in the
+ * same direction (a slot's rim: two arcs and two straight sides) into chains
+ * to sweep as one piece. Only edges rounded or bevelled by the same amount,
+ * on the same flat face and the same kind of corner, are joined.
+ */
+export function joinPaths(curved: SweepPath[], straight: SharpEdge[]): { paths: SweepPath[]; leftover: SharpEdge[] } {
+  const cosFace = Math.cos((2 * Math.PI) / 180), cosTurn = Math.cos((25 * Math.PI) / 180);
+  const near = (a: V, b: V) => len(sub(a, b)) < 1e-3;
+  const paths = curved.map((c) => ({ ...c, pts: [...c.pts], normals: [...c.normals] }));
+  const left = new Set(straight);
+  // a straight edge as a one-piece path on the face n1, if it has a face facing that way
+  const asPath = (e: SharpEdge, n1: V, convex: boolean): SweepPath | null => {
+    if (e.convex !== convex) return null;
+    if (dot(e.n1, n1) > cosFace) return { n1, pts: [e.a, e.b], normals: [e.n2], closed: false, convex };
+    if (dot(e.n2, n1) > cosFace) return { n1, pts: [e.a, e.b], normals: [e.n1], closed: false, convex };
+    return null;
+  };
+  const reverse = (q: SweepPath): SweepPath => ({ ...q, pts: [...q.pts].reverse(), normals: [...q.normals].reverse() });
+  // tries to add a piece at the end of p; true when something was added
+  const extend = (p: SweepPath, pool: SweepPath[], fromStraight: boolean): boolean => {
+    const end = p.pts[p.pts.length - 1], endN = p.normals[p.normals.length - 1];
+    for (let i = 0; i < pool.length; i++) {
+      let q = pool[i];
+      if (q === p || q.closed || q.convex !== p.convex || dot(q.n1, p.n1) < cosFace) continue;
+      if (near(q.pts[q.pts.length - 1], end)) q = reverse(q);
+      if (!near(q.pts[0], end) || dot(q.normals[0], endN) < cosTurn) continue;
+      p.pts.push(...q.pts.slice(1));
+      p.normals.push(...q.normals);
+      pool.splice(i, 1);
+      if (fromStraight) left.delete((q as SweepPath & { src?: SharpEdge }).src!);
+      return true;
+    }
+    return false;
+  };
+  const out: SweepPath[] = [];
+  const pool = [...paths];
+  while (pool.length) {
+    let p = pool.shift()!;
+    if (!p.closed) {
+      for (let pass = 0; pass < 2; pass++) {
+        for (;;) {
+          const straights = [...left].map((e) => Object.assign(asPath(e, p.n1, p.convex) ?? { n1: [0, 0, 0] as V, pts: [], normals: [], closed: true, convex: p.convex }, { src: e }))
+            .filter((q) => q.pts.length);
+          if (extend(p, pool, false) || extend(p, straights, true)) continue;
+          break;
+        }
+        p = reverse(p);
+      }
+      if (p.pts.length > 3 && near(p.pts[0], p.pts[p.pts.length - 1]) && dot(p.normals[0], p.normals[p.normals.length - 1]) > cosTurn) {
+        p.pts.pop();
+        p.closed = true;
+      }
+    }
+    out.push(p);
+  }
+  return { paths: out, leftover: [...left] };
 }
 
 /** How far a round or bevel of this size reaches across each face from the edge. */
@@ -524,20 +676,34 @@ export function applyEdgeMods(solid: Manifold, mods: EdgeMod[]): { solid: Manifo
   const reach = Math.max(5, 0.5 * Math.hypot(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2]));
   const cuts: Manifold[] = [], fills: Manifold[] = [];
   const missing: number[] = [];
+  // edges found for each size of round or bevel, so tangent neighbours can be swept together
+  const groups = new Map<string, { kind: EdgeMod['kind']; size: number; curved: CurvedEdge[]; sharp: SharpEdge[] }>();
   try {
     mods.forEach((mod, i) => {
+      const key = `${mod.kind}:${mod.size}`;
+      let g = groups.get(key);
+      if (!g) groups.set(key, (g = { kind: mod.kind, size: mod.size, curved: [], sharp: [] }));
       if (mod.curve) {
         const c = findCurved(curved, mod, reach);
         if (!c) { missing.push(i); return; }
-        (c.convex ? cuts : fills).push(...curvedTools(c, mod.kind, mod.size));
+        const why = curvedTooBig(c, mod.kind, mod.size);
+        if (why) throw new Error(why);
+        if (!g.curved.includes(c)) g.curved.push(c);
         return;
       }
       const e = findEdge(edges, mod, reach);
       if (!e) { missing.push(i); return; }
       const why = sharpTooBig(e, mod.kind, mod.size);
       if (why) throw new Error(why);
-      (e.convex ? cuts : fills).push(edgeTool(e, mod.kind, mod.size));
+      if (!g.sharp.includes(e)) g.sharp.push(e);
     });
+    for (const g of groups.values()) {
+      const { paths, leftover } = g.curved.length
+        ? joinPaths(g.curved.map((c) => ({ n1: c.n1, pts: c.pts, normals: c.normals, closed: c.closed, convex: c.convex })), g.sharp)
+        : { paths: [], leftover: g.sharp };
+      for (const p of paths) (p.convex ? cuts : fills).push(sweepTool(p, g.kind, g.size));
+      for (const e of leftover) (e.convex ? cuts : fills).push(edgeTool(e, g.kind, g.size));
+    }
   } catch (err) {
     for (const t of [...cuts, ...fills]) t.delete();
     throw err;
@@ -546,6 +712,11 @@ export function applyEdgeMods(solid: Manifold, mods: EdgeMod[]): { solid: Manifo
   try {
     if (cuts.length) { const next = M.difference([out, ...cuts]); out.delete(); out = next; }
     if (fills.length) { const next = M.union([out, ...fills]); out.delete(); out = next; }
+    // a round meets the faces either side of it at a tangent, which leaves slivers: fold them away
+    // (nothing moves by more than a micron)
+    const tidy = out.simplify(1e-3);
+    out.delete();
+    out = tidy;
   } finally {
     for (const t of [...cuts, ...fills]) t.delete();
   }

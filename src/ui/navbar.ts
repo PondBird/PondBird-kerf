@@ -1,7 +1,7 @@
 /**
  * The navigation bar along the bottom of the 3D view: what a left-drag does
- * (orbit, pan or zoom), look straight at a face, fit, and the display
- * settings (visual style, ground grid, the origin, perspective) and snaps.
+ * (orbit, pan or zoom), look straight at a face, fit, see-through, and the
+ * display settings (visual style, ground grid, the origin, perspective) and snaps.
  */
 import { Vector3 } from 'three';
 import type { App } from '../app';
@@ -30,6 +30,7 @@ export function createNavBar(app: App) {
   });
   const fit = btn('fit', 'Fit (Shift+F): everything, or the selection', () => (app.store.selection.length ? vp().fitSelection() : vp().fitAll()));
   const home = btn('home', 'Home view (Home)', () => goHome(app));
+  const seeThrough = btn('seethrough', 'See-through (X): look inside the design, with every edge still drawn', () => toggleSeeThrough(app));
   const display = btn('display', 'Display settings', (e) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const s = vp().visualStyle;
@@ -38,6 +39,7 @@ export function createNavBar(app: App) {
       { label: 'Shaded', checked: s === 'shaded', action: () => { vp().setVisualStyle('shaded'); app.emit(); } },
       { label: 'Shaded with visible edges', checked: s === 'edges', action: () => { vp().setVisualStyle('edges'); app.emit(); } },
       { label: 'Wireframe', checked: s === 'wireframe', action: () => { vp().setVisualStyle('wireframe'); app.emit(); } },
+      { label: 'See-through', checked: vp().seeThrough, action: () => toggleSeeThrough(app) },
       'sep',
       { label: 'Ground grid', checked: vp().groundGridVisible, action: () => { vp().setGroundGrid(!vp().groundGridVisible); app.emit(); } },
       { label: 'Origin planes and axes', checked: vp().originShown.size > 0, action: () => {
@@ -65,7 +67,7 @@ export function createNavBar(app: App) {
     menu.style.top = `${Math.max(4, r.top - menu.offsetHeight - 6)}px`;
   });
   const el = h('div', { class: 'nav-bar', role: 'toolbar', 'aria-label': 'Navigation' },
-    orbit, pan, zoom, lookAt, h('span', { class: 'nav-sep' }), fit, home, h('span', { class: 'nav-sep' }), display, snaps);
+    orbit, pan, zoom, lookAt, h('span', { class: 'nav-sep' }), fit, home, h('span', { class: 'nav-sep' }), seeThrough, display, snaps);
 
   function render() {
     const m = vp().navMode;
@@ -73,6 +75,7 @@ export function createNavBar(app: App) {
     pan.setAttribute('aria-pressed', String(m === 'pan'));
     zoom.setAttribute('aria-pressed', String(m === 'zoom'));
     lookAt.setAttribute('aria-pressed', String(looking));
+    seeThrough.setAttribute('aria-pressed', String(vp().seeThrough));
   }
 
   /** A click in the view while Look at is on: true when it was used. */
@@ -89,4 +92,14 @@ export function createNavBar(app: App) {
   };
   const cancel = () => { if (!looking) return false; looking = false; render(); app.setStatus(''); return true; };
   return { el, render, pick, cancel };
+}
+
+/** Turns see-through on or off and says so in the status bar. */
+export function toggleSeeThrough(app: App) {
+  const on = !app.viewport.seeThrough;
+  app.viewport.setSeeThrough(on);
+  app.setStatus(on
+    ? 'See-through: every body is faint so you can see inside; dark edges face you, light ones are behind. Press X to go back to solid.'
+    : '');
+  app.emit();
 }
