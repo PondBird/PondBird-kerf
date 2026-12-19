@@ -1,21 +1,54 @@
 /**
- * Draw: click points on the ground or on a flat face to draw an outline, then
- * close it (click the first point, double-click or Enter) to raise it into a
- * solid or cut it into the part it was drawn on. Rectangles and circles take
- * two clicks. Points snap to the grid, along the axes, and to 15° with Shift.
+ * Draw: click points on the ground or on a flat face to draw an outline (straight
+ * sides, or a smooth curve through the points), then close it (click the first
+ * point, double-click or Enter). It is raised and joined onto the part it was
+ * drawn on, raised as a new part, cut into the part, or spun into a round part.
+ * Rectangles and circles take two clicks. Points snap to the grid, along the
+ * axes, and to 15° with Shift.
  */
 import { BufferGeometry, DoubleSide, Float32BufferAttribute, Mesh, MeshBasicMaterial, ShapeUtils, Vector2, Vector3 } from 'three';
 import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import type { App } from '../app';
 import type { Vec2, Vec3 } from '../core/types';
-import { buildOutline } from '../core/build';
+import { buildOutline, buildSpun } from '../core/build';
+import { combineBodies } from '../core/join';
+import { topLevelOf } from '../core/doc';
 import { COLORS, type ToolHit } from '../viewport/viewport';
 import { h, toast } from '../ui/dom';
 import { dot, rod } from './edges-tool';
 import { numberField, segmented, setting, type BuildTool } from './tool';
 
 const fmt = (v: number) => String(Math.round(v * 10) / 10);
-export type DrawShape = 'outline' | 'rect' | 'circle';
+export type DrawShape = 'outline' | 'curve' | 'rect' | 'circle';
+/** join: raised and joined onto the part drawn on. add: a new part. cut: cut into the part. spin: turned into a round part. */
+export type DrawMode = 'join' | 'add' | 'cut' | 'spin';
+
+/** A smooth closed curve through the points (centripetal Catmull-Rom), as a ring of points. */
+export function smoothRing(pts: Vector2[]): Vector2[] {
+  const n = pts.length;
+  if (n < 3) return pts.map((p) => p.clone());
+  const out: Vector2[] = [];
+  const at = (i: number) => pts[((i % n) + n) % n];
+  for (let i = 0; i < n; i++) {
+    const p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
+    const t01 = Math.max(1e-4, Math.sqrt(p0.distanceTo(p1)));
+    const t12 = Math.max(1e-4, Math.sqrt(p1.distanceTo(p2)));
+    const t23 = Math.max(1e-4, Math.sqrt(p2.distanceTo(p3)));
+    // tangents at p1 and p2, scaled to the span
+    const m1 = p2.clone().sub(p1).add(p1.clone().sub(p0).multiplyScalar(t12 / t01).sub(p2.clone().sub(p0).multiplyScalar(t12 / (t01 + t12))));
+    const m2 = p2.clone().sub(p1).add(p3.clone().sub(p2).multiplyScalar(t12 / t23).sub(p3.clone().sub(p1).multiplyScalar(t12 / (t12 + t23))));
+    const steps = Math.max(6, Math.min(32, Math.round(p1.distanceTo(p2) / 1.5)));
+    for (let k = 0; k < steps; k++) {
+      const t = k / steps, t2 = t * t, t3 = t2 * t;
+      const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+      out.push(new Vector2(
+        h00 * p1.x + h10 * m1.x + h01 * p2.x + h11 * m2.x,
+        h00 * p1.y + h10 * m1.y + h01 * p2.y + h11 * m2.y,
+      ));
+    }
+  }
+  return out;
+}
 
 interface Plane {
   origin: Vector3;
@@ -30,7 +63,9 @@ interface Plane {
 
 export function createDrawTool(app: App): BuildTool {
   const shape = setting<DrawShape>('draw.shape', 'outline');
-  const mode = setting<'add' | 'cut'>('draw.mode', 'add');
+  const mode = setting<DrawMode>('draw.mode', 'join');
+  // click-by-click shapes (the others take two clicks)
+  const multi = () => shape.get() === 'outline' || shape.get() === 'curve';
   const height = setting('draw.height', 10);
   const radius = setting('draw.radius', 0);
   let plane: Plane | null = null;
@@ -87,12 +122,12 @@ export function createDrawTool(app: App): BuildTool {
       if (!p.guides) return r;
       return axis === 'u' ? near(r, p.guides.u, (t) => new Vector2(t, 0)) : near(r, p.guides.v, (t) => new Vector2(0, t));
     };
-    if (shape.get() === 'outline' && pts.length >= 3 && screen(pts[0]).distanceTo(mouse) < 12) {
+    if (multi() && pts.length >= 3 && screen(pts[0]).distanceTo(mouse) < 12) {
       closing = true;
       return pts[0].clone();
     }
     const last = pts[pts.length - 1];
-    if (last && shape.get() === 'outline') {
+    if (last && multi()) {
       const d = q.clone().sub(last);
       if (e.shiftKey && d.length() > 1e-6) {
         const step = Math.PI / 12;
@@ -116,6 +151,7 @@ export function createDrawTool(app: App): BuildTool {
   const outline = (cur: Vector2 | null): Vector2[] => {
     const s = shape.get();
     if (s === 'outline') return cur && !closing ? [...pts, cur] : [...pts];
+    if (s === 'curve') return smoothRing(cur && !closing ? [...pts, cur] : [...pts]);
     if (!pts.length || !cur) return [...pts];
     const a = pts[0];
     if (s === 'rect') return [a, new Vector2(cur.x, a.y), cur, new Vector2(a.x, cur.y)];
@@ -133,10 +169,17 @@ export function createDrawTool(app: App): BuildTool {
     const mid = toWorld(p, ring[0] ?? at ?? new Vector2());
     const wpp = v.worldPerPixel(mid);
     const W = ring.map((q) => toWorld(p, q));
+    const curve = shape.get() === 'curve';
     const closed = shape.get() !== 'outline' || closing;
     for (let i = 0; i + 1 < W.length; i++) v.toolLayer.add(rod(W[i], W[i + 1], 1.4 * wpp, COLORS.dykem, i + 2 === W.length && shape.get() === 'outline' && !closing && at ? 0.7 : 1));
     if (W.length > 2 && closed) v.toolLayer.add(rod(W[W.length - 1], W[0], 1.4 * wpp));
-    if (shape.get() === 'outline') {
+    // spinning: where it turns
+    if (mode.get() === 'spin' && ring.length >= 2) {
+      const left = Math.min(...ring.map((q) => q.x)), lo = Math.min(...ring.map((q) => q.y)), hi = Math.max(...ring.map((q) => q.y));
+      const pad = (hi - lo) * 0.15 + 4 * wpp;
+      v.toolLayer.add(rod(toWorld(p, new Vector2(left, lo - pad)), toWorld(p, new Vector2(left, hi + pad)), 1 * wpp, COLORS.dykemSoft));
+    }
+    if (multi()) {
       pts.forEach((q, i) => v.toolLayer.add(dot(toWorld(p, q), (i === 0 && closing ? 6 : 3.5) * wpp)));
       if (at && !closing) v.toolLayer.add(dot(toWorld(p, at), 3 * wpp, COLORS.dykemSoft));
     } else if (pts[0]) v.toolLayer.add(dot(toWorld(p, pts[0]), 3.5 * wpp));
@@ -164,7 +207,7 @@ export function createDrawTool(app: App): BuildTool {
     }
     // the length of the side being drawn
     const last = pts[pts.length - 1];
-    if (at && last && !closing) {
+    if (at && last && !closing && !curve) {
       const el = document.createElement('div');
       el.className = 'dim-label tool-tag';
       const s = shape.get();
@@ -187,9 +230,10 @@ export function createDrawTool(app: App): BuildTool {
 
   const finish = () => {
     const p = plane;
-    const ring = shape.get() === 'outline' ? pts : outline(at);
+    const s = shape.get();
+    const ring = s === 'outline' ? pts : s === 'curve' ? smoothRing(pts) : outline(at);
     if (!p || ring.length < 3) {
-      toast(shape.get() === 'outline' ? 'An outline needs at least three points.' : 'Click once more to finish.');
+      toast(multi() ? 'An outline needs at least three points.' : 'Click once more to finish.');
       return;
     }
     let m = mode.get();
@@ -197,6 +241,8 @@ export function createDrawTool(app: App): BuildTool {
       toast('A cut has to be drawn on a part. This one is raised from the ground instead.');
       m = 'add';
     }
+    // on the ground there is nothing to add it to
+    if (m === 'join' && !p.body) m = 'add';
     const r = (x: number) => Math.round(x * 1e4) / 1e4;
     const w = (x: Vector3) => [r(x.x), r(x.y), r(x.z)] as Vec3;
     const points = ring.map((q) => [r(q.x), r(q.y)] as Vec2);
@@ -205,12 +251,21 @@ export function createDrawTool(app: App): BuildTool {
       toast('That outline has no area. Draw around a space.', 'error');
       return;
     }
-    const name = shape.get() === 'rect' ? (m === 'cut' ? 'Pocket' : 'Drawn block') : shape.get() === 'circle' ? (m === 'cut' ? 'Round pocket' : 'Drawn disc') : undefined;
-    const res = app.tryApply(m === 'cut' ? 'Cut a drawn outline' : 'Raise a drawn outline', (d) => buildOutline(d, {
-      origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u),
-      points, height: height.get(), mode: m, body: p.body ?? undefined, name,
-      corner_radius: shape.get() === 'circle' ? 0 : radius.get(),
-    }));
+    const name = s === 'rect' ? (m === 'cut' ? 'Pocket' : 'Drawn block') : s === 'circle' ? (m === 'cut' ? 'Round pocket' : 'Drawn disc') : undefined;
+    const label = m === 'cut' ? 'Cut a drawn outline' : m === 'spin' ? 'Spin a drawn side view' : m === 'join' ? 'Add a drawn outline' : 'Raise a drawn outline';
+    let joined = '';
+    const res = app.tryApply(label, (d) => {
+      if (m === 'spin') return { id: buildSpun(d, { origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u), points, name: s === 'circle' ? 'Spun ring' : undefined }).id, body: null };
+      const made = buildOutline(d, {
+        origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u),
+        points, height: height.get(), mode: m === 'cut' ? 'cut' : 'add', body: p.body ?? undefined, name,
+        corner_radius: s === 'circle' || s === 'curve' ? 0 : radius.get(),
+      });
+      if (m !== 'join' || !p.body || !d.nodes[p.body]) return made;
+      const target = topLevelOf(d, p.body);
+      joined = d.nodes[target].name;
+      return { id: made.id, body: combineBodies(d, app.engine, 'union', [target, made.id]).id };
+    });
     if (!res) return;
     app.store.select([res.body ?? res.id]);
     reset();
@@ -218,40 +273,61 @@ export function createDrawTool(app: App): BuildTool {
     draw();
     app.setStatus(m === 'cut'
       ? `Cut ${fmt(height.get())} mm deep. Draw another, or Esc to stop. Its outline is under Parts if you want to change it.`
-      : `Raised ${fmt(height.get())} mm. Drag its faces with Push/pull or change it in Properties. Draw another, or Esc to stop.`);
+      : m === 'spin' ? 'Spun into a round part. Change its outline in Properties, or draw another. Esc stops.'
+        : joined ? `Added ${fmt(height.get())} mm onto ${joined}, as one solid. Draw another, or Esc to stop. Its outline is under Parts if you want to change it.`
+          : `Raised ${fmt(height.get())} mm. Drag its faces with Push/pull or change it in Properties. Draw another, or Esc to stop.`);
   };
 
-  const shapeSeg = segmented('Shape', [['outline', 'Outline', 'Click corner after corner'], ['rect', 'Rectangle', 'Two opposite corners'], ['circle', 'Circle', 'The middle, then the edge']],
+  const shapeSeg = segmented('Shape', [
+    ['outline', 'Outline', 'Straight sides: click corner after corner'],
+    ['curve', 'Curve', 'A smooth curve through the points you click, for rounded and irregular shapes'],
+    ['rect', 'Rectangle', 'Two opposite corners'], ['circle', 'Circle', 'The middle, then the edge']],
     shape.get, (v) => { shape.set(v); reset(); draw(); app.setStatus(tool.hint()); });
-  const modeSeg = segmented('Then', [['add', 'Raise', 'Make a new solid from it'], ['cut', 'Cut in', 'Cut it into the part it is drawn on']],
-    mode.get, (v) => { mode.set(v); draw(); app.setStatus(tool.hint()); });
+  const modeSeg = segmented('Then', [
+    ['join', 'Add on', 'Raise it and join it onto the part it is drawn on, as one solid (on the ground it is a new part)'],
+    ['add', 'New part', 'Raise it as a separate part'],
+    ['cut', 'Cut in', 'Cut it into the part it is drawn on'],
+    ['spin', 'Spin', 'Draw half a side view; it is turned about its left-most edge into a round part, like on a lathe']],
+    mode.get, (v) => { mode.set(v); syncBar(); draw(); app.setStatus(tool.hint()); });
   const heightField = numberField('Height', 'mm', height.get, (v) => { if (v > 0) height.set(v); app.setStatus(tool.hint()); }, { min: 0.2, step: 1, width: 58 });
   const radiusField = numberField('Round corners', 'mm', radius.get, (v) => radius.set(v), { min: 0, step: 0.5, width: 52 });
   const finishBtn = h('button', { class: 'btn small primary', type: 'button', onclick: () => finish() }, 'Finish');
   const undoBtn = h('button', { class: 'btn small', type: 'button', title: 'Remove the last point (Backspace)', onclick: () => { tool.back!(); } }, 'Undo point');
   function syncBar() {
-    const isOutline = shape.get() === 'outline';
-    finishBtn.hidden = undoBtn.hidden = !isOutline;
+    finishBtn.hidden = undoBtn.hidden = !multi();
     finishBtn.disabled = pts.length < 3;
     undoBtn.disabled = !pts.length;
-    radiusField.el.hidden = shape.get() === 'circle';
+    const spin = mode.get() === 'spin';
+    heightField.el.hidden = spin;
+    radiusField.el.hidden = spin || shape.get() === 'circle' || shape.get() === 'curve';
   }
 
-  const tool: BuildTool & { startShape?: DrawShape } = {
+  const tool: BuildTool & { startShape?: DrawShape; startMode?: DrawMode } = {
     kind: 'draw',
     label: 'Draw',
     cursor: 'crosshair',
     bar: h('div', { class: 'tool-controls' }, shapeSeg.el, modeSeg.el, heightField.el, radiusField.el, undoBtn, finishBtn),
     hint() {
       const s = shape.get();
-      const then = mode.get() === 'cut' ? `cut ${fmt(height.get())} mm into the part` : `raised ${fmt(height.get())} mm`;
+      const m = mode.get();
+      const then = m === 'cut' ? `cut ${fmt(height.get())} mm into the part`
+        : m === 'spin' ? 'spun about its left-most edge into a round part'
+          : m === 'join' ? `raised ${fmt(height.get())} mm and joined onto the part it is on`
+            : `raised ${fmt(height.get())} mm`;
       if (!pts.length) {
         const where = app.workPlane ? `Click on the grid on ${app.workPlane.label}` : 'Click on the ground or on a flat face';
+        if (m === 'spin' && multi()) return `${where} to start half a side view, with the axis it turns about on its left. On the ground or a top face it stands up: the drawing's far edge becomes its top. Esc stops.`;
         return s === 'outline' ? `${where} to start an outline (${then}). Esc stops.`
+          : s === 'curve' ? `${where} for the first point of a curve (${then}). Esc stops.`
           : s === 'rect' ? `${where} for one corner of the rectangle. Esc stops.`
           : `${where} for the middle of the circle. Esc stops.`;
       }
-      if (s !== 'outline') return `Click to finish the ${s === 'rect' ? 'rectangle' : 'circle'}; it will be ${then}. Esc starts again.`;
+      if (!multi()) return `Click to finish the ${s === 'rect' ? 'rectangle' : 'circle'}; it will be ${then}. Esc starts again.`;
+      if (s === 'curve') {
+        return pts.length < 3
+          ? 'Click the next point: the curve passes smoothly through every one. Backspace undoes a point.'
+          : `Click more points to shape the curve, or the first point to close it (Enter or double-click also close it). It will be ${then}.`;
+      }
       return pts.length < 3
         ? 'Click the next corner. Shift keeps to 15° steps, Alt turns off the grid. Backspace undoes a point.'
         : `Click the next corner, or the first point to close (Enter or double-click also close it). It will be ${then}.`;
@@ -282,7 +358,7 @@ export function createDrawTool(app: App): BuildTool {
       const q = onPlane(plane, e);
       if (!q) return;
       const p = snap(plane, q, e);
-      if (shape.get() !== 'outline') {
+      if (!multi()) {
         at = p;
         if (p.distanceTo(pts[0]) < 1e-6) return;
         finish();
@@ -300,12 +376,12 @@ export function createDrawTool(app: App): BuildTool {
       app.setStatus(tool.hint());
     },
     dblclick() {
-      if (shape.get() === 'outline' && pts.length >= 3) finish();
+      if (multi() && pts.length >= 3) finish();
     },
     leave() { at = null; candidate = null; draw(); },
     back() {
       if (!pts.length) return false;
-      if (shape.get() === 'outline') pts.pop(); else pts = [];
+      if (multi()) pts.pop(); else pts = [];
       if (!pts.length) plane = null;
       syncBar();
       draw();
@@ -313,7 +389,7 @@ export function createDrawTool(app: App): BuildTool {
       return true;
     },
     key(e) {
-      if (e.key === 'Enter') { finish(); return true; }
+      if (e.key === 'Enter') { if (pts.length) finish(); return true; }
       if (e.key === 'Backspace' || e.key === 'Delete') { tool.back!(); return true; }
       return false;
     },
@@ -322,6 +398,10 @@ export function createDrawTool(app: App): BuildTool {
       if (tool.startShape) {
         if (tool.startShape !== shape.get()) { shape.set(tool.startShape); reset(); shapeSeg.update(); }
         tool.startShape = undefined;
+      }
+      if (tool.startMode) {
+        if (tool.startMode !== mode.get()) { mode.set(tool.startMode); modeSeg.update(); }
+        tool.startMode = undefined;
       }
       syncBar();
     },

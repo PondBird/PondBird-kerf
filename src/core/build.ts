@@ -180,6 +180,45 @@ export function buildOutline(doc: Doc, spec: OutlineSpec): { id: string; body: s
   return { id, body: null };
 }
 
+export interface SpinSpec {
+  /** The sketch plane: a point on it, its normal and the drawing's X direction. */
+  origin: Vec3;
+  normal: Vec3;
+  xAxis: Vec3;
+  /** Half a side view, in plane coordinates, mm, with the axis it turns about on its left. */
+  points: Vec2[];
+  name?: string;
+}
+
+/**
+ * Spins a drawn side view into a round part, like turning it on a lathe. Drawn on
+ * a level surface (the ground, the top of a part) it stands up from where it was
+ * drawn: the drawing's Y becomes the height and it turns about the upright line
+ * through its left-most point. Drawn on an upright plane (a front or side view, the
+ * side of a part) it turns about the line along the drawing's Y through its
+ * left-most point and rests against the plane rather than half inside it.
+ */
+export function buildSpun(doc: Doc, spec: SpinSpec): { id: string } {
+  if (spec.points.length < 3) throw new Error('A side view needs at least 3 points.');
+  const us = spec.points.map((p) => p[0]), vs = spec.points.map((p) => p[1]);
+  const axis = Math.min(...us), base = Math.min(...vs);
+  const radius = Math.max(...us) - axis;
+  if (!(radius > 0.05)) throw new Error('Draw the side view to the right of where it turns: it has no width to spin.');
+  const N = V(spec.normal).normalize();
+  const X = V(spec.xAxis).addScaledVector(N, -V(spec.xAxis).dot(N)).normalize();
+  const Y = new Vector3().crossVectors(N, X);
+  const level = Math.abs(N.z) > 0.9;
+  // the part's own Z is the axis it turns about, its X the drawing's X
+  const origin = V(spec.origin).addScaledVector(X, axis).addScaledVector(level ? new Vector3() : Y, base).addScaledVector(N, level ? 0 : radius);
+  const id = addPart(doc, {
+    shape: 'revolve',
+    name: spec.name ?? 'Spun shape',
+    params: { points: spec.points.map(([u, v]) => [r4(Math.max(0, u - axis)), r4(v - base)] as Vec2), angle: 360 },
+  });
+  place(doc, id, frameFor(level ? origin.addScaledVector(Y, base) : origin, level ? N : Y, X));
+  return { id };
+}
+
 /** Which edges "Round all" and its friends pick. Up and down are the world's, wherever the body is turned. */
 export type EdgeRule = 'all' | 'top' | 'bottom' | 'upright' | 'outside';
 

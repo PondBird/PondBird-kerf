@@ -49,7 +49,7 @@ export interface Commands {
 export function createCommands(app: App, more: { openToolbox: () => void }): Commands {
   const design = () => app.mode === 'design';
   const selected = () => design() && app.store.selection.some((id) => app.store.doc.nodes[id]);
-  const draw = (shape: 'outline' | 'rect' | 'circle') => () => app.startTool('draw', { startShape: shape });
+  const draw = (shape: 'outline' | 'curve' | 'rect' | 'circle', mode?: 'spin') => () => app.startTool('draw', { startShape: shape, startMode: mode });
   const gizmo = (mode: 'translate' | 'rotate') => () => {
     app.stopTool();
     app.viewport.setMeasuring(false);
@@ -81,6 +81,8 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     // sketch
     { id: 'sketch.line', label: 'Line', key: 'L', icon: 'draw', group: 'Sketch', hint: 'Draw an outline corner by corner, then raise or cut it', also: 'sketch outline polyline polygon', enabled: design, run: draw('outline') },
     { id: 'sketch.rect', label: 'Rectangle', key: 'R', icon: 'profile', group: 'Sketch', hint: 'Draw a rectangle by two corners', also: 'sketch square', enabled: design, run: draw('rect') },
+    { id: 'sketch.curve', label: 'Curve', icon: 'draw', group: 'Sketch', hint: 'Draw a smooth curved outline through the points you click', also: 'sketch spline freeform irregular organic blob', enabled: design, run: draw('curve') },
+    { id: 'sketch.spin', label: 'Spin a side view', icon: 'revolve', group: 'Sketch', hint: 'Draw half a side view and turn it into a round part, like on a lathe', also: 'revolve lathe turn vase knob chess piece', enabled: design, run: draw('outline', 'spin') },
     { id: 'sketch.circle', label: 'Circle', key: 'C', icon: 'hole', group: 'Sketch', hint: 'Draw a circle: the middle, then the edge', also: 'sketch round', enabled: design, run: draw('circle') },
     // create
     { id: 'create.extrude', label: 'Extrude', key: 'E', icon: 'extrude', group: 'Create', hint: 'Drag a flat face out to add material, or in to cut', also: 'push pull pad boss', enabled: design, run: pushPull },

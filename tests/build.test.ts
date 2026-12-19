@@ -3,7 +3,10 @@ import { Vector3 } from 'three';
 import { initKernel, GeometryEngine } from '../src/core/kernel';
 import { addPart, createDoc, worldMatrix } from '../src/core/doc';
 import { insertComponent } from '../src/core/components';
-import { addEdges, addMeshingGear, autoConnect, buildOutline, drillHole, roundEdges, thicknessAt } from '../src/core/build';
+import { addEdges, addMeshingGear, autoConnect, buildOutline, buildSpun, drillHole, roundEdges, thicknessAt } from '../src/core/build';
+import { combineBodies } from '../src/core/join';
+import { smoothRing } from '../src/tools/draw-tool';
+import { Vector2 } from 'three';
 import type { Doc, PartNode } from '../src/core/types';
 
 beforeAll(async () => { await initKernel(); });
@@ -48,6 +51,58 @@ describe('beginner building tools', () => {
     expect(m.max).toEqual([20, 10, 14].map((v) => expect.closeTo(v, 4)));
     const down = buildOutline(doc, { origin: [0, 0, 10], normal: [0, 0, 1], xAxis: [1, 0, 0], points: square.map(([x, y]) => [x - 20, y - 20]), height: 3, mode: 'cut', body: block });
     expect(volume(engine, doc, down.body!)).toBeCloseTo(50 * 50 * 10 - 600, 2);
+  });
+
+  it('adds a drawn outline onto the part it was drawn on, as one solid', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const block = addPart(doc, { shape: 'box', name: 'Base', params: { width: 50, depth: 50, height: 10 }, position: [0, 0, 5] });
+    const made = buildOutline(doc, { origin: [0, 0, 10], normal: [0, 0, 1], xAxis: [1, 0, 0], points: [[-5, -5], [5, -5], [5, 5], [-5, 5]], height: 8, mode: 'add', body: block });
+    const joined = combineBodies(doc, engine, 'union', [block, made.id]);
+    expect(doc.order).toEqual([joined.id]);
+    expect(volume(engine, doc, joined.id)).toBeCloseTo(50 * 50 * 10 + 10 * 10 * 8, 2);
+    const s = engine.worldSolid(doc, joined.id)!;
+    // one piece, not two touching
+    expect(s.decompose().length).toBe(1);
+    s.delete();
+  });
+
+  it('draws a smooth closed curve through every clicked point', () => {
+    const pts = [new Vector2(0, 0), new Vector2(30, -5), new Vector2(40, 20), new Vector2(10, 30)];
+    const ring = smoothRing(pts);
+    expect(ring.length).toBeGreaterThan(40);
+    for (const p of pts) expect(Math.min(...ring.map((q) => q.distanceTo(p)))).toBeLessThan(1e-9);
+    // no corners: neighbouring steps turn by only a little
+    let worst = 0;
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[(i + ring.length - 1) % ring.length], b = ring[i], c = ring[(i + 1) % ring.length];
+      const d1 = b.clone().sub(a).normalize(), d2 = c.clone().sub(b).normalize();
+      worst = Math.max(worst, Math.acos(Math.min(1, d1.dot(d2))));
+    }
+    expect((worst * 180) / Math.PI).toBeLessThan(25);
+  });
+
+  it('spins a drawn side view into a round part: standing up from the ground, against an upright plane', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    // half a cup's side, drawn on the ground: 20 mm out from its axis at x = 10, 30 mm tall (drawn along Y)
+    const side: [number, number][] = [[10, 0], [30, 0], [30, 30], [10, 30]];
+    const up = buildSpun(doc, { origin: [0, 0, 0], normal: [0, 0, 1], xAxis: [1, 0, 0], points: side });
+    let s = engine.worldSolid(doc, up.id)!;
+    let b = s.boundingBox();
+    // a cylinder of radius 20 standing on the ground, its axis upright through (10, 0)
+    expect(s.volume()).toBeCloseTo(Math.PI * 400 * 30, -2);
+    expect(b.min).toEqual([-10, -20, 0].map((v) => expect.closeTo(v, 1)));
+    expect(b.max).toEqual([30, 20, 30].map((v) => expect.closeTo(v, 1)));
+    s.delete();
+    // the same drawn on the front view (looking along +Y, so the drawing's Y is up): it turns about an upright line too, in front of the plane
+    const front = buildSpun(doc, { origin: [0, 0, 0], normal: [0, -1, 0], xAxis: [1, 0, 0], points: side });
+    s = engine.worldSolid(doc, front.id)!;
+    b = s.boundingBox();
+    expect(b.min).toEqual([-10, -40, 0].map((v) => expect.closeTo(v, 1)));
+    expect(b.max).toEqual([30, 0, 30].map((v) => expect.closeTo(v, 1)));
+    s.delete();
+    expect(() => buildSpun(doc, { origin: [0, 0, 0], normal: [0, 0, 1], xAxis: [1, 0, 0], points: [[5, 0], [5, 10], [5, 20]] })).toThrow(/no width/);
   });
 
   it('rounds every edge of a plain box with its own setting, and the top edges of anything', () => {

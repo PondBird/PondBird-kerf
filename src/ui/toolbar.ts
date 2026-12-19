@@ -39,7 +39,7 @@ export function createToolbar(app: App) {
     update();
   });
   const toolBtns: Record<Exclude<ToolKind, 'combine'>, HTMLButtonElement> = {
-    draw: tool('draw', 'Draw', 'Draw an outline, rectangle or circle on the ground or a face, then raise it or cut it in (L line, R rectangle, C circle)', () => app.startTool('draw')),
+    draw: tool('draw', 'Draw', 'Draw an outline, a smooth curve, a rectangle or a circle on the ground or a face, then add it onto the part, raise it, cut it in or spin it round (L line, R rectangle, C circle)', () => app.startTool('draw')),
     drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
     edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (F)', () => app.startTool('edges')),
     connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole or a slot, a pin through the end of a bar, or mesh two gears (J)', () => app.startTool('connect')),

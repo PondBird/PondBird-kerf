@@ -32,7 +32,13 @@ Otherwise, to use the assistant on the website, each person connects their own A
 **Design**
 - Solid modelling on the Manifold kernel: box/plate, cylinder, tube, cone, sphere, torus, slot, standard metric holes (M1.6 to M24, ISO 273 close/normal/loose clearance, tap drill, counterbore, countersink), involute spur gears, custom extrusions and revolves.
 - More shapes in a picture gallery (Shapes): wedge, pyramid, hexagon and other polygons, star, raised text, L angle, U channel, box section, T and I beams, and hollow boxes, cups, trays and tubes with a wall thickness and an open top.
-- Draw (`L`, `R` or `C`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Raise it into a new block or cut it in as a pocket or a hole through, with rounded corners if you like.
+- Draw (`L`, `R` or `C`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Pick what it does with the shape:
+  - Add on (the default on a face): it is raised from that face and joined to the part as one solid. Draw again to keep building up an odd shape.
+  - New part: it becomes a separate block.
+  - Cut in: it becomes a pocket or a hole through.
+  - Spin: it is half a side view, turned about its left edge into a round part, like a lathe. Use it for knobs, bottles, wheels and vases.
+
+  Choose Curve to draw a free-form shape: it runs a smooth curve through the points you click. Straight outlines can have rounded corners.
 - Drill (`H`): click a face and the hole is cut there, square to the face: clearance, tapped, counterbored or countersunk holes for M2 to M12 screws, or any diameter. It previews the hole, snaps to the face's middle and to whole millimetres, says how far it is from the middle, and goes right through unless you set a depth.
 - Round (`F`): round or bevel any straight edge of any body. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
 - Align: centre one part inside another, stack it on top, put it beside, make sides flush, or drop parts to the ground.
