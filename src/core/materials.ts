@@ -12,7 +12,11 @@ export interface Material {
   color: string;
   metalness: number;
   roughness: number;
-  group: 'Metal' | 'Plastic' | 'Other';
+  group: 'Metal' | 'Plastic' | 'Rubber and foam' | 'Other';
+  /** Sliding friction against most other materials, for Physics (typical dry values). */
+  friction?: number;
+  /** How much of its speed something keeps when it bounces off this (0 to 1), for Physics. */
+  restitution?: number;
 }
 
 export const MATERIALS: Material[] = [
@@ -31,8 +35,21 @@ export const MATERIALS: Material[] = [
   { id: 'nylon_pa12', name: 'Nylon PA12', density: 1.01, E: 1.7, nu: 0.39, yield: 48, color: '#e4e1d8', metalness: 0, roughness: 0.8, group: 'Plastic' },
   { id: 'acetal_pom', name: 'Acetal (POM)', density: 1.41, E: 2.8, nu: 0.35, yield: 65, color: '#ecebe6', metalness: 0, roughness: 0.5, group: 'Plastic' },
   { id: 'polycarbonate', name: 'Polycarbonate', density: 1.2, E: 2.35, nu: 0.37, yield: 62, color: '#d5dde3', metalness: 0, roughness: 0.4, group: 'Plastic' },
+  { id: 'tpu', name: 'TPU 95A (flexible)', density: 1.21, E: 0.026, nu: 0.48, yield: 35, color: '#5d6b78', metalness: 0, roughness: 0.75, group: 'Rubber and foam', friction: 0.8, restitution: 0.55 },
+  { id: 'rubber', name: 'Rubber (EPDM, 60A)', density: 1.1, E: 0.005, nu: 0.49, yield: 12, color: '#2c2f33', metalness: 0, roughness: 0.9, group: 'Rubber and foam', friction: 1.0, restitution: 0.75 },
+  { id: 'silicone', name: 'Silicone rubber (40A)', density: 1.15, E: 0.0015, nu: 0.49, yield: 7, color: '#d8603f', metalness: 0, roughness: 0.8, group: 'Rubber and foam', friction: 1.1, restitution: 0.6 },
+  { id: 'eva_foam', name: 'EVA foam', density: 0.1, E: 0.0008, nu: 0.3, yield: 1.5, color: '#7aa36b', metalness: 0, roughness: 0.95, group: 'Rubber and foam', friction: 0.7, restitution: 0.15 },
   { id: 'oak', name: 'Oak', density: 0.75, E: 11, nu: 0.35, yield: 40, color: '#b89a72', metalness: 0, roughness: 0.85, group: 'Other' },
 ];
+
+/** Below this stiffness (GPa) a part bends visibly under its own weight and small loads: Physics lets it flex. */
+export const SOFT_E = 0.1;
+
+/** Friction and bounce for Physics, from the material's own values or its kind. */
+export function surfaceOf(m: Material): { friction: number; restitution: number } {
+  const byGroup = { Metal: [0.45, 0.5], Plastic: [0.35, 0.5], 'Rubber and foam': [0.9, 0.6], Other: [0.45, 0.4] }[m.group];
+  return { friction: m.friction ?? byGroup[0], restitution: m.restitution ?? byGroup[1] };
+}
 
 export const DEFAULT_MATERIAL = 'aluminum_6061';
 

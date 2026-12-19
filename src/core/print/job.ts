@@ -31,7 +31,7 @@ export interface PrintJob {
 /** Which bodies to print by default, and the filament the design's materials suggest. */
 export function defaultItems(doc: Doc): { items: PrintItem[]; filament?: string } {
   const ids = printableBodies(doc);
-  const plastic = ids.filter((id) => getMaterial(getNode(doc, id).material).group === 'Plastic' || getNode(doc, id).make?.process === 'print');
+  const plastic = ids.filter((id) => getMaterial(getNode(doc, id).material).group === 'Plastic' || getNode(doc, id).material === 'tpu' || getNode(doc, id).make?.process === 'print');
   const chosen = plastic.length ? plastic : ids;
   const mats = chosen.map((id) => filamentFor(getNode(doc, id).material)?.id).filter(Boolean) as string[];
   return { items: chosen.map((id) => ({ id, copies: 1, orient: 'best' })), filament: mats[0] };
@@ -50,7 +50,7 @@ export async function preparePrint(
   if (filament.needsEnclosure && !printer.enclosed) {
     warnings.push(`${filament.name} tends to warp and crack on an open printer like the ${printer.name}. Print it in an enclosure, use a brim, or choose PETG.`);
   }
-  const metal = items.filter((it) => it.copies > 0 && doc.nodes[it.id] && getMaterial(doc.nodes[it.id].material).group !== 'Plastic').map((it) => doc.nodes[it.id]);
+  const metal = items.filter((it) => it.copies > 0 && doc.nodes[it.id] && !['Plastic', 'Rubber and foam'].includes(getMaterial(doc.nodes[it.id].material).group)).map((it) => doc.nodes[it.id]);
   if (metal.length) {
     const list = metal.slice(0, 3).map((n) => n.name);
     if (metal.length > 3) list.push(`${metal.length - 3} more`);

@@ -1,0 +1,653 @@
+/**
+ * Physics mode, step 1: reads a design into rigid bodies, joints, motors and
+ * gear couplings for the physics engine (src/physics/world.ts).
+ *
+ * - What turns together in Run mode (a gear, its shaft, a motor's rotor) is one
+ *   body, hinged to what holds it: the motor it sits on, or the part its pin turns in.
+ * - Pins that turn freely in holes are hinges; pins in slots slide and turn.
+ * - Other parts that touch are joined, as if glued or bolted, unless set loose.
+ * - Each part weighs what its material and real shape weigh, and spins as its
+ *   shape spins (a rim-heavy wheel keeps going longer).
+ * - Rubber, silicone, TPU and foam parts that are long and thin bend: they are
+ *   split into short pieces joined by springs as stiff as the material.
+ *
+ * Lengths are mm, masses kg, times s. Everything here is in world space as the
+ * design is drawn.
+ */
+import { Matrix4, Quaternion, Vector3 } from 'three';
+import type { Manifold } from 'manifold-3d';
+import type { Doc, DocNode, PhysicsBodySetting, PhysicsSettings } from '../core/types';
+import type { GeometryEngine } from '../core/kernel';
+import { getMaterial, SOFT_E, surfaceOf } from '../core/materials';
+import { componentOf, CONVEYOR_TOP } from '../core/components';
+import { worldMatrix } from '../core/doc';
+import { analyzeMechanism, dcModel, solveMechanism, stepperTorque, withoutRotors, TOUCH, type DcModel, type Mechanism } from '../core/mechanism';
+import { pinPairs } from '../core/linkage';
+import { addDisc, addIntegrals, centreOf, massFrom, meshIntegrals, principal, type M3, type MassProps, type V3 } from './mass';
+
+export const DEFAULT_PHYSICS: PhysicsSettings = { gravity: 9.81, floor: true, bodies: {}, speed: 1 };
+export const EARTH_G = 9.81;
+
+/** The conveyor belt component: its belt surface moves things along. */
+export const CONVEYOR_ID = 'conveyor-belt';
+export const DEFAULT_BELT_SPEED = 100;
+
+export function physicsSettings(doc: Doc): PhysicsSettings {
+  const p = doc.physics;
+  return { ...DEFAULT_PHYSICS, ...p, bodies: p?.bodies ?? {} };
+}
+
+export interface MeshData {
+  positions: Float32Array;
+  indices: Uint32Array;
+}
+
+/** Something drawn: a whole body, a motor without its turning parts, or one of those parts. */
+export interface PhysPiece {
+  /** The top-level body it belongs to. */
+  id: string;
+  role: 'body' | 'still' | 'rotor';
+  /** The node drawn: the body itself, or a rotor part inside a motor. */
+  node: string;
+  /** World mm, where the physics starts. */
+  mesh: MeshData;
+  /** False when the shape has hollows a single convex hull would fill (a plate with a hole, a U bracket). */
+  convex: boolean;
+}
+
+/** A long soft part, split into pieces along its length that bend at springy joints. */
+export interface SoftSpec {
+  /** Unit, along its length. */
+  axis: V3;
+  /** On the centre line. */
+  origin: V3;
+  /** Where it starts and ends along `axis`, from `origin`. */
+  t0: number;
+  t1: number;
+  segments: number;
+  /** Young's and shear modulus, Pa. */
+  E: number;
+  G: number;
+  density: number;
+  /** The pieces, end to end along `axis`: each one's shape and mass (kg/mm³ density applied). */
+  pieces: { mesh: MeshData; mass: MassProps }[];
+}
+
+export interface PhysBody {
+  index: number;
+  name: string;
+  /** Top-level bodies it moves. */
+  bodies: string[];
+  pieces: PhysPiece[];
+  fixed: boolean;
+  mass: MassProps;
+  friction: number;
+  restitution: number;
+  /** Spin at the start: a unit axis and rad/s. */
+  spin?: { axis: V3; omega: number };
+  /** mm/s at the start. */
+  velocity?: V3;
+  soft?: SoftSpec;
+  /** A conveyor's moving surface: a box just proud of the belt, moving along `dir` at `speed` mm/s. */
+  belt?: { speed: number; dir: V3; centre: V3; half: V3; rotation: [number, number, number, number] };
+  /** Gear teeth: kept from colliding with the gears they mesh with (the coupling turns them). */
+  gears: boolean;
+  /** From the design's pose to where the physics starts (gears turned so their teeth sit in gaps). */
+  start: Matrix4;
+}
+
+export interface PhysJoint {
+  /** hinge: turns about `axis` at `at`. slot: also slides along `slide.dir` between lo and hi. weld: held together. */
+  kind: 'hinge' | 'slot' | 'weld';
+  a: number;
+  b: number;
+  at: V3;
+  axis: V3;
+  slide?: { dir: V3; lo: number; hi: number };
+}
+
+export interface PhysMotor {
+  driver: string;
+  name: string;
+  kind: 'dc' | 'stepper' | 'servo' | 'fan';
+  rotor: number;
+  housing: number;
+  /** World, at the start; it turns with the housing. */
+  axis: V3;
+  at: V3;
+  /** Volts at its terminals, signed for direction (DC motors and fans). 0: unpowered. */
+  volts: number;
+  dc?: DcModel;
+  /** Steppers: speed asked for (rad/s, signed) and the torque it has there (N·m). */
+  stepper?: { omega: number; torque: number };
+  /** Servos: angle to head for from the start (rad), whether it sweeps 0 to 180°, and its torque (N·m). */
+  servo?: { target: number; sweep: boolean; torque: number; omega: number };
+}
+
+export interface PhysGear {
+  a: number;
+  b: number;
+  /** Speed of b about axisB per unit speed of a about axisA, each relative to what holds it. */
+  ratio: number;
+  axisA: V3;
+  axisB: V3;
+  /** Points on the two axes, world. */
+  atA: V3;
+  atB: V3;
+  /** The bodies the two gears turn in (their hinge partners), or -1. */
+  supportA: number;
+  supportB: number;
+}
+
+export interface PhysicsModel {
+  bodies: PhysBody[];
+  joints: PhysJoint[];
+  motors: PhysMotor[];
+  gears: PhysGear[];
+  /** Height of the floor's top, or null for no floor. */
+  floor: number | null;
+  /** The design's size, mm (the diagonal of its bounding box). */
+  size: number;
+  /** Fastest expected turning, rad/s: sets how finely time is stepped. */
+  maxOmega: number;
+  gravity: number;
+  notes: string[];
+}
+
+const DIRS: Record<NonNullable<PhysicsBodySetting['launch']>['dir'], V3> = {
+  '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1],
+};
+const RPM = Math.PI / 30;
+const isCutter = (n: DocNode) => n.kind === 'part' && n.shape === 'hole';
+const v3 = (v: Vector3): V3 => [v.x, v.y, v.z];
+
+/** Components are not solid plastic: motors are mostly copper and steel, cells mostly metal. g/cm³. */
+function densityOf(doc: Doc, id: string, n: DocNode): number {
+  const kind = componentOf(doc, id)?.behaviour?.kind;
+  if (kind === 'dc' || kind === 'stepper' || kind === 'servo') return 3.2;
+  if (kind === 'fan') return 0.6;
+  if (kind === 'battery') return 2.6;
+  return getMaterial(n.material).density;
+}
+
+function meshOf(solid: Manifold, transform?: Matrix4): MeshData {
+  const m = solid.getMesh();
+  const n = m.numProp, P = m.vertProperties;
+  const positions = new Float32Array((P.length / n) * 3);
+  const v = new Vector3();
+  for (let i = 0, j = 0; i < P.length; i += n, j += 3) {
+    v.set(P[i], P[i + 1], P[i + 2]);
+    if (transform) v.applyMatrix4(transform);
+    positions[j] = v.x;
+    positions[j + 1] = v.y;
+    positions[j + 2] = v.z;
+  }
+  return { positions, indices: new Uint32Array(m.triVerts) };
+}
+
+function isConvex(solid: Manifold): boolean {
+  const hull = solid.hull();
+  try {
+    const hv = hull.volume();
+    return hv <= 0 || solid.volume() / hv > 0.9;
+  } finally {
+    hull.delete();
+  }
+}
+
+class UnionFind {
+  parent: number[] = [];
+  add(): number {
+    this.parent.push(this.parent.length);
+    return this.parent.length - 1;
+  }
+  find(i: number): number {
+    while (this.parent[i] !== i) i = this.parent[i] = this.parent[this.parent[i]];
+    return i;
+  }
+  union(a: number, b: number) {
+    this.parent[this.find(a)] = this.find(b);
+  }
+}
+
+/** Reads the design into the physics model. */
+export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechanism = analyzeMechanism(doc, engine)): PhysicsModel {
+  const settings = physicsSettings(doc);
+  const notes: string[] = [];
+  const state = solveMechanism(mech, doc.run);
+  const set = (id: string): PhysicsBodySetting => settings.bodies[id] ?? {};
+
+  // the bodies that take part: visible, solid, not wires
+  const tops = doc.order.filter((id) => {
+    const n = doc.nodes[id];
+    return n && n.visible && !isCutter(n) && !n.route;
+  });
+  const solids = new Map<string, Manifold>();
+  const boxes = new Map<string, { min: V3; max: V3 }>();
+  const disposables: Manifold[] = [];
+  try {
+    for (const id of tops) {
+      const s = engine.worldSolid(doc, id);
+      if (!s || s.isEmpty()) {
+        s?.delete();
+        continue;
+      }
+      solids.set(id, s);
+      const b = s.boundingBox();
+      boxes.set(id, { min: [b.min[0], b.min[1], b.min[2]], max: [b.max[0], b.max[1], b.max[2]] });
+    }
+    const present = tops.filter((id) => solids.has(id));
+    const touching = (a: string, b: string, within = TOUCH) => {
+      const A = boxes.get(a), B = boxes.get(b);
+      const sa = solids.get(a), sb = solids.get(b);
+      if (!A || !B || !sa || !sb) return false;
+      for (let k = 0; k < 3; k++) if (A.min[k] - within > B.max[k] || B.min[k] - within > A.max[k]) return false;
+      return sa.minGap(sb, within + 0.01) <= within;
+    };
+
+    // ---------------------------------------------------------------- units
+    // one per turning group (its bodies and its motors' rotors), one per other body
+    const uf = new UnionFind();
+    const unitOf = new Map<string, number>();
+    const groupUnit = new Map<number, number>();
+    const unitGroup = new Map<number, number>();
+    for (const g of mech.groups) {
+      const bodies = g.bodies.filter((b) => solids.has(b));
+      const rotors = g.drivers.some((d) => mech.drivers.find((x) => x.id === d)?.rotors.length);
+      if (!bodies.length && !rotors) continue;
+      const u = uf.add();
+      groupUnit.set(g.index, u);
+      unitGroup.set(u, g.index);
+      for (const b of bodies) unitOf.set(b, u);
+    }
+    for (const id of present) if (!unitOf.has(id)) unitOf.set(id, uf.add());
+    const isGroup = (u: number) => unitGroup.has(u);
+
+    // ---------------------------------------------------------------- joints
+    type RawJoint = Omit<PhysJoint, 'a' | 'b'> & { ua: number; ub: number };
+    const raw: RawJoint[] = [];
+    const hinged = new Set<string>();
+    const pairKey = (a: number, b: number) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    const welds: [number, number][] = [];
+    // motors: the rotor's group turns in the housing
+    const motorJoint = new Map<string, { group: number; housing: number }>();
+    for (const d of mech.drivers) {
+      const housing = unitOf.get(d.id);
+      const gu = groupUnit.get(d.group);
+      if (housing === undefined || gu === undefined) continue;
+      raw.push({ kind: 'hinge', ua: gu, ub: housing, at: v3(d.axis.origin), axis: v3(d.axis.dir) });
+      hinged.add(pairKey(gu, housing));
+      motorJoint.set(d.id, { group: gu, housing });
+    }
+    // pins in holes and slots
+    const { pairs } = pinPairs(doc);
+    for (const p of pairs) {
+      const ua = unitOf.get(p.pinBody), ub = unitOf.get(p.holeBody);
+      if (ua === undefined || ub === undefined || ua === ub) continue;
+      if (p.fit === 'grip') {
+        if (!(isGroup(ua) && isGroup(ub))) welds.push([ua, ub]);
+        continue;
+      }
+      const slide = p.hole.kind === 'slot' && p.hole.slide ? p.hole.slide : null;
+      if (slide) {
+        const dir = new Vector3(...slide.dir).normalize();
+        const centre = new Vector3(...p.hole.origin);
+        const t = p.at.clone().sub(centre).dot(dir);
+        raw.push({ kind: 'slot', ua, ub, at: v3(p.at), axis: v3(p.dir), slide: { dir: v3(dir), lo: -slide.half - t, hi: slide.half - t } });
+      } else {
+        raw.push({ kind: 'hinge', ua, ub, at: v3(p.at), axis: v3(p.dir) });
+      }
+      hinged.add(pairKey(ua, ub));
+    }
+    // a turning group held by nothing else turns on whatever it touches, as Run mode shows it
+    for (const g of mech.groups) {
+      const gu = groupUnit.get(g.index);
+      if (gu === undefined || raw.some((j) => j.ua === gu || j.ub === gu)) continue;
+      const support = present.find((id) => {
+        const u = unitOf.get(id)!;
+        return u !== gu && !isGroup(u) && g.bodies.some((b) => touching(b, id));
+      });
+      if (!support) continue;
+      const su = unitOf.get(support)!;
+      raw.push({ kind: 'hinge', ua: gu, ub: su, at: v3(g.axis.origin), axis: v3(g.axis.dir) });
+      hinged.add(pairKey(gu, su));
+    }
+
+    // ---------------------------------------------------------------- soft parts
+    const softOf = new Map<string, SoftSpec>();
+    for (const id of present) {
+      const n = doc.nodes[id];
+      const m = getMaterial(n.material);
+      if (m.E >= SOFT_E || n.component || set(id).hold === 'fixed' || isGroup(unitOf.get(id)!)) continue;
+      if (raw.some((j) => j.kind !== 'weld' && (j.ua === unitOf.get(id) || j.ub === unitOf.get(id)))) continue;
+      const solid = solids.get(id)!;
+      const spec = softSpec(meshOf(solid), m.E * 1e9, m.nu, m.density * 1e-6);
+      if (spec) {
+        spec.pieces = softPieces(solid, spec);
+        if (spec.pieces.length === spec.segments) softOf.set(id, spec);
+      }
+    }
+
+    // ---------------------------------------------------------------- parts that are joined
+    // pins held tight first: a crank pin pressed into a gear turns with the gear
+    const groupRoots = () => new Set([...unitGroup.keys()].map((u) => uf.find(u)));
+    const hingedRoots = (ra: number, rb: number) => raw.some((j) => j.kind !== 'weld' && pairKey(uf.find(j.ua), uf.find(j.ub)) === pairKey(ra, rb));
+    for (const [a, b] of welds) {
+      const ra = uf.find(a), rb = uf.find(b);
+      const groupsNow = groupRoots();
+      if (ra === rb || hingedRoots(ra, rb) || (groupsNow.has(ra) && groupsNow.has(rb))) continue;
+      uf.union(a, b);
+    }
+    // then parts that touch, as if glued or bolted, unless set loose. Never into something that turns.
+    const isConveyor = (id: string) => componentOf(doc, id)?.def.id === CONVEYOR_ID;
+    // set loose, set spinning or thrown, or on a conveyor: free to move on its own
+    const loose = (id: string) => set(id).hold === 'loose' || !!set(id).spin || !!set(id).launch?.speed || isConveyor(id);
+    for (let i = 0; i < present.length; i++) {
+      for (let j = i + 1; j < present.length; j++) {
+        const a = present[i], b = present[j];
+        const ua = unitOf.get(a)!, ub = unitOf.get(b)!;
+        const ra = uf.find(ua), rb = uf.find(ub);
+        const groupsNow = groupRoots();
+        if (ra === rb || groupsNow.has(ra) || groupsNow.has(rb) || hingedRoots(ra, rb)) continue;
+        if (loose(a) || loose(b)) continue;
+        if (!touching(a, b)) continue;
+        if (softOf.has(a) || softOf.has(b)) {
+          // a soft strip is held where it touches, and bends from there
+          const at = overlapCentre(boxes.get(a)!, boxes.get(b)!);
+          raw.push({ kind: 'weld', ua, ub, at, axis: [0, 0, 1] });
+          continue;
+        }
+        uf.union(ua, ub);
+      }
+    }
+
+    // ---------------------------------------------------------------- bodies
+    const rootIndex = new Map<number, number>();
+    const members = new Map<number, string[]>();
+    for (const id of present) {
+      const r = uf.find(unitOf.get(id)!);
+      if (!members.has(r)) members.set(r, []);
+      members.get(r)!.push(id);
+    }
+    // groups made only of motor rotors have no members yet
+    for (const u of groupUnit.values()) {
+      const r = uf.find(u);
+      if (!members.has(r)) members.set(r, []);
+    }
+    const bodies: PhysBody[] = [];
+    const groupOfRoot = new Map<number, number>();
+    for (const [u, g] of unitGroup) groupOfRoot.set(uf.find(u), g);
+    for (const [root, ids] of members) {
+      const g = groupOfRoot.get(root);
+      const group = g !== undefined ? mech.groups[g] : null;
+      const start = new Matrix4();
+      if (group && group.phase) {
+        const o = group.axis.origin;
+        start.makeTranslation(o.x, o.y, o.z)
+          .multiply(new Matrix4().makeRotationAxis(group.axis.dir, group.phase))
+          .multiply(new Matrix4().makeTranslation(-o.x, -o.y, -o.z));
+      }
+      const moved = group && group.phase ? start : undefined;
+      const pieces: PhysPiece[] = [];
+      let I = new Array(10).fill(0);
+      const ref = centreOfBoxes(ids.map((id) => boxes.get(id)!));
+      let friction = 0, restitution = 0, weight = 0;
+      const addPiece = (piece: PhysPiece, density: number, material: string) => {
+        pieces.push(piece);
+        const part = meshIntegrals(piece.mesh.positions, piece.mesh.indices, density * 1e-6, ref);
+        I = addIntegrals(I, part);
+        const s = surfaceOf(getMaterial(material));
+        friction += s.friction * part[0];
+        restitution += s.restitution * part[0];
+        weight += part[0];
+      };
+      for (const id of ids) {
+        const n = doc.nodes[id];
+        const driver = mech.drivers.find((d) => d.id === id);
+        if (driver?.rotors.length) {
+          const still = engine.worldSolid(withoutRotors(doc, id), id);
+          if (still) {
+            disposables.push(still);
+            addPiece({ id, role: 'still', node: id, mesh: meshOf(still), convex: isConvex(still) }, densityOf(doc, id, n), n.material);
+            continue;
+          }
+        }
+        const solid = solids.get(id)!;
+        addPiece({ id, role: 'body', node: id, mesh: meshOf(solid, moved), convex: isConvex(solid) }, densityOf(doc, id, n), n.material);
+      }
+      // the turning parts of motors this group's shaft is
+      if (group) {
+        for (const did of group.drivers) {
+          const d = mech.drivers.find((x) => x.id === did)!;
+          for (const r of d.rotors) {
+            const s = engine.worldSolid(doc, r);
+            if (!s) continue;
+            disposables.push(s);
+            const rn = doc.nodes[r];
+            addPiece({ id: did, role: 'rotor', node: r, mesh: meshOf(s, moved), convex: isConvex(s) }, getMaterial(rn.material).density, rn.material);
+          }
+        }
+      }
+      if (!pieces.length) continue;
+      const mass = massFrom(I, ref);
+      const index = bodies.length;
+      for (const [u] of unitGroup) if (uf.find(u) === root) rootIndex.set(u, index);
+      for (const id of ids) rootIndex.set(unitOf.get(id)!, index);
+      const fixed = ids.some((id) => set(id).hold === 'fixed' || componentOf(doc, id)?.def.id === CONVEYOR_ID);
+      const body: PhysBody = {
+        index, name: ids.length ? doc.nodes[ids[0]].name + (ids.length > 1 ? ` and ${ids.length - 1} more` : '') : group ? `${mech.drivers.find((d) => d.id === group.drivers[0])?.name ?? 'Motor'} shaft` : 'Part',
+        bodies: ids, pieces, fixed, mass,
+        friction: weight > 0 ? friction / weight : 0.5, restitution: weight > 0 ? restitution / weight : 0.4,
+        gears: !!group?.gears.length, start,
+      };
+      if (ids.length === 1 && softOf.has(ids[0]) && !fixed) body.soft = softOf.get(ids[0]);
+      // spin and launch at the start
+      for (const id of ids) {
+        const s = set(id);
+        if (s.spin && !body.spin) {
+          const local = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[s.spinAxis ?? 'z'] as V3;
+          const q = new Quaternion();
+          worldMatrix(doc, id).decompose(new Vector3(), q, new Vector3());
+          body.spin = { axis: v3(new Vector3(...local).applyQuaternion(q).normalize()), omega: s.spin * RPM };
+        }
+        if (s.launch?.speed && !body.velocity) body.velocity = DIRS[s.launch.dir].map((c) => c * s.launch!.speed) as V3;
+        const c = componentOf(doc, id);
+        if (c?.def.id === CONVEYOR_ID) body.belt = beltOf(c.frame, Number(doc.nodes[id].component?.options.length ?? 300), Number(doc.nodes[id].component?.options.width ?? 60), s.beltSpeed ?? DEFAULT_BELT_SPEED);
+      }
+      bodies.push(body);
+    }
+
+    // ---------------------------------------------------------------- joints between bodies
+    const joints: PhysJoint[] = [];
+    const jointKey = new Set<string>();
+    for (const j of raw) {
+      const a = rootIndex.get(uf.find(j.ua)) ?? rootIndex.get(j.ua), b = rootIndex.get(uf.find(j.ub)) ?? rootIndex.get(j.ub);
+      if (a === undefined || b === undefined || a === b) continue;
+      const key = `${j.kind}|${pairKey(a, b)}|${j.at.map((x) => x.toFixed(1))}`;
+      if (jointKey.has(key)) continue;
+      jointKey.add(key);
+      joints.push({ kind: j.kind, a, b, at: j.at, axis: j.axis, slide: j.slide });
+    }
+    const bodyOfGroup = (g: number) => {
+      const u = groupUnit.get(g);
+      return u === undefined ? undefined : rootIndex.get(uf.find(u)) ?? rootIndex.get(u);
+    };
+    // what each turning group turns in: the other end of its hinge
+    const supportOf = (body: number) => {
+      const j = joints.find((x) => x.kind === 'hinge' && (x.a === body || x.b === body));
+      return j ? (j.a === body ? j.b : j.a) : -1;
+    };
+
+    // ---------------------------------------------------------------- motors
+    const motors: PhysMotor[] = [];
+    let maxOmega = 0;
+    for (const d of mech.drivers) {
+      const mj = motorJoint.get(d.id);
+      const rotor = bodyOfGroup(d.group);
+      const housing = rootIndex.get(uf.find(unitOf.get(d.id) ?? -1)) ?? (unitOf.has(d.id) ? rootIndex.get(unitOf.get(d.id)!) : undefined);
+      if (!mj || rotor === undefined || housing === undefined || rotor === housing) continue;
+      const st = state.drivers.get(d.id);
+      const drive = doc.run?.drives[d.id] ?? {};
+      const powered = !!st && st.status !== 'off' && st.volts > 0;
+      const volts = powered ? st.volts * (drive.reverse ? -1 : 1) : 0;
+      const m: PhysMotor = { driver: d.id, name: d.name, kind: d.spec.kind, rotor, housing, axis: v3(d.axis.dir), at: v3(d.axis.origin), volts };
+      const spec = d.spec;
+      if (spec.kind === 'dc') {
+        m.dc = dcModel(spec);
+        maxOmega = Math.max(maxOmega, spec.rpm * RPM * Math.abs(volts) / spec.volts);
+      } else if (spec.kind === 'fan') {
+        // a fan's speed follows the supply: a stiff motor with the fan's rated speed and current
+        const w0 = spec.rpm * RPM;
+        m.dc = { R: spec.volts / (spec.amps * 4), ke: (spec.volts * 0.75) / w0, kt: (spec.volts * 0.75) / w0, friction: 0 };
+        maxOmega = Math.max(maxOmega, w0);
+      } else if (spec.kind === 'stepper') {
+        const rpm = powered ? drive.rpm ?? 60 : 0;
+        m.stepper = { omega: rpm * RPM, torque: stepperTorque(spec, Math.abs(rpm), st?.volts ?? 0) };
+        maxOmega = Math.max(maxOmega, Math.abs(rpm) * RPM);
+      } else if (spec.kind === 'servo') {
+        const target = ((drive.angle ?? 90) - 90) * (Math.PI / 180);
+        m.servo = { target, sweep: !!drive.sweep, torque: powered ? spec.stallTorque : 0, omega: spec.rpm * RPM };
+      }
+      motors.push(m);
+    }
+
+    // ---------------------------------------------------------------- gears in mesh
+    const gears: PhysGear[] = [];
+    for (const g of mech.meshes) {
+      const a = bodyOfGroup(g.a), b = bodyOfGroup(g.b);
+      if (a === undefined || b === undefined || a === b) continue;
+      gears.push({
+        a, b, ratio: g.ratio, axisA: v3(mech.groups[g.a].axis.dir), axisB: v3(mech.groups[g.b].axis.dir),
+        atA: v3(mech.groups[g.a].axis.origin), atB: v3(mech.groups[g.b].axis.origin),
+        supportA: supportOf(a), supportB: supportOf(b),
+      });
+    }
+    // gear trains speed up or slow down what the motors turn
+    for (const m of motors) {
+      const d = mech.drivers.find((x) => x.id === m.driver)!;
+      const g = mech.groups[d.group];
+      const t = g && mech.trains[g.train];
+      if (!t) continue;
+      const w = m.dc ? Math.abs(m.volts) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
+      for (const gi of t.groups) maxOmega = Math.max(maxOmega, w * Math.abs(mech.groups[gi].ratio / (g.ratio || 1)));
+    }
+    for (const b of bodies) if (b.spin) maxOmega = Math.max(maxOmega, Math.abs(b.spin.omega));
+
+    // motors have a spinning armature inside: without it a bare shaft would spin up in an instant
+    for (const m of motors) {
+      const body = bodies[m.rotor];
+      const tau = m.dc ? Math.abs(m.dc.kt * m.dc.ke / m.dc.R) : 0;
+      const J = Math.max(tau * 0.02 * 1e6, 1e-3 * body.mass.mass * 25);
+      body.mass = { ...body.mass, inertia: addDisc(body.mass.inertia, m.axis, J) };
+    }
+
+    // ---------------------------------------------------------------- floor and notes
+    let lo = Infinity;
+    const all = new Vector3(Infinity, Infinity, Infinity), hi = new Vector3(-Infinity, -Infinity, -Infinity);
+    for (const b of boxes.values()) {
+      lo = Math.min(lo, b.min[2]);
+      all.min(new Vector3(...b.min));
+      hi.max(new Vector3(...b.max));
+    }
+    const size = Number.isFinite(lo) ? hi.clone().sub(all).length() : 100;
+    const floor = settings.floor && Number.isFinite(lo) ? lo : null;
+    const gravity = Math.max(0, settings.gravity);
+    if (gravity > 0 && !bodies.some((b) => b.fixed) && floor === null) notes.push('Nothing holds the design and there is no floor, so it falls. Turn the floor on, or select a part and choose Fixed in place.');
+    for (const t of mech.trains) if (t.jammed) notes.push(t.jammed);
+    for (const m of motors) if (m.volts === 0 && (m.kind === 'dc' || m.kind === 'fan')) notes.push(`${m.name} has no power. Wire it in Run.`);
+
+    return { bodies, joints, motors, gears, floor, size, maxOmega, gravity, notes };
+  } finally {
+    for (const s of solids.values()) s.delete();
+    for (const s of disposables) s.delete();
+  }
+}
+
+function centreOfBoxes(list: { min: V3; max: V3 }[]): V3 {
+  if (!list.length) return [0, 0, 0];
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const b of list) for (let k = 0; k < 3; k++) {
+    lo[k] = Math.min(lo[k], b.min[k]);
+    hi[k] = Math.max(hi[k], b.max[k]);
+  }
+  return [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+}
+
+function overlapCentre(a: { min: V3; max: V3 }, b: { min: V3; max: V3 }): V3 {
+  const out: V3 = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    const lo = Math.max(a.min[k], b.min[k]), hi = Math.min(a.max[k], b.max[k]);
+    out[k] = lo <= hi ? (lo + hi) / 2 : (Math.max(a.min[k], b.min[k]) + Math.min(a.max[k], b.max[k])) / 2;
+  }
+  return out;
+}
+
+/**
+ * How a soft part bends: along its longest direction, when it is at least
+ * 2.5 times longer than it is wide. Short, chunky soft parts (a rubber ball,
+ * a foot) stay in one piece and only bounce and grip like rubber.
+ */
+export function softSpec(mesh: MeshData, E: number, nu: number, density: number): SoftSpec | null {
+  const mp = massFrom(meshIntegrals(mesh.positions, mesh.indices, 1, centreOf(mesh.positions)), centreOf(mesh.positions));
+  if (!(mp.mass > 0)) return null;
+  const { moments, axes } = principal(mp.inertia);
+  // the long direction spins most easily
+  const k = moments.indexOf(Math.min(...moments));
+  const axisAt = (c: number): V3 => [axes[c], axes[3 + c], axes[6 + c]];
+  const extent = (a: V3) => {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < mesh.positions.length; i += 3) {
+      const t = (mesh.positions[i] - mp.com[0]) * a[0] + (mesh.positions[i + 1] - mp.com[1]) * a[1] + (mesh.positions[i + 2] - mp.com[2]) * a[2];
+      lo = Math.min(lo, t);
+      hi = Math.max(hi, t);
+    }
+    return [lo, hi];
+  };
+  const axis = axisAt(k);
+  const [t0, t1] = extent(axis);
+  const widths = [0, 1, 2].filter((c) => c !== k).map((c) => {
+    const [a, b] = extent(axisAt(c));
+    return b - a;
+  });
+  const L = t1 - t0, W = Math.max(...widths);
+  if (L < 2.5 * W || L < 10) return null;
+  const segments = Math.max(3, Math.min(10, Math.round(L / (1.5 * W))));
+  return { axis, origin: mp.com, t0, t1, segments, E, G: E / (2 * (1 + nu)), density, pieces: [] };
+}
+
+/** Cuts a soft part into its pieces, square to its length. */
+function softPieces(solid: Manifold, spec: SoftSpec): SoftSpec['pieces'] {
+  const out: SoftSpec['pieces'] = [];
+  const o = spec.origin[0] * spec.axis[0] + spec.origin[1] * spec.axis[1] + spec.origin[2] * spec.axis[2];
+  const step = (spec.t1 - spec.t0) / spec.segments;
+  const back = spec.axis.map((c) => -c) as V3;
+  for (let i = 0; i < spec.segments; i++) {
+    const a = i === 0 ? -Infinity : o + spec.t0 + i * step;
+    const b = i === spec.segments - 1 ? Infinity : o + spec.t0 + (i + 1) * step;
+    let piece = solid.trimByPlane(spec.axis, Number.isFinite(a) ? a : -1e9);
+    const cut = piece.trimByPlane(back, Number.isFinite(b) ? -b : -1e9);
+    piece.delete();
+    piece = cut;
+    try {
+      if (piece.isEmpty()) return [];
+      const mesh = meshOf(piece);
+      const ref = centreOf(mesh.positions);
+      out.push({ mesh, mass: massFrom(meshIntegrals(mesh.positions, mesh.indices, spec.density, ref), ref) });
+    } finally {
+      piece.delete();
+    }
+  }
+  return out;
+}
+
+/** A conveyor's moving surface, from its frame: the belt runs along its X, its top CONVEYOR_TOP up. */
+function beltOf(frame: Matrix4, length: number, width: number, speed: number): PhysBody['belt'] {
+  const p = new Vector3(), q = new Quaternion(), s = new Vector3();
+  frame.decompose(p, q, s);
+  // a box 2 mm deep whose top is 0.3 mm above the belt, over the straight top run
+  const centre = new Vector3(0, 0, CONVEYOR_TOP - 0.7).applyMatrix4(frame);
+  const dir = new Vector3(1, 0, 0).applyQuaternion(q).normalize();
+  return { speed, dir: v3(dir), centre: v3(centre), half: [length / 2, width / 2, 1], rotation: [q.x, q.y, q.z, q.w] };
+}
+
+export type { M3 };

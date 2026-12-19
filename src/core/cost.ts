@@ -85,6 +85,10 @@ const MATERIAL_DATA: Record<string, { kg: number; pellet?: number; co2: number; 
   nylon_pa12: { kg: 60, pellet: 8, co2: 7.5, mrr: 50 },
   acetal_pom: { kg: 40, pellet: 3.5, co2: 3.8, mrr: 60 },
   polycarbonate: { kg: 30, pellet: 4, co2: 7.6, mrr: 50 },
+  tpu: { kg: 35, pellet: 6, co2: 4.5, mrr: 30 },
+  rubber: { kg: 6, pellet: 3, co2: 3.2, mrr: 30 },
+  silicone: { kg: 15, pellet: 8, co2: 4, mrr: 30 },
+  eva_foam: { kg: 8, co2: 2.5, mrr: 200 },
   oak: { kg: 5, co2: 0.9, mrr: 80 },
 };
 const materialData = (id: string | undefined) => MATERIAL_DATA[getMaterial(id).id] ?? MATERIAL_DATA.aluminum_6061;

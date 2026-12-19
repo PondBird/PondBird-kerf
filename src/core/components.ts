@@ -194,6 +194,9 @@ function finish(doc: Doc, id: string, name: string, look: Look): string {
   return id;
 }
 
+/** Height of a conveyor belt's top surface above its base, mm. */
+export const CONVEYOR_TOP = 60;
+
 /** Joins parts into one body (or returns the single part). */
 const join = (doc: Doc, name: string, ids: string[]) => (ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0]);
 
@@ -708,6 +711,29 @@ export const COMPONENTS: ComponentDef[] = [
       face: 0, into: -1, screws: { size: 'M5', kind: 'tapped', depth: 15, at: [[0, 0]] },
       note: 'One screw into the centre bore lets the extrusion turn: add a corner bracket as well.',
     }),
+  },
+  {
+    id: 'conveyor-belt',
+    name: 'Conveyor belt',
+    category: 'Frame',
+    summary: 'A belt conveyor on two Ø30 mm rollers: the length between the rollers and the belt width are options. In Physics its belt carries what sits on it along (set the belt speed there).',
+    origin: 'centre of the base, belt running along +X, top of the belt 60 mm up',
+    options: [
+      { key: 'length', label: 'Length (mm)', values: ['150', '200', '300', '400', '600'], default: '300' },
+      { key: 'width', label: 'Belt width (mm)', values: ['40', '60', '100'], default: '60' },
+    ],
+    build(doc, o) {
+      const L = Number(o.length), W = Number(o.width);
+      const D = 30, t = 2, zr = CONVEYOR_TOP - t - D / 2;
+      const name = `Conveyor belt, ${L} × ${W} mm`;
+      const outer = part(doc, 'slot', { name: 'Belt', params: { length: L + D + 2 * t, width: D + 2 * t, height: W }, at: [0, 0, zr], rot: [90, 0, 0] });
+      const inner = part(doc, 'slot', { name: 'Belt inside', params: { length: L + D, width: D, height: W + 2 }, at: [0, 0, zr], rot: [90, 0, 0] });
+      const belt = cut(doc, outer, [inner], 'Belt');
+      const rollers = [-L / 2, L / 2].map((x, i) => part(doc, 'cylinder', { name: `Roller ${i + 1}`, params: { diameter: D, height: W - 1 }, at: [x, 0, zr], rot: [90, 0, 0] }));
+      const axles = [-L / 2, L / 2].map((x, i) => part(doc, 'cylinder', { name: `Axle ${i + 1}`, params: { diameter: 8, height: W + 16 }, at: [x, 0, zr], rot: [90, 0, 0] }));
+      const sides = [-1, 1].map((sy, i) => block(doc, `Side ${i + 1}`, -L / 2 - D / 2, L / 2 + D / 2, sy * (W / 2 + 4) - 2, sy * (W / 2 + 4) + 2, 0, zr + 6));
+      return body(doc, name, [belt, ...rollers, ...axles, ...sides], { material: 'aluminum_6061', color: '#4a5058' });
+    },
   },
   {
     id: 'arduino-uno',

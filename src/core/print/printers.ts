@@ -65,7 +65,7 @@ export const FILAMENTS: Filament[] = [
   { id: 'petg', name: 'PETG', density: 1.27, price: 22, nozzleTemp: 240, bedTemp: 80, fan: 0.4, maxFlow: 10, needsEnclosure: false, materials: ['petg'], note: 'Tougher than PLA and fine to about 70 °C. Strings a little.' },
   { id: 'abs', name: 'ABS', density: 1.04, price: 22, nozzleTemp: 250, bedTemp: 100, fan: 0, maxFlow: 12, needsEnclosure: true, materials: ['abs'], note: 'Heat resistant to about 90 °C, but warps and gives off fumes: print it enclosed.' },
   { id: 'asa', name: 'ASA', density: 1.07, price: 28, nozzleTemp: 255, bedTemp: 100, fan: 0.2, maxFlow: 12, needsEnclosure: true, materials: [], note: 'Like ABS but stands up to sunlight: good for outdoor parts. Print it enclosed.' },
-  { id: 'tpu', name: 'TPU 95A (flexible)', density: 1.21, price: 35, nozzleTemp: 225, bedTemp: 50, fan: 0.6, maxFlow: 3.5, needsEnclosure: false, materials: [], note: 'Rubbery: for grips, feet and seals. Print it slowly.' },
+  { id: 'tpu', name: 'TPU 95A (flexible)', density: 1.21, price: 35, nozzleTemp: 225, bedTemp: 50, fan: 0.6, maxFlow: 3.5, needsEnclosure: false, materials: ['tpu'], note: 'Rubbery: for grips, feet and seals. Print it slowly.' },
   { id: 'nylon', name: 'Nylon (PA)', density: 1.08, price: 45, nozzleTemp: 260, bedTemp: 80, fan: 0, maxFlow: 10, needsEnclosure: true, materials: ['nylon_pa12', 'acetal_pom'], note: 'Very tough and slippery, good for gears and hinges. Keep the spool dry.' },
   { id: 'pc', name: 'Polycarbonate', density: 1.2, price: 40, nozzleTemp: 270, bedTemp: 110, fan: 0, maxFlow: 10, needsEnclosure: true, materials: ['polycarbonate'], note: 'Strong and heat resistant to about 110 °C. Needs a hot, enclosed printer.' },
 ];

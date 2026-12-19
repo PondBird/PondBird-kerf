@@ -263,6 +263,36 @@ export interface Doc {
   order: string[];
   sim?: SimSetup;
   run?: RunSettings;
+  physics?: PhysicsSettings;
+}
+
+/** How one body behaves in Physics mode. */
+export interface PhysicsBodySetting {
+  /**
+   * 'auto' (the default): joined to the parts it touches, as if glued or bolted.
+   * 'loose': rests on and knocks into other parts but is not joined to them.
+   * 'fixed': held still where it is, like a part clamped to the bench.
+   */
+  hold?: 'auto' | 'loose' | 'fixed';
+  /** Spin at the start, rpm about the body's own axis (`spinAxis`, Z unless set). */
+  spin?: number;
+  spinAxis?: 'x' | 'y' | 'z';
+  /** Speed at the start, mm/s, along a world direction. */
+  launch?: { speed: number; dir: '+x' | '-x' | '+y' | '-y' | '+z' | '-z' };
+  /** Conveyor belts: surface speed, mm/s (negative runs it backwards). */
+  beltSpeed?: number;
+}
+
+/** Physics mode: the design under gravity, with real masses, friction and motors. */
+export interface PhysicsSettings {
+  /** Down along -Z, m/s²: 9.81 on Earth, 0 in space. */
+  gravity: number;
+  /** A floor under the lowest part. */
+  floor: boolean;
+  /** By top-level body id. */
+  bodies: Record<string, PhysicsBodySetting>;
+  /** Slow motion: the fraction of real time the simulation runs at (1 is real time). */
+  speed?: number;
 }
 
 /** How a motor, fan or servo is driven in Run mode. */

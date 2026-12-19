@@ -88,7 +88,11 @@ const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2
 /** How a body is made when nobody has said: bought parts are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
   if (n.component || n.hardware || n.route || n.clip) return 'none';
-  return getMaterial(n.material).group === 'Plastic' ? 'print' : 'cnc';
+  const m = getMaterial(n.material);
+  // TPU prints; rubber and silicone are moulded; foam is cut from sheet
+  if (m.group === 'Plastic' || m.id === 'tpu') return 'print';
+  if (m.id === 'rubber' || m.id === 'silicone') return 'mould';
+  return 'cnc';
 }
 
 export function makeOf(doc: Doc, id: string): { process: Process; up: AxisDir } {
@@ -117,6 +121,7 @@ export function applyDfmFix(doc: Doc, fix: DfmFix): void {
 /** Recommended wall thickness for injection moulding, mm (typical supplier guidance). */
 const MOULD_WALL: Record<string, [number, number]> = {
   abs: [1.1, 3.6], polycarbonate: [1.0, 3.8], nylon_pa12: [0.8, 2.9], acetal_pom: [0.8, 3.0], pla: [0.8, 3.8], petg: [0.8, 3.8],
+  tpu: [1.0, 5.0], rubber: [1.0, 8.0], silicone: [1.0, 10.0],
 };
 
 function wallLimits(process: Process, material: string): { min: number; max?: number; why: string } {
