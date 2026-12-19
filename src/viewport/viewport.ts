@@ -3,7 +3,7 @@ import {
   LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
   OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
-  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide, FrontSide, MOUSE,
+  CylinderGeometry, ConeGeometry, Quaternion, Points, PointsMaterial, DoubleSide, FrontSide, MOUSE, Plane,
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
@@ -23,6 +23,9 @@ import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
+import { PhysicsView } from './physicsview';
+import type { PhysicsModel } from '../physics/model';
+import type { PhysicsWorld } from '../physics/world';
 import type { WorkPlane } from '../core/workplane';
 
 /** A point clicked on a body while routing a cable, with the face's outward normal (world space). */
@@ -241,6 +244,11 @@ export class Viewport {
     container.addEventListener('pointermove', (e) => this.onPushPullMove(e), true);
     container.addEventListener('pointerup', (e) => this.onPushPullUp(e), true);
     container.addEventListener('pointercancel', (e) => { if (this.ppDrag?.pointerId === e.pointerId) this.cancelPushPull(); }, true);
+    // in Physics, dragging a part pulls it about
+    container.addEventListener('pointerdown', (e) => this.onGrabDown(e), true);
+    container.addEventListener('pointermove', (e) => this.onGrabMove(e), true);
+    container.addEventListener('pointerup', (e) => this.onGrabUp(e), true);
+    container.addEventListener('pointercancel', (e) => this.onGrabUp(e), true);
     this.scene.add(this.ppGroup);
 
     new ResizeObserver(() => this.resize()).observe(container);
@@ -364,6 +372,7 @@ export class Viewport {
     }
     this.updateGround();
     this.runView?.afterSync();
+    this.physicsView?.afterSync();
     this.refreshSelection();
   }
 
@@ -457,7 +466,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.mountPick || this.routePick || this.tool) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.physicsMode || this.mountPick || this.routePick || this.tool) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -532,7 +541,7 @@ export class Viewport {
   private updateDimensions() {
     this.clearGroup(this.dims);
     const sel = this.store.selection;
-    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode || this.runMode) return;
+    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode || this.runMode || this.physicsMode) return;
     let box = new Box3();
     const b = this.bodies.get(sel[0]);
     if (b && b.group.visible) box.expandByObject(b.mesh, true);
@@ -675,6 +684,7 @@ export class Viewport {
       .filter(([id, b]) => b.group.visible && (!this.facePick || id === this.simBody))
       .map(([id, b]) => (this.result?.id === id ? this.result.mesh : b.mesh));
     if (this.runView?.active) meshes.push(...this.runView.pickMeshes());
+    if (this.physicsView?.active) meshes.push(...this.physicsView.pickMeshes());
     return this.raycaster.intersectObjects(meshes, false);
   }
 
@@ -1309,6 +1319,85 @@ export class Viewport {
   /** Puts every moving part back to where it starts. */
   restartRun() {
     this.runView?.restart();
+  }
+
+  // ---------------------------------------------------------------- physics mode
+
+  physicsMode = false;
+  private physicsView: PhysicsView | null = null;
+  private grabDrag: { pointerId: number; plane: Plane } | null = null;
+  /** Called after the physics advanced, for readouts. */
+  onPhysicsStep?: () => void;
+
+  /** Physics workspace: parts fall, roll, spin and knock into each other. Turns off editing tools while it is on. */
+  setPhysicsMode(on: boolean) {
+    if (on === this.physicsMode) return;
+    if (on) {
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+    }
+    this.physicsMode = on;
+    if (!on) this.physicsView?.clear();
+    this.refreshSelection();
+  }
+
+  showPhysics(model: PhysicsModel, world: PhysicsWorld) {
+    if (!this.physicsView) {
+      this.physicsView = new PhysicsView({
+        doc: () => this.store.doc,
+        body: (id) => this.bodies.get(id),
+        invalidate: () => this.invalidate(),
+      });
+      this.physicsView.onStep = () => this.onPhysicsStep?.();
+      this.scene.add(this.physicsView.root);
+    }
+    this.physicsView.show(model, world);
+  }
+
+  /** Pauses or plays, and sets slow motion. */
+  setPhysicsPlayback(playing: boolean, speed: number) {
+    if (!this.physicsView) return;
+    this.physicsView.playing = playing;
+    this.physicsView.speed = speed;
+  }
+
+  private onGrabDown(e: PointerEvent) {
+    const view = this.physicsView;
+    if (!this.physicsMode || !view?.active || !view.world || !view.playing || e.button !== 0 || e.target !== this.renderer.domElement) return;
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    const hit = this.raycaster.intersectObjects(view.pickMeshes(), false)[0];
+    const body = hit?.object.userData.physBody as number | undefined;
+    if (!hit || body === undefined) return;
+    const g = view.world.grabAt(body, hit.point);
+    if (!g) return; // held in place: orbit as usual
+    e.stopPropagation();
+    this.controls.enabled = false;
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    this.renderer.domElement.style.cursor = 'grabbing';
+    const normal = this.camera.getWorldDirection(new Vector3()).negate();
+    this.grabDrag = { pointerId: e.pointerId, plane: new Plane().setFromNormalAndCoplanarPoint(normal, hit.point) };
+    view.grab = { body, seg: g.seg, local: g.local, target: hit.point.clone() };
+    // a click without a drag still selects the part (the canvas sees the pointer up)
+    this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() };
+  }
+
+  private onGrabMove(e: PointerEvent) {
+    const d = this.grabDrag;
+    const grab = this.physicsView?.grab;
+    if (!d || e.pointerId !== d.pointerId || !grab) return;
+    e.stopPropagation();
+    this.raycaster.setFromCamera(this.ndc(e), this.camera);
+    this.raycaster.ray.intersectPlane(d.plane, grab.target);
+  }
+
+  private onGrabUp(e: PointerEvent) {
+    const d = this.grabDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    this.grabDrag = null;
+    if (this.physicsView) this.physicsView.grab = null;
+    if (this.renderer.domElement.hasPointerCapture(d.pointerId)) this.renderer.domElement.releasePointerCapture(d.pointerId);
+    this.controls.enabled = true;
+    this.renderer.domElement.style.cursor = '';
   }
 
   // ---------------------------------------------------------------- simulation
@@ -2014,6 +2103,7 @@ export class Viewport {
     const dt = this.lastFrame ? (now - this.lastFrame) / 1000 : 0;
     this.lastFrame = now;
     if (this.runMode && this.runView?.tick(dt)) this.needsRender = true;
+    if (this.physicsMode && this.physicsView?.tick(dt)) this.needsRender = true;
     if (this.tween) {
       const k = Math.min(1, (performance.now() - this.tween.t0) / this.tween.ms);
       const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;

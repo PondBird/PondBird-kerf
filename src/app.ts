@@ -5,9 +5,11 @@ import {
   addPart, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
-import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
+import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
+import { buildPhysicsModel, DEFAULT_PHYSICS, physicsSettings, type PhysicsModel } from './physics/model';
+import type { PhysicsWorld } from './physics/world';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, getComponent, insertComponent } from './core/components';
 import {
@@ -43,7 +45,7 @@ const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
   edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool, combine: createCombineTool,
 };
 
-export type Mode = 'design' | 'run' | 'simulate';
+export type Mode = 'design' | 'run' | 'simulate' | 'physics';
 
 interface RunView {
   mech: Mechanism | null;
@@ -53,6 +55,19 @@ interface RunView {
   playing: boolean;
   /** Playback speed as a fraction of real time. */
   rate: number;
+}
+
+interface PhysicsView {
+  /** The physics engine once it has loaded (it is loaded the first time Physics opens). */
+  engine: import('./physics/world').Rapier | null;
+  World: typeof PhysicsWorld | null;
+  loading: boolean;
+  model: PhysicsModel | null;
+  world: PhysicsWorld | null;
+  /** The design and settings the world was built from. */
+  stamp: string;
+  playing: boolean;
+  error: string | null;
 }
 
 interface SimState {
@@ -89,6 +104,7 @@ export class App {
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
+  physics: PhysicsView = { engine: null, World: null, loading: false, model: null, world: null, stamp: '', playing: true, error: null };
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
   /** The building tool in use: round edges, drill, draw or connect. */
@@ -211,6 +227,7 @@ export class App {
       if (e.doc) this.evaluate();
       if (e.doc) this.refreshWorkPlane();
       if (e.doc) this.refreshRun();
+      if (e.doc) this.refreshPhysics();
       if (e.doc || e.selection) this.refreshSimView();
       if (e.doc) this.scheduleSave();
       if (e.doc) this.scheduleDfm();
@@ -497,6 +514,7 @@ export class App {
     }
     this.refreshSimView();
     this.refreshRun();
+    this.refreshPhysics();
     this.refreshDfmMarks();
     this.emit();
   }
@@ -672,6 +690,118 @@ export class App {
     this.run.playing = on;
     this.refreshRun();
     this.emit();
+  }
+
+  // ------------------------------------------------------------------ physics mode
+
+  /** Builds the physics world for the design, or keeps the one running when only gravity or slow motion changed. */
+  refreshPhysics() {
+    const p = this.physics;
+    if (this.mode !== 'physics') {
+      this.viewport.setPhysicsMode(false);
+      p.world?.dispose();
+      p.world = null;
+      p.model = null;
+      p.stamp = '';
+      return;
+    }
+    this.viewport.setPhysicsMode(true);
+    if (!p.engine) {
+      if (!p.loading) {
+        p.loading = true;
+        import('./physics/world')
+          .then(async (m) => {
+            const R = await m.loadRapier();
+            p.World = m.PhysicsWorld;
+            p.engine = R;
+            p.loading = false;
+            p.error = null;
+            this.refreshPhysics();
+            this.emit();
+          })
+          .catch((e) => {
+            p.loading = false;
+            p.error = `The physics engine did not load (${e instanceof Error ? e.message : String(e)}). Check the connection and open Physics again.`;
+            console.error(e);
+            this.emit();
+          });
+      }
+      return;
+    }
+    const doc = this.store.doc;
+    const set = physicsSettings(doc);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies]);
+    if (!p.world || stamp !== p.stamp) this.buildPhysics(stamp);
+    p.world?.setGravity(set.gravity);
+    this.viewport.setPhysicsPlayback(p.playing, set.speed ?? 1);
+  }
+
+  private buildPhysics(stamp: string) {
+    const p = this.physics;
+    // stop drawing the old world before it is freed
+    this.viewport.setPhysicsMode(false);
+    this.viewport.setPhysicsMode(true);
+    p.world?.dispose();
+    p.world = null;
+    p.model = null;
+    p.stamp = stamp;
+    if (!p.engine || !p.World) return;
+    try {
+      p.model = buildPhysicsModel(this.store.doc, this.engine);
+      p.world = new p.World(p.engine, p.model);
+      p.world.setGravity(physicsSettings(this.store.doc).gravity);
+      p.error = null;
+      this.viewport.showPhysics(p.model, p.world);
+    } catch (e) {
+      p.error = `This design could not be set up for physics: ${e instanceof Error ? e.message : String(e)}`;
+      console.error(e);
+    }
+  }
+
+  /** Starts again from the design's own pose. */
+  restartPhysics() {
+    if (this.mode !== 'physics' || !this.physics.engine) return;
+    this.buildPhysics(this.physics.stamp);
+    this.emit();
+  }
+
+  setPhysicsPlaying(on: boolean) {
+    this.physics.playing = on;
+    this.viewport.setPhysicsPlayback(on, physicsSettings(this.store.doc).speed ?? 1);
+    this.emit();
+  }
+
+  private editPhysics(label: string, fn: (p: PhysicsSettings) => void) {
+    this.tryApply(label, (d) => {
+      d.physics = { ...DEFAULT_PHYSICS, ...d.physics, bodies: { ...(d.physics?.bodies ?? {}) } };
+      fn(d.physics);
+    });
+  }
+
+  /** Gravity in m/s², 0 (space) to 9.81 (Earth). */
+  setGravity(g: number) {
+    const v = Math.max(0, Math.min(30, g));
+    this.editPhysics(v === 0 ? 'Turn gravity off' : 'Set gravity', (p) => { p.gravity = v; });
+  }
+
+  setFloor(on: boolean) {
+    this.editPhysics(on ? 'Add a floor' : 'Remove the floor', (p) => { p.floor = on; });
+  }
+
+  /** Slow motion: the fraction of real time it runs at. */
+  setPhysicsSpeed(speed: number) {
+    this.editPhysics('Slow motion', (p) => { p.speed = speed; });
+  }
+
+  /** How one body behaves in Physics. */
+  setPhysicsBody(id: string, patch: Partial<PhysicsBodySetting>) {
+    const name = this.store.doc.nodes[id]?.name ?? 'part';
+    this.editPhysics(`Physics for ${name}`, (p) => {
+      const next: PhysicsBodySetting = { ...p.bodies[id], ...patch };
+      for (const k of Object.keys(next) as (keyof PhysicsBodySetting)[]) if (next[k] === undefined) delete next[k];
+      if (Object.keys(next).length) p.bodies[id] = next;
+      else delete p.bodies[id];
+    });
   }
 
   private refreshSimView() {

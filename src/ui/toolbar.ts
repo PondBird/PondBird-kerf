@@ -129,14 +129,25 @@ export function createToolbar(app: App) {
     group('Add', tool('motor', 'Components', 'Motors, servos, fans and batteries', () => openLibrary(app)), routeBtns[1]),
   );
 
-  el.append(design, sim, run);
+  // ---- physics mode
+  const physPlay = h('button', { class: 'btn primary run', type: 'button', onclick: () => app.setPhysicsPlaying(!app.physics.playing) });
+  const physics = h('div', { class: 'tool-set' },
+    group('Motion', physPlay, tool('restore', 'Restart', 'Put every part back where the design has it and start again', () => app.restartPhysics())),
+    group('Add', tool('motor', 'Components', 'Motors, batteries, conveyor belts and more', () => openLibrary(app))),
+  );
+
+  el.append(design, sim, run, physics);
 
   function update() {
     const isSim = app.mode === 'simulate';
     const isRun = app.mode === 'run';
-    design.hidden = isSim || isRun;
+    const isPhys = app.mode === 'physics';
+    design.hidden = isSim || isRun || isPhys;
     sim.hidden = !isSim;
     run.hidden = !isRun;
+    physics.hidden = !isPhys;
+    physPlay.replaceChildren(svgIcon(ICONS[app.physics.playing ? 'pause' : 'play'], 16), app.physics.playing ? 'Pause' : 'Play');
+    physPlay.title = 'Space';
     playBtn.replaceChildren(svgIcon(ICONS[app.run.playing ? 'pause' : 'play'], 16), app.run.playing ? 'Pause' : 'Play');
     playBtn.title = 'Space';
     const sel = app.store.selection;

@@ -38,7 +38,8 @@ export default defineConfig(({ mode }) => {
     optimizeDeps: { exclude: ['manifold-3d'] },
     build: {
       target: 'es2022',
-      chunkSizeWarningLimit: 2500,
+      // the physics engine (about 4.3 MB, its WebAssembly inlined) loads on its own the first time Physics opens
+      chunkSizeWarningLimit: 4500,
       outDir: here(artifact ? 'dist-artifact' : 'dist'),
       emptyOutDir: true,
       rolldownOptions: {

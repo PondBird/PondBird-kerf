@@ -46,7 +46,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
 - Wire, tube and hose routing: click a battery and a motor, or two ports, and Kerf lays the cable through the free space with an A* search on a clearance field, keeping 10 mm from hot motors and 5 mm from the space turning parts sweep, hugging surfaces and running beside other cables. The path is filleted and relaxed so it never bends tighter than the cable allows (from 4 mm for 26 AWG wire to 130 mm for 3/8" hydraulic hose), and nylon P-clips go on flat faces at the cable's support spacing. Battery-to-motor wiring lays the red and black wires as a pair with shared clips and powers the motor in Run. Properties shows the length, tightest bend against the limit, resistance or pressure rating, and anything it could not avoid.
 - Cost, lead time and carbon as you model, in the status bar and the Cost and carbon panel, for a batch of 1, 10, 100 or 1000. Printed parts are priced by filament and printer time, machined parts by stock, mill time, programming and a setup per side cut, moulded parts by the mould tool and cycle time, and plain rods and plates as saw-cut stock. Components, screws, cables and clips use typical distributor prices with quantity breaks. Carbon is cradle to gate: the material's embodied carbon, electricity to make each part at 0.4 kg CO₂e/kWh, and typical figures for bought parts. Notes point out setups that dominate a small batch and blocks that are mostly machined away. Download the parts list as CSV. These are estimates, not quotes: live stock and lead times need a distributor's API key, which a public web page cannot keep secret, so each bought part links to an Octopart search instead.
-- Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 16 engineering materials.
+- Move and rotate gizmo with snapping, measure tool, check fit for overlaps, mass properties for 20 engineering materials, from steel and aluminium to PLA, TPU, rubber, silicone and EVA foam.
 - My designs: every design is kept as you work (each change is saved within half a second, and at once when the tab is hidden or closed). Starting a template or opening a file adds a new design instead of replacing the one on screen. With Kerf accounts on, the website saves them to your Kerf account (a copy stays in the browser, so it works offline) and they open on any device where you sign in; without accounts they live in your browser. In the Claude version they are saved to your Claude account, private to you, and follow you to any device.
 - Flat 2D views: click a face of the view cube (or Top, Front, Right) for an orthographic view straight at it that pans and zooms but does not turn, with a grid to draw and measure on. With nothing selected the grid covers the view, numbered in mm from the origin; with a part selected it goes on that face of the part, sized to it (0.5 to 20 mm squares, a stronger labelled line every 5 to 100 mm) and measured from the face's corner. Draw draws on the grid, snapping to its squares and to the face's edges and centre lines. Esc, Home or a corner of the cube returns to 3D.
 - 3D printing (Ctrl+P): pick one of ten common printers (Bambu Lab, Prusa, Creality, Anycubic, Voron or a generic 220 mm machine) and a filament, and Kerf turns each part onto the face that needs the least support and grips the bed best, packs the copies onto as many plates as it takes, and says which parts are too big. A small slicer in the browser makes walls, top and bottom skins, infill, supports under anything past 45°, and a skirt or brim, then estimates time, grams and filament cost. Step through the layers in the preview, download G-code (Marlin, Prusa or Klipper) or a 3MF of the laid-out plate for Bambu Studio, PrusaSlicer, Orca or Cura. Warnings cover warping plastics on open printers, overhangs with supports off and tall parts on small footprints.
@@ -58,6 +58,14 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it. A pin turning freely in a hole off a gear's axis carries a bar round with it: cranks, four-bar linkages and slider-cranks move with the right geometry (solved each frame), pins slide along slots, and a linkage whose lengths make it lock up stops the motor with a note saying where it sticks.
 - Wire motors to batteries: batteries that touch form a series pack. Speed and current follow from the pack voltage, its internal resistance and the load, using a standard DC motor model; steppers turn at the speed you set until the load is too much, servos turn to an angle or sweep, fans spin up with voltage.
 - Shows speed, torque, current, voltage at the motor and battery life, and flags stalls, gears that nearly mesh, gears that lock each other, and batteries pushed past their rating. Motion is slowed down automatically so you can follow it.
+
+**Physics**
+- Real-world physics for the whole design, run live in the browser on the Rapier engine. Parts fall, slide, roll, bounce, spin and knock into each other, each with its own material's weight, friction and bounciness, and the mass and inertia of its exact shape.
+- Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. A floor under the design, or none. Slow motion down to 40× slower.
+- Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
+- Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
+- Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. The conveyor belt component carries what sits on it at the belt speed you set.
+- Drag any part to pull it about. Restart puts everything back where the design has it.
 
 **Simulate**
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
@@ -109,7 +117,7 @@ Limits to keep in mind:
 | R, F while mounting | Turn the component 90°, or put it on the far side of the plate |
 | X | See-through on or off |
 | Esc | Cancel a push/pull drag; stop a tool, routing, mounting, picking or measuring; leave the flat 2D view; then clear the selection |
-| Space | Pause or play the motion (Run tab) |
+| Space | Pause or play the motion (Run and Physics tabs) |
 | ? | Help |
 
 ## Project layout
@@ -119,11 +127,14 @@ src/core       document model, geometry kernel wrapper, analysis, export, undo s
                push/pull, component library, mounting and fasteners, manufacturing checks (with a
                ray-casting BVH), mechanism and motor models (Run tab), cable routing,
                cost and carbon estimates
+src/physics    Physics tab: mass properties from meshes, the physics model of a design
+               (bodies, hinges, slots, welds, motors, gears, soft parts, belts) and the
+               Rapier world that runs it
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,
-               Run mode motion and wires
-src/ui         toolbar, parts tree, properties, simulation workflow, Run panel, assistant, key setup,
+               Run mode motion and wires, Physics mode drawing and dragging
+src/ui         toolbar, parts tree, properties, simulation workflow, Run and Physics panels, assistant, key setup,
                settings, start screen, help
 src/home       home page styles and screenshots
 src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, gear pair)

@@ -10,6 +10,7 @@ import { createTree } from './ui/tree';
 import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
 import { createRunPanel } from './ui/runpanel';
+import { createPhysicsPanel } from './ui/physicspanel';
 import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
 import { createCommands, type Commands } from './ui/commands';
@@ -77,9 +78,14 @@ async function start() {
   const saveBadge = h('button', { class: 'save-badge', type: 'button', onclick: () => openDesigns(app) }, svgIcon(ICONS.cloud, 15), saveText);
   const undoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.undo() }, svgIcon(ICONS.undo, 18));
   const redoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.redo() }, svgIcon(ICONS.redo, 18));
-  const MODE_TAB = { design: ['box', 'Design'], run: ['motor', 'Run'], simulate: ['stress', 'Simulate'] } as const;
-  const modeTabs = (['design', 'run', 'simulate'] as const).map((m) => h('button', {
-    class: 'mode-tab', type: 'button', role: 'tab', dataset: { mode: m },
+  const MODE_TAB = {
+    design: ['box', 'Design', 'Model the parts'],
+    run: ['motor', 'Run', 'Motors, gears and linkages at their steady speeds'],
+    physics: ['physics', 'Physics', 'Real-world physics: gravity, materials, collisions, spinning and sliding'],
+    simulate: ['stress', 'Simulate', 'Stress in a part under a load'],
+  } as const;
+  const modeTabs = (['design', 'run', 'physics', 'simulate'] as const).map((m) => h('button', {
+    class: 'mode-tab', type: 'button', role: 'tab', dataset: { mode: m }, title: MODE_TAB[m][2],
     onclick: () => app.setMode(m),
   }, svgIcon(ICONS[MODE_TAB[m][0]], 16), MODE_TAB[m][1]));
   const assistantToggle = h('button', { class: 'top-btn accent', type: 'button', 'aria-controls': 'assistant' }, svgIcon(ICONS.sparkle, 16), 'Assistant');
@@ -102,13 +108,14 @@ async function start() {
   const props = createProperties(app);
   const simPanel = createSimPanel(app);
   const runPanel = createRunPanel(app);
+  const physicsPanel = createPhysicsPanel(app);
   const legend = createLegend(app);
   const showSettings = () => openSettings(app, () => assistant.refresh());
   const assistant = createAssistant(app, showSettings);
   assistant.el.id = 'assistant';
   settingsBtn.addEventListener('click', showSettings);
 
-  const left = h('div', { class: 'left-panel' }, tree.el, props.el, simPanel.el, runPanel.el);
+  const left = h('div', { class: 'left-panel' }, tree.el, props.el, simPanel.el, runPanel.el, physicsPanel.el);
   const viewportEl = h('div', { class: 'viewport' });
   const status = h('div', { class: 'status-text', role: 'status' });
   const selInfo = h('div', { class: 'status-right' });
@@ -180,6 +187,7 @@ async function start() {
   root.replaceChildren(topbar, toolbar.el, work);
 
   app.mount(viewportEl);
+  app.viewport.onPhysicsStep = () => { if (app.mode === 'physics') physicsPanel.tick(); };
   app.viewport.onFrame = viewcube.update;
   app.viewport.onClickPick = (e) => navbar.pick(e);
   app.viewport.onContextClick = (e, id) => {
@@ -217,13 +225,16 @@ async function start() {
     for (const t of modeTabs) t.setAttribute('aria-selected', String(t.dataset.mode === app.mode));
     const isSim = app.mode === 'simulate';
     const isRun = app.mode === 'run';
-    tree.el.hidden = isSim || isRun;
-    props.el.hidden = isSim || isRun;
+    const isPhys = app.mode === 'physics';
+    tree.el.hidden = isSim || isRun || isPhys;
+    props.el.hidden = isSim || isRun || isPhys;
     simPanel.el.hidden = !isSim;
     runPanel.el.hidden = !isRun;
+    physicsPanel.el.hidden = !isPhys;
     toolbar.update();
     if (isSim) simPanel.render();
     else if (isRun) runPanel.render();
+    else if (isPhys) physicsPanel.render();
     else { tree.render(); props.render(); }
     legend.render();
     navbar.render();
@@ -253,10 +264,10 @@ async function start() {
       routeInfo.textContent = `bends to ${c.bend} mm${c.amps ? `, ${c.amps} A` : c.bar ? `, ${c.bar} bar` : ''}`;
     }
     const sel = app.store.selection;
-    emptyCard.hidden = isSim || isRun || doc.order.length > 0;
-    status.textContent = app.status || app.tool?.hint() || (isSim ? simHint() : isRun ? runHint() : designHint(sel.length, doc.order.length));
+    emptyCard.hidden = isSim || isRun || isPhys || doc.order.length > 0;
+    status.textContent = app.status || app.tool?.hint() || (isSim ? simHint() : isRun ? runHint() : isPhys ? physicsHint() : designHint(sel.length, doc.order.length));
     const problems = app.dfmProblems();
-    dfmBtn.hidden = !problems.length || isSim || isRun;
+    dfmBtn.hidden = !problems.length || isSim || isRun || isPhys;
     dfmBtn.classList.toggle('bad', problems.some((p) => p.severity === 'error'));
     dfmBtn.replaceChildren(svgIcon(ICONS.alert, 14), `${problems.length} manufacturing ${problems.length === 1 ? 'problem' : 'problems'}`);
     dfmBtn.title = 'Show the first one';
@@ -292,6 +303,13 @@ async function start() {
     if (!sim.fixed.length) return 'Step 3: choose Pick fixed faces, then click the faces that are bolted, clamped or resting on something.';
     if (!sim.loads.length) return 'Step 4: choose Pick a loaded face, then click the face the force pushes on. Set the force in newtons.';
     return 'Ready. Choose Run simulation.';
+  }
+  function physicsHint() {
+    const p = app.physics;
+    if (p.error) return p.error;
+    if (!p.engine) return 'Loading the physics engine…';
+    if (!p.playing) return 'Paused. Press Space or Play to carry on.';
+    return 'Drag a part to pull it; drag empty space to turn the view. Restart puts everything back.';
   }
   function runHint() {
     const m = app.run.mech;
@@ -350,6 +368,11 @@ async function start() {
         render();
         return;
       case ' ':
+        if (app.mode === 'physics') {
+          e.preventDefault();
+          app.setPhysicsPlaying(!app.physics.playing);
+          return;
+        }
         if (app.mode !== 'run') return;
         e.preventDefault();
         app.setRunPlaying(!app.run.playing);

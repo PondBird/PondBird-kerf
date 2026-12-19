@@ -63,6 +63,7 @@ export const ICONS = {
   force: '<path d="M12 3v13"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/>',
   pause: '<path d="M9 5v14M15 5v14"/>',
   play: '<path d="M7 4.5v15l12.5-7.5z"/>',
+  physics: '<circle cx="12" cy="7" r="4"/><path d="M12 13.5v5M9.5 16.5l2.5 2.5 2.5-2.5"/><path d="M4 21.5h16"/>',
   stress: '<path d="M4 20V10M9 20V4M14 20v-8M19 20V7"/>',
   deform: '<path d="M3 8h18"/><path d="M3 16c4 0 6-3 9-3s5 3 9 3" stroke-dasharray="2.5 2"/>',
   views: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',

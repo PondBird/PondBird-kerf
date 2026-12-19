@@ -40,6 +40,8 @@ export function loadRapier(): Promise<Rapier> {
 const NM = 1e6;
 const tmpV = new Vector3();
 const tmpQ = new Quaternion();
+const tmpM = new Matrix4();
+const ONE = new Vector3(1, 1, 1);
 
 interface Seg {
   rb: RigidBody;
@@ -97,6 +99,8 @@ export class PhysicsWorld {
   /** Per model body: its engine bodies (one, or a soft part's pieces). */
   readonly segs: Seg[][] = [];
   private gearLinks: GearLink[] = [];
+  /** Run before each step: a mouse pulling a part. */
+  beforeStep: (() => void) | null = null;
   private motorRuns: MotorRun[] = [];
   private belts: { rb: RigidBody; p0: Vector3; v: Vector3 }[] = [];
   private noContact = new Set<string>();
@@ -396,6 +400,7 @@ export class PhysicsWorld {
       b.rb.setLinvel({ x: b.v.x, y: b.v.y, z: b.v.z }, true);
     }
     this.driveMotors(dt);
+    this.beforeStep?.();
     this.world.step(this.events, this.hooks as never);
     this.events.clear();
     for (let pass = 0; pass < 2; pass++) for (const g of this.gearLinks) this.couple(g, dt, pass === 0);
@@ -503,11 +508,15 @@ export class PhysicsWorld {
 
   /** World transform from where the design draws model body `i` (piece `seg`) to where it is now. */
   delta(i: number, seg = 0, out = new Matrix4()): Matrix4 {
+    return this.moved(i, seg, out).multiply(this.model.bodies[i].start);
+  }
+
+  /** World transform from where the physics started model body `i` (piece `seg`, as its meshes are) to where it is now. */
+  moved(i: number, seg = 0, out = new Matrix4()): Matrix4 {
     const s = this.segs[i][seg];
     const t = s.rb.translation(), r = s.rb.rotation();
-    const now = new Matrix4().compose(new Vector3(t.x, t.y, t.z), new Quaternion(r.x, r.y, r.z, r.w), new Vector3(1, 1, 1));
-    const was = new Matrix4().compose(s.p0, s.q0, new Vector3(1, 1, 1)).invert();
-    return out.multiplyMatrices(now, was).multiply(this.model.bodies[i].start);
+    out.compose(tmpV.set(t.x, t.y, t.z), tmpQ.set(r.x, r.y, r.z, r.w), ONE);
+    return out.multiply(tmpM.compose(s.p0, s.q0, ONE).invert());
   }
 
   readout(i: number): BodyReadout {
@@ -532,15 +541,30 @@ export class PhysicsWorld {
     return this.owner.get(handle);
   }
 
+  /** Where a mouse grabs model body `i` at a world point: the engine piece and the point in its own frame. */
+  grabAt(i: number, at: Vector3): { seg: number; local: Vector3 } | null {
+    if (!this.segs[i] || this.model.bodies[i].fixed) return null;
+    const rb = this.nearest(i, at);
+    const seg = this.segs[i].findIndex((s) => s.rb === rb);
+    const l = this.local(rb, at);
+    return { seg, local: new Vector3(l.x, l.y, l.z) };
+  }
+
+  /** Where a grabbed point is now, world. */
+  grabbed(i: number, seg: number, local: Vector3, out = new Vector3()): Vector3 {
+    const rb = this.segs[i][seg].rb;
+    const t = rb.translation(), r = rb.rotation();
+    return out.copy(local).applyQuaternion(tmpQ.set(r.x, r.y, r.z, r.w)).add(tmpV.set(t.x, t.y, t.z));
+  }
+
   /** Pulls a body toward a point (a mouse drag): a spring with damping, mm and s. */
-  pull(i: number, grabLocal: Vector3, target: Vector3, dt: number) {
-    const s = this.segs[i]?.[0];
+  pull(i: number, seg: number, local: Vector3, target: Vector3, dt: number) {
+    const s = this.segs[i]?.[seg];
     if (!s || this.model.bodies[i].fixed) return;
-    const t = s.rb.translation(), r = s.rb.rotation();
-    const p = grabLocal.clone().applyQuaternion(tmpQ.set(r.x, r.y, r.z, r.w)).add(new Vector3(t.x, t.y, t.z));
+    const p = this.grabbed(i, seg, local, new Vector3());
     const v = s.rb.linvel();
-    const m = s.rb.mass();
-    // critically damped at about 6 Hz
+    // as if the whole part hung on it: critically damped at about 6 Hz
+    const m = this.model.bodies[i].mass.mass;
     const k = m * (2 * Math.PI * 6) ** 2, c = 2 * m * 2 * Math.PI * 6;
     const F = target.clone().sub(p).multiplyScalar(k).sub(new Vector3(v.x, v.y, v.z).multiplyScalar(c));
     s.rb.applyImpulseAtPoint({ x: F.x * dt, y: F.y * dt, z: F.z * dt }, { x: p.x, y: p.y, z: p.z }, true);
