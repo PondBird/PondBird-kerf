@@ -3,9 +3,9 @@ import { Vector3 } from 'three';
 import { initKernel, GeometryEngine } from '../src/core/kernel';
 import { addPart, createDoc, worldMatrix } from '../src/core/doc';
 import { insertComponent } from '../src/core/components';
-import { addEdges, addMeshingGear, autoConnect, buildOutline, buildSpun, drillHole, roundEdges, thicknessAt } from '../src/core/build';
+import { addEdges, addMeshingGear, autoConnect, buildOutline, buildSpun, drillHole, roundEdges, sliceBodies, thicknessAt } from '../src/core/build';
 import { combineBodies } from '../src/core/join';
-import { smoothRing } from '../src/tools/draw-tool';
+import { smoothPath, smoothRing } from '../src/tools/draw-tool';
 import { Vector2 } from 'three';
 import type { Doc, PartNode } from '../src/core/types';
 
@@ -164,5 +164,81 @@ describe('beginner building tools', () => {
     expect(r.message).toMatch(/shaft/);
     expect((doc.nodes[a] as PartNode).params.bore_diameter).toBe(2);
     expect(() => autoConnect(doc, addPart(doc, { shape: 'box' }), motor)).toThrow(/Nothing to connect/);
+  });
+});
+
+describe('slicing with a drawn line or shape', () => {
+  const ground = { origin: [0, 0, 0] as [number, number, number], normal: [0, 0, 1] as [number, number, number], xAxis: [1, 0, 0] as [number, number, number] };
+
+  it('cuts a block in two along a straight line drawn part way across it', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const block = addPart(doc, { shape: 'box', name: 'Block', params: { width: 60, depth: 40, height: 10 }, position: [0, 0, 5] });
+    // a short line: it is carried on past its ends, so it still cuts right across
+    const res = sliceBodies(doc, engine, { ...ground, points: [[10, -5], [10, 5]], closed: false });
+    expect(res.sliced).toHaveLength(1);
+    const [a, b] = res.sliced[0].pieces;
+    expect(doc.nodes[a].name).toBe('Block (piece 1)');
+    expect(doc.nodes[b].name).toBe('Block (piece 2)');
+    const va = volume(engine, doc, a), vb = volume(engine, doc, b);
+    expect(va + vb).toBeCloseTo(60 * 40 * 10, 0);
+    expect(Math.min(va, vb)).toBeCloseTo(20 * 40 * 10, 0);
+    // the two pieces are top-level bodies, and nothing else is left behind
+    expect(doc.order).toEqual(expect.arrayContaining([a, b]));
+    expect(doc.order).toHaveLength(2);
+    expect(Object.values(doc.nodes).some((n) => n.name === 'Slice' && n.parent === null)).toBe(false);
+    expect(block in doc.nodes).toBe(true);
+  });
+
+  it('cuts along a bent line, and a circle cuts out a disc', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    addPart(doc, { shape: 'box', name: 'Plate', params: { width: 100, depth: 100, height: 4 }, position: [0, 0, 2] });
+    // an L-shaped line from the left edge to the bottom edge: cuts off a 50 × 50 corner
+    const l = sliceBodies(doc, engine, { ...ground, points: [[-60, 0], [0, 0], [0, -60]], closed: false });
+    const vols = l.sliced[0].pieces.map((p) => volume(engine, doc, p)).sort((x, y) => x - y);
+    expect(vols[0]).toBeCloseTo(50 * 50 * 4, 0);
+    expect(vols[1]).toBeCloseTo(100 * 100 * 4 - 50 * 50 * 4, 0);
+    // a circle inside the larger piece, drawn on its top: a disc and a plate with a hole
+    const big = l.sliced[0].pieces.find((p) => volume(engine, doc, p) > 30000)!;
+    const ring = Array.from({ length: 64 }, (_, i) => [20 + 10 * Math.cos((i / 64) * 2 * Math.PI), 20 + 10 * Math.sin((i / 64) * 2 * Math.PI)] as [number, number]);
+    const c = sliceBodies(doc, engine, { origin: [0, 0, 4], normal: [0, 0, 1], xAxis: [1, 0, 0], points: ring, closed: true, bodies: [big] });
+    expect(c.sliced).toHaveLength(1);
+    const [disc, holed] = c.sliced[0].pieces;
+    expect(volume(engine, doc, disc)).toBeCloseTo(Math.PI * 100 * 4, -1);
+    expect(volume(engine, doc, disc) + volume(engine, doc, holed)).toBeCloseTo(vols[1], 0);
+  });
+
+  it('slices only the chosen part when it crosses it, and says when it misses', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const a = addPart(doc, { shape: 'box', name: 'Left', params: { width: 20, depth: 20, height: 10 }, position: [0, 0, 5] });
+    addPart(doc, { shape: 'box', name: 'Right', params: { width: 20, depth: 20, height: 10 }, position: [0, 40, 5] });
+    // the line crosses both, but only the chosen one is cut
+    const one = sliceBodies(doc, engine, { ...ground, points: [[0, -20], [0, 60]], closed: false, bodies: [a] });
+    expect(one.sliced.map((s) => s.name)).toEqual(['Left']);
+    // with none chosen, it cuts everything it crosses
+    const both = sliceBodies(doc, engine, { ...ground, points: [[5, -20], [5, 60]], closed: false });
+    expect(both.sliced.map((s) => s.name).sort()).toEqual(['Left (piece 2)', 'Right']);
+    // a piece cut again goes on numbering
+    const again = both.sliced.find((s) => s.name === 'Left (piece 2)')!.pieces.map((p) => doc.nodes[p].name);
+    expect(again).toEqual(['Left (piece 3)', 'Left (piece 4)']);
+    expect(() => sliceBodies(doc, engine, { ...ground, points: [[200, 0], [200, 10]], closed: false })).toThrow(/does not cross any part/);
+    // a shape round the whole part leaves nothing outside: no cut
+    expect(() => sliceBodies(doc, engine, { ...ground, points: [[-500, -500], [500, -500], [500, 500], [-500, 500]], closed: true })).toThrow(/does not cut through any part/);
+  });
+});
+
+describe('drawn curves', () => {
+  it('an open curve runs from the first point to the last through each one, with no closing side', () => {
+    const pts = [new Vector2(0, 0), new Vector2(20, 15), new Vector2(40, 0), new Vector2(60, 10)];
+    const path = smoothPath(pts);
+    expect(path[0].distanceTo(pts[0])).toBeLessThan(1e-9);
+    expect(path[path.length - 1].distanceTo(pts[3])).toBeLessThan(1e-9);
+    for (const p of pts) expect(Math.min(...path.map((q) => q.distanceTo(p)))).toBeLessThan(1e-6);
+    // it never comes back towards the start: no closing side
+    expect(Math.min(...path.slice(path.length / 2).map((q) => q.x))).toBeGreaterThan(20);
+    // two points: a straight line
+    expect(smoothPath(pts.slice(0, 2))).toHaveLength(2);
   });
 });

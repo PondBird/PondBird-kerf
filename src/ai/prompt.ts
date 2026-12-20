@@ -152,6 +152,7 @@ Steps for run_steps. Each is an object with an "op" field; ids are part ids such
 - {"op":"connect_parts","mover":"$3","target":"b1","fit":"grip"} puts a gear or pulley on a motor shaft, a pin in a hole, or meshes two gears; fit is grip, free or keep.
 - {"op":"add_meshing_gear","gear":"$3","teeth":40} adds a gear that meshes with another.
 - {"op":"add_belt","ids":["$5","$6"]} wraps a rubber belt round rollers, pulleys or wheels on parallel axles; width, thickness, name and material are optional.
+- {"op":"slice_parts","plane":"xy","points":[[0,-50],[0,50]],"ids":["$1"]} cuts bodies into two pieces along a line drawn in a view (xy from above, xz from the front, yz from the side), straight through; an open line carries on past its ends, and "closed":true cuts out what is inside an outline.
 - {"op":"set_physics","gravity":9.81,"bodies":[{"id":"$7","hold":"loose"},{"id":"$1","hold":"fixed"}]} sets up the Simulate tab (gravity, floor, each body's hold, spin_rpm, launch_mm_s with launch_dir, belt_speed_mm_s) and shows it playing; returns what moves, what is held, belt speeds and notes.
 - {"op":"attach_parts"} attaches everything roughly in place (pins into holes, slots and bar ends, gears onto shafts and into mesh); "ids" limits it to some bodies.
 - {"op":"align_bodies","reference":"$1","ids":["$4"],"x":"centre","y":"centre","z":"after"} lines bodies up with a reference by their boxes: min, centre, max, after (just past its + side) or before.

@@ -63,3 +63,27 @@ describe('assistant building tools', () => {
     engine.dispose();
   });
 });
+
+describe('slicing for the assistant', () => {
+  it('cuts a plate in two from the front view, and cuts a disc out of it from above', async () => {
+    const { store, ctx } = setup();
+    const plate = store.apply('Add', (d) => addPart(d, { shape: 'box', name: 'Plate', params: { width: 100, depth: 60, height: 10 }, position: [0, 0, 5] }));
+    // from the front: a cut at x = 20, straight down through the plate
+    const res = await executeTool(ctx, 'slice_parts', { plane: 'xz', points: [[20, -5], [20, 20]], ids: [plate] });
+    expect(res.isError, res.content as string).toBe(false);
+    const r = JSON.parse(res.content as string);
+    expect(r.sliced).toHaveLength(1);
+    const vols = r.sliced[0].pieces.map((p: { volume_mm3: number }) => p.volume_mm3).sort((a: number, b: number) => a - b);
+    expect(vols[0]).toBeCloseTo(30 * 60 * 10, -1);
+    expect(vols[1]).toBeCloseTo(70 * 60 * 10, -1);
+    // from above: a closed square inside the bigger piece
+    const big = r.sliced[0].pieces.find((p: { volume_mm3: number }) => p.volume_mm3 > 30000).id;
+    const sq = await executeTool(ctx, 'slice_parts', { plane: 'xy', points: [[-30, -10], [-10, -10], [-10, 10], [-30, 10]], closed: true, ids: [big] });
+    expect(sq.isError, sq.content as string).toBe(false);
+    const s = JSON.parse(sq.content as string);
+    expect(Math.min(...s.sliced[0].pieces.map((p: { volume_mm3: number }) => p.volume_mm3))).toBeCloseTo(20 * 20 * 10, -1);
+    // a line that misses everything
+    const miss = await executeTool(ctx, 'slice_parts', { plane: 'xy', points: [[500, 0], [500, 10]] });
+    expect(miss.isError).toBe(true);
+  });
+});

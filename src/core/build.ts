@@ -8,7 +8,7 @@
  */
 import { BufferGeometry, DoubleSide, Float32BufferAttribute, Matrix4, Mesh, MeshBasicMaterial, Quaternion, Raycaster, Vector3 } from 'three';
 import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './types';
-import { addPart, cutInto, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
+import { addPart, combine, cutInto, decompose, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
@@ -185,6 +185,159 @@ export function buildOutline(doc: Doc, spec: OutlineSpec): { id: string; body: s
   place(doc, id, frame);
   if (cut) return { id, body: cutInto(doc, topLevelOf(doc, spec.body!), [id]) };
   return { id, body: null };
+}
+
+export interface SliceSpec {
+  /** The sketch plane: a point on it, its normal and the drawing's X direction. */
+  origin: Vec3;
+  normal: Vec3;
+  xAxis: Vec3;
+  /** In plane coordinates, mm: a line or curve (open), or an outline, rectangle or circle (closed). */
+  points: Vec2[];
+  closed: boolean;
+  /** The bodies to slice first. If it crosses none of them, any visible body it crosses is sliced. */
+  bodies?: string[];
+}
+
+export interface SliceResult {
+  /** Each body that was cut, by name, and its two pieces. */
+  sliced: { name: string; pieces: [string, string] }[];
+}
+
+/** Bodies that can be sliced: shown, top-level, and not a hole cutter or a cable. */
+function sliceable(doc: Doc): string[] {
+  return doc.order.filter((id) => {
+    const n = doc.nodes[id];
+    if (!n || n.visible === false || n.route) return false;
+    return !(n.kind === 'part' && n.shape === 'hole');
+  });
+}
+
+/**
+ * Cuts bodies in two along a drawn line or shape, straight through them at right
+ * angles to the plane it was drawn on. An open line or curve is carried straight
+ * on past its ends, so it splits everything it crosses into the part on one side
+ * and the part on the other. A closed outline, rectangle or circle cuts out what
+ * is inside it from what is outside. Each piece is a body of its own, made from
+ * the original and a cutter, so its sizes stay editable.
+ */
+export function sliceBodies(doc: Doc, engine: GeometryEngine, spec: SliceSpec): SliceResult {
+  const pts = spec.points.filter((p, i, a) => i === 0 || Math.hypot(p[0] - a[i - 1][0], p[1] - a[i - 1][1]) > 1e-6);
+  if (spec.closed ? pts.length < 3 : pts.length < 2) throw new Error(spec.closed ? 'A slice shape needs at least 3 points.' : 'A slice line needs at least 2 points.');
+  const frame = frameFor(V(spec.origin), V(spec.normal), V(spec.xAxis));
+  const O = V(spec.origin);
+  const X = new Vector3().setFromMatrixColumn(frame, 0), Y = new Vector3().setFromMatrixColumn(frame, 1), Z = new Vector3().setFromMatrixColumn(frame, 2);
+
+  // where each body is, in the drawing's terms
+  type Box = { u: [number, number]; v: [number, number]; w: [number, number] };
+  const boxes = new Map<string, Box>();
+  const boxOf = (id: string): Box | null => {
+    if (boxes.has(id)) return boxes.get(id)!;
+    const s = engine.worldSolid(doc, id);
+    if (!s) return null;
+    try {
+      if (s.isEmpty()) return null;
+      const b = s.boundingBox();
+      const box: Box = { u: [Infinity, -Infinity], v: [Infinity, -Infinity], w: [Infinity, -Infinity] };
+      for (let k = 0; k < 8; k++) {
+        const c = new Vector3(k & 1 ? b.max[0] : b.min[0], k & 2 ? b.max[1] : b.min[1], k & 4 ? b.max[2] : b.min[2]).sub(O);
+        for (const [ax, A] of [['u', X], ['v', Y], ['w', Z]] as const) {
+          const t = c.dot(A);
+          box[ax][0] = Math.min(box[ax][0], t);
+          box[ax][1] = Math.max(box[ax][1], t);
+        }
+      }
+      boxes.set(id, box);
+      return box;
+    } finally {
+      s.delete();
+    }
+  };
+
+  const preferred = [...new Set((spec.bodies ?? []).filter((b) => doc.nodes[b]).map((b) => topLevelOf(doc, b)))];
+  const all = sliceable(doc);
+  const tryOn = (ids: string[]): SliceResult | null => {
+    const found = ids.filter((id) => boxOf(id));
+    if (!found.length) return null;
+    // the cutter reaches right through all of them, and well past their sides
+    const span = { u: [Infinity, -Infinity], v: [Infinity, -Infinity], w: [Infinity, -Infinity] };
+    for (const id of found) {
+      const b = boxOf(id)!;
+      for (const ax of ['u', 'v', 'w'] as const) { span[ax][0] = Math.min(span[ax][0], b[ax][0]); span[ax][1] = Math.max(span[ax][1], b[ax][1]); }
+    }
+    for (const p of pts) { span.u[0] = Math.min(span.u[0], p[0]); span.u[1] = Math.max(span.u[1], p[0]); span.v[0] = Math.min(span.v[0], p[1]); span.v[1] = Math.max(span.v[1], p[1]); }
+    const reach = 2 * Math.hypot(span.u[1] - span.u[0], span.v[1] - span.v[0]) + 20;
+    const region = spec.closed ? pts.map((p) => new Vector3(p[0], p[1], 0)) : sideOf(pts, reach);
+    const xs = region.map((p) => p.x), ys = region.map((p) => p.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const height = span.w[1] - span.w[0] + 2;
+    const tool = addPart(doc, {
+      shape: 'extrude', name: 'Slice',
+      params: { points: region.map((p) => [r4(p.x - cx), r4(p.y - cy)] as Vec2), holes: [], height: r4(height), corner_radius: 0, wall: 0, open_top: false },
+    });
+    place(doc, tool, frameFor(O.clone().addScaledVector(X, cx).addScaledVector(Y, cy).addScaledVector(Z, (span.w[0] + span.w[1]) / 2), Z, X));
+    const cutter = engine.worldSolid(doc, tool);
+    const out: SliceResult = { sliced: [] };
+    try {
+      if (!cutter || cutter.isEmpty()) throw new Error('That line makes no shape to slice with. Draw across the part.');
+      for (const id of found) {
+        const s = engine.worldSolid(doc, id);
+        if (!s) continue;
+        let inside = 0, outside = 0, whole = 0;
+        try {
+          whole = s.volume();
+          const a = s.intersect(cutter), b = s.subtract(cutter);
+          inside = a.volume();
+          outside = b.volume();
+          a.delete();
+          b.delete();
+        } finally {
+          s.delete();
+        }
+        const tiny = Math.max(1e-3, whole * 1e-5);
+        if (inside < tiny || outside < tiny) continue;
+        const name = getNode(doc, id).name;
+        // a piece cut again goes on numbering: Plate (piece 3), Plate (piece 4)
+        const base = name.replace(/ \(piece \d+\)$/, '');
+        const names = new Set(Object.values(doc.nodes).map((n) => n.name));
+        const next = () => { let k = 1; while (names.has(`${base} (piece ${k})`)) k++; names.add(`${base} (piece ${k})`); return `${base} (piece ${k})`; };
+        const copy = duplicate(doc, id);
+        const t1 = duplicate(doc, tool), t2 = duplicate(doc, tool);
+        const p1 = combine(doc, 'intersect', id, [t1], next());
+        const p2 = combine(doc, 'subtract', copy, [t2], next());
+        out.sliced.push({ name, pieces: [p1, p2] });
+      }
+    } finally {
+      cutter?.delete();
+      deleteNodes(doc, [tool]);
+    }
+    return out.sliced.length ? out : null;
+  };
+  const res = (preferred.length ? tryOn(preferred) : null) ?? tryOn(all.filter((id) => !preferred.includes(id)));
+  if (!res) {
+    throw new Error(spec.closed
+      ? 'The shape does not cut through any part: draw it so that it crosses a part, or lies inside it.'
+      : 'The line does not cross any part: draw it right across the part you want to cut in two.');
+  }
+  return res;
+}
+
+/**
+ * Everything on one side of an open line, as an outline: the line is carried
+ * straight on from both ends by `reach`, and the outline closes round the
+ * left of the line joining those two far ends.
+ */
+function sideOf(pts: Vec2[], reach: number): Vector3[] {
+  const P = pts.map((p) => new Vector3(p[0], p[1], 0));
+  const n = P.length;
+  const d0 = P[0].clone().sub(P[1]).normalize(), dn = P[n - 1].clone().sub(P[n - 2]).normalize();
+  const E0 = P[0].clone().addScaledVector(d0, reach), En = P[n - 1].clone().addScaledVector(dn, reach);
+  const chord = En.clone().sub(E0);
+  if (chord.lengthSq() < 1e-9) chord.copy(d0).negate();
+  chord.normalize();
+  const left = new Vector3(-chord.y, chord.x, 0);
+  const ring = [E0, ...P, En, En.clone().addScaledVector(left, 2 * reach), E0.clone().addScaledVector(left, 2 * reach)];
+  return ring;
 }
 
 export interface SpinSpec {

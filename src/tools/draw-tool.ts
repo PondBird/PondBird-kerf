@@ -3,6 +3,10 @@
  * sides, or a smooth curve through the points), then close it (click the first
  * point, double-click or Enter). It is raised and joined onto the part it was
  * drawn on, raised as a new part, cut into the part, or spun into a round part.
+ * Or it slices: a line or curve (finished open with Enter or a double-click) or
+ * a closed shape cuts the parts it crosses into two pieces. A curve or outline
+ * stays an open line while its points are placed, with no inside until it is
+ * closed.
  * Rectangles and circles take two clicks. Points snap to the grid, along the
  * axes, and to 15° with Shift. Sizes can be typed in the bar (or just typed:
  * the first digit goes there): a circle's diameter, a rectangle's width and
@@ -13,7 +17,7 @@ import { BufferGeometry, DoubleSide, Float32BufferAttribute, Mesh, MeshBasicMate
 import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import type { App } from '../app';
 import type { Vec2, Vec3 } from '../core/types';
-import { buildOutline, buildSpun } from '../core/build';
+import { buildOutline, buildSpun, sliceBodies } from '../core/build';
 import { combineBodies } from '../core/join';
 import { topLevelOf } from '../core/doc';
 import { evalLength, evalNumber } from '../core/expr';
@@ -24,8 +28,30 @@ import { numberField, segmented, setting, type BuildTool } from './tool';
 
 const fmt = (v: number) => String(Math.round(v * 10) / 10);
 export type DrawShape = 'outline' | 'curve' | 'rect' | 'circle';
-/** join: raised and joined onto the part drawn on. add: a new part. cut: cut into the part. spin: turned into a round part. */
-export type DrawMode = 'join' | 'add' | 'cut' | 'spin';
+/**
+ * join: raised and joined onto the part drawn on. add: a new part. cut: cut into the part.
+ * spin: turned into a round part. slice: the parts it crosses are cut in two along it.
+ */
+export type DrawMode = 'join' | 'add' | 'cut' | 'spin' | 'slice';
+
+/** The curve between p1 and p2 of a centripetal Catmull-Rom spline through p0..p3, without p2. */
+function span(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, out: Vector2[]) {
+  const t01 = Math.max(1e-4, Math.sqrt(p0.distanceTo(p1)));
+  const t12 = Math.max(1e-4, Math.sqrt(p1.distanceTo(p2)));
+  const t23 = Math.max(1e-4, Math.sqrt(p2.distanceTo(p3)));
+  // tangents at p1 and p2, scaled to the span
+  const m1 = p2.clone().sub(p1).add(p1.clone().sub(p0).multiplyScalar(t12 / t01).sub(p2.clone().sub(p0).multiplyScalar(t12 / (t01 + t12))));
+  const m2 = p2.clone().sub(p1).add(p3.clone().sub(p2).multiplyScalar(t12 / t23).sub(p3.clone().sub(p1).multiplyScalar(t12 / (t12 + t23))));
+  const steps = Math.max(6, Math.min(32, Math.round(p1.distanceTo(p2) / 1.5)));
+  for (let k = 0; k < steps; k++) {
+    const t = k / steps, t2 = t * t, t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+    out.push(new Vector2(
+      h00 * p1.x + h10 * m1.x + h01 * p2.x + h11 * m2.x,
+      h00 * p1.y + h10 * m1.y + h01 * p2.y + h11 * m2.y,
+    ));
+  }
+}
 
 /** A smooth closed curve through the points (centripetal Catmull-Rom), as a ring of points. */
 export function smoothRing(pts: Vector2[]): Vector2[] {
@@ -33,24 +59,19 @@ export function smoothRing(pts: Vector2[]): Vector2[] {
   if (n < 3) return pts.map((p) => p.clone());
   const out: Vector2[] = [];
   const at = (i: number) => pts[((i % n) + n) % n];
-  for (let i = 0; i < n; i++) {
-    const p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
-    const t01 = Math.max(1e-4, Math.sqrt(p0.distanceTo(p1)));
-    const t12 = Math.max(1e-4, Math.sqrt(p1.distanceTo(p2)));
-    const t23 = Math.max(1e-4, Math.sqrt(p2.distanceTo(p3)));
-    // tangents at p1 and p2, scaled to the span
-    const m1 = p2.clone().sub(p1).add(p1.clone().sub(p0).multiplyScalar(t12 / t01).sub(p2.clone().sub(p0).multiplyScalar(t12 / (t01 + t12))));
-    const m2 = p2.clone().sub(p1).add(p3.clone().sub(p2).multiplyScalar(t12 / t23).sub(p3.clone().sub(p1).multiplyScalar(t12 / (t12 + t23))));
-    const steps = Math.max(6, Math.min(32, Math.round(p1.distanceTo(p2) / 1.5)));
-    for (let k = 0; k < steps; k++) {
-      const t = k / steps, t2 = t * t, t3 = t2 * t;
-      const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
-      out.push(new Vector2(
-        h00 * p1.x + h10 * m1.x + h01 * p2.x + h11 * m2.x,
-        h00 * p1.y + h10 * m1.y + h01 * p2.y + h11 * m2.y,
-      ));
-    }
-  }
+  for (let i = 0; i < n; i++) span(at(i - 1), at(i), at(i + 1), at(i + 2), out);
+  return out;
+}
+
+/** A smooth open curve from the first point to the last, through every one. */
+export function smoothPath(pts: Vector2[]): Vector2[] {
+  const n = pts.length;
+  if (n < 3) return pts.map((p) => p.clone());
+  const out: Vector2[] = [];
+  // past the ends, carried straight on
+  const at = (i: number) => (i < 0 ? pts[0].clone().multiplyScalar(2).sub(pts[1]) : i >= n ? pts[n - 1].clone().multiplyScalar(2).sub(pts[n - 2]) : pts[i]);
+  for (let i = 0; i + 1 < n; i++) span(at(i - 1), at(i), at(i + 1), at(i + 2), out);
+  out.push(pts[n - 1].clone());
   return out;
 }
 
@@ -187,8 +208,9 @@ export function createDrawTool(app: App): BuildTool {
   /** The outline the clicks so far (and the pointer) make. */
   const outline = (cur: Vector2 | null): Vector2[] => {
     const s = shape.get();
+    // open while the points go down; closed once the pointer is on the first point
     if (s === 'outline') return cur && !closing ? [...pts, cur] : [...pts];
-    if (s === 'curve') return smoothRing(cur && !closing ? [...pts, cur] : [...pts]);
+    if (s === 'curve') return closing ? smoothRing(pts) : smoothPath(cur ? [...pts, cur] : [...pts]);
     // all its sizes typed: it follows the pointer, ready to be placed with a click
     if (!pts.length && cur && locked()) {
       if (s === 'rect') return [cur.clone(), cur.clone().add(new Vector2(typed.w, 0)), cur.clone().add(new Vector2(typed.w, typed.dep)), cur.clone().add(new Vector2(0, typed.dep))];
@@ -214,9 +236,22 @@ export function createDrawTool(app: App): BuildTool {
     const wpp = v.worldPerPixel(mid);
     const W = ring.map((q) => toWorld(p, q));
     const curve = shape.get() === 'curve';
-    const closed = shape.get() !== 'outline' || closing;
-    for (let i = 0; i + 1 < W.length; i++) v.toolLayer.add(rod(W[i], W[i + 1], 1.4 * wpp, COLORS.dykem, i + 2 === W.length && shape.get() === 'outline' && !closing && at ? 0.7 : 1));
-    if (W.length > 2 && closed) v.toolLayer.add(rod(W[W.length - 1], W[0], 1.4 * wpp));
+    const closed = !multi() || closing;
+    const slicing = mode.get() === 'slice';
+    const ink = slicing ? COLORS.cut : COLORS.dykem;
+    for (let i = 0; i + 1 < W.length; i++) v.toolLayer.add(rod(W[i], W[i + 1], 1.4 * wpp, ink, i + 2 === W.length && shape.get() === 'outline' && !closing && at ? 0.7 : 1));
+    if (W.length > 2 && closed) v.toolLayer.add(rod(W[W.length - 1], W[0], 1.4 * wpp, ink));
+    // an open slice line carries straight on past its ends
+    if (slicing && !closed && ring.length >= 2) {
+      const n = ring.length, far = 160 * wpp;
+      const ends: [Vector2, Vector2][] = [[ring[0], ring[1]], [ring[n - 1], ring[n - 2]]];
+      for (const [e, inner] of ends) {
+        const dir = e.clone().sub(inner);
+        if (dir.length() < 1e-9) continue;
+        dir.normalize();
+        v.toolLayer.add(rod(toWorld(p, e), toWorld(p, e.clone().addScaledVector(dir, far)), 0.8 * wpp, COLORS.cut, 0.35));
+      }
+    }
     // spinning: where it turns
     if (mode.get() === 'spin' && ring.length >= 2) {
       const left = Math.min(...ring.map((q) => q.x)), lo = Math.min(...ring.map((q) => q.y)), hi = Math.max(...ring.map((q) => q.y));
@@ -228,14 +263,14 @@ export function createDrawTool(app: App): BuildTool {
       if (at && !closing) v.toolLayer.add(dot(toWorld(p, at), 3 * wpp, COLORS.dykemSoft));
     } else if (pts[0]) v.toolLayer.add(dot(toWorld(p, pts[0]), 3.5 * wpp));
     else if (at) v.toolLayer.add(dot(toWorld(p, at), 3 * wpp, COLORS.dykemSoft));
-    // a see-through fill once it has an inside
-    if (ring.length >= 3) {
+    // a see-through fill once it has an inside: a curve or outline only once it is closed
+    if (ring.length >= 3 && closed) {
       const tris = ShapeUtils.triangulateShape(ring, []);
       const pos: number[] = [];
       for (const t of tris) for (const i of t) pos.push(W[i].x, W[i].y, W[i].z);
       const g = new BufferGeometry();
       g.setAttribute('position', new Float32BufferAttribute(pos, 3));
-      const fill = new Mesh(g, new MeshBasicMaterial({ color: mode.get() === 'cut' ? COLORS.cut : COLORS.dykem, transparent: true, opacity: 0.18, side: DoubleSide, depthTest: false }));
+      const fill = new Mesh(g, new MeshBasicMaterial({ color: mode.get() === 'cut' || slicing ? COLORS.cut : COLORS.dykem, transparent: true, opacity: slicing ? 0.1 : 0.18, side: DoubleSide, depthTest: false }));
       fill.renderOrder = 10;
       v.toolLayer.add(fill);
     }
@@ -274,7 +309,41 @@ export function createDrawTool(app: App): BuildTool {
     syncBar();
   };
 
+  /** Cuts the parts the drawing crosses in two: along an open line or curve, or round a closed shape. */
+  const slice = () => {
+    const p = plane;
+    const s = shape.get();
+    const open = multi() && !closing;
+    const line = s === 'outline' ? pts : s === 'curve' ? (open ? smoothPath(pts) : smoothRing(pts)) : outline(at);
+    if (!p || line.length < (open ? 2 : 3)) {
+      toast(multi() ? 'Click at least two points to slice along.' : 'Click once more to finish.');
+      return;
+    }
+    if (!open && Math.abs(ShapeUtils.area(line)) < 1e-3) {
+      toast('That shape has no area. Draw around a space, or press Enter to slice along an open line.', 'error');
+      return;
+    }
+    const r = (x: number) => Math.round(x * 1e4) / 1e4;
+    const w = (x: Vector3) => [r(x.x), r(x.y), r(x.z)] as Vec3;
+    // the selected parts, or the part it is drawn on; if it crosses neither, whatever it crosses
+    const sel = app.store.selection.filter((id) => app.store.doc.nodes[id]);
+    const prefer = sel.length ? sel : p.body ? [p.body] : [];
+    const res = app.tryApply('Slice', (d) => sliceBodies(d, app.engine, {
+      origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u),
+      points: line.map((q) => [r(q.x), r(q.y)] as Vec2), closed: !open, bodies: prefer,
+    }));
+    if (!res) return;
+    app.store.select(res.sliced.flatMap((x) => x.pieces));
+    reset();
+    at = null;
+    draw();
+    const names = res.sliced.map((x) => x.name);
+    const what = names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.length} parts`;
+    app.setStatus(`Sliced ${what} into two pieces${names.length > 1 ? ' each' : ''}. Move them apart with the Move tool, or draw another slice. Esc stops.`);
+  };
+
   const finish = () => {
+    if (mode.get() === 'slice') { slice(); return; }
     const p = plane;
     const s = shape.get();
     const ring = s === 'outline' ? pts : s === 'curve' ? smoothRing(pts) : outline(at);
@@ -408,7 +477,8 @@ export function createDrawTool(app: App): BuildTool {
     ['join', 'Add on', 'Raise it and join it onto the part it is drawn on, as one solid (on the ground it is a new part)'],
     ['add', 'New part', 'Raise it as a separate part'],
     ['cut', 'Cut in', 'Cut it into the part it is drawn on'],
-    ['spin', 'Spin', 'Draw half a side view; it is turned about its left-most edge into a round part, like on a lathe']],
+    ['spin', 'Spin', 'Draw half a side view; it is turned about its left-most edge into a round part, like on a lathe'],
+    ['slice', 'Slice', 'Cut the parts it crosses into two pieces: along a line or curve (press Enter to finish it open), or round a closed shape']],
     mode.get, (v) => { mode.set(v); syncBar(); draw(); app.setStatus(tool.hint()); });
   const heightField = numberField('Height', 'mm', height.get, (v) => { if (v > 0) height.set(v); app.setStatus(tool.hint()); }, { min: 0.2, step: 1, width: 58 });
   const radiusField = numberField('Round corners', 'mm', radius.get, (v) => radius.set(v), { min: 0, step: 0.5, width: 52 });
@@ -420,11 +490,14 @@ export function createDrawTool(app: App): BuildTool {
     widthField.el.hidden = depthField.el.hidden = s !== 'rect';
     lengthField.el.hidden = angleField.el.hidden = s !== 'outline';
     finishBtn.hidden = undoBtn.hidden = !multi();
-    finishBtn.disabled = pts.length < 3;
+    const slicing = mode.get() === 'slice';
+    finishBtn.disabled = pts.length < (slicing ? 2 : 3);
+    finishBtn.textContent = slicing ? 'Slice' : 'Finish';
+    finishBtn.title = slicing ? 'Slice along the line as drawn (Enter)' : 'Close the outline and make it (Enter)';
     undoBtn.disabled = !pts.length;
-    const spin = mode.get() === 'spin';
-    heightField.el.hidden = spin;
-    radiusField.el.hidden = spin || shape.get() === 'circle' || shape.get() === 'curve';
+    const flat = mode.get() === 'spin' || slicing;
+    heightField.el.hidden = flat;
+    radiusField.el.hidden = flat || shape.get() === 'circle' || shape.get() === 'curve';
   }
 
   const tool: BuildTool & { startShape?: DrawShape; startMode?: DrawMode } = {
@@ -435,12 +508,14 @@ export function createDrawTool(app: App): BuildTool {
     hint() {
       const s = shape.get();
       const m = mode.get();
-      const then = m === 'cut' ? `cut ${fmt(height.get())} mm into the part`
+      const then = m === 'slice' ? 'cut out of the parts it crosses, as separate pieces'
+        : m === 'cut' ? `cut ${fmt(height.get())} mm into the part`
         : m === 'spin' ? 'spun about its left-most edge into a round part'
           : m === 'join' ? `raised ${fmt(height.get())} mm and joined onto the part it is on`
             : `raised ${fmt(height.get())} mm`;
       if (!pts.length) {
         const where = app.workPlane ? `Click on the grid on ${app.workPlane.label}` : 'Click on the ground or on a flat face';
+        if (m === 'slice' && multi()) return `${where} to start a slice line across the part. Click along where it should cut, then press Enter or double-click to cut along it; or click the first point again to cut round a closed shape. Esc stops.`;
         if (m === 'spin' && multi()) return `${where} to start half a side view, with the axis it turns about on its left. On the ground or a top face it stands up: the drawing's far edge becomes its top. Esc stops.`;
         return s === 'outline' ? `${where} to start an outline (${then}). Esc stops.`
           : s === 'curve' ? `${where} for the first point of a curve (${then}). Esc stops.`
@@ -448,6 +523,11 @@ export function createDrawTool(app: App): BuildTool {
           : locked() ? `${where} to put the Ø${fmt(typed.d)} mm circle there. Esc stops.` : `${where} for the middle of the circle, or type its diameter first. Esc stops.`;
       }
       if (!multi()) return `Click to finish the ${s === 'rect' ? 'rectangle' : 'circle'}, or type its ${s === 'rect' ? 'width and depth (Tab between them)' : 'diameter'} and press Enter; it will be ${then}. Esc starts again.`;
+      if (m === 'slice') {
+        return pts.length < 2
+          ? `Click the next point of the ${s === 'curve' ? 'curve' : 'line'}. Backspace undoes a point.`
+          : `Press Enter or double-click to cut along it: it carries straight on past its ends, so it cuts right across. Or click more points, or the first point to cut round a closed shape.`;
+      }
       if (s === 'curve') {
         return pts.length < 3
           ? 'Click the next point: the curve passes smoothly through every one. Backspace undoes a point.'
@@ -503,7 +583,7 @@ export function createDrawTool(app: App): BuildTool {
       if (closing) { finish(); return; }
       const last = pts[pts.length - 1];
       if (last && last.distanceTo(p) < 1e-6) {
-        if (pts.length >= 3) finish();
+        if (pts.length >= (mode.get() === 'slice' ? 2 : 3)) finish();
         return;
       }
       pts.push(p);
@@ -513,7 +593,7 @@ export function createDrawTool(app: App): BuildTool {
       app.setStatus(tool.hint());
     },
     dblclick() {
-      if (multi() && pts.length >= 3) finish();
+      if (multi() && pts.length >= (mode.get() === 'slice' ? 2 : 3)) finish();
     },
     leave() {
       // the drawing stays, held where the pointer last was, while a size is typed in the bar

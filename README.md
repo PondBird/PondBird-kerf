@@ -37,8 +37,9 @@ Otherwise, to use the assistant on the website, each person connects their own A
   - New part: it becomes a separate block.
   - Cut in: it becomes a pocket or a hole through.
   - Spin: it is half a side view, turned about its left edge into a round part, like a lathe. Use it for knobs, bottles, wheels and vases.
+  - Slice: it cuts the parts it crosses into two separate pieces, straight through. Draw a line or curve across a part and press Enter (or double-click) to cut along it; the line carries on past its ends, so it always cuts right across. Or close the shape, or use a rectangle or circle, to cut out what is inside it (a disc out of a plate). It cuts the selected parts, or the part it is drawn on, or else whatever it crosses. Each piece stays editable.
 
-  Choose Curve to draw a free-form shape: it runs a smooth curve through the points you click. Straight outlines can have rounded corners.
+  Choose Curve to draw a free-form shape: it runs a smooth curve through the points you click. A curve or outline stays an open line while you place its points; it gets an inside only when you click the first point to close it. Straight outlines can have rounded corners.
 - Drill (`H`): click a face and the hole is cut there, square to the face: clearance, tapped, counterbored or countersunk holes for M2 to M12 screws, or any diameter. It previews the hole, snaps to the face's middle and to whole millimetres, says how far it is from the middle, and goes right through unless you set a depth.
 - Round (`F`): round or bevel any straight edge of any body to the radius you type; typing a new radius changes the edges just rounded, and each one's radius stays editable in Properties. Hover highlights the edge; click it, or round all, the top or the upright edges at once. The rounds are found again when the part changes size, and are listed in Properties to resize or remove.
 - Align: centre one part inside another, stack it on top, put it beside, make sides flush, or drop parts to the ground.

@@ -24,7 +24,7 @@ import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
 import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
-import { addMeshingGear, attachAll, autoConnect, buildBelt, drillHole, roundEdges } from '../core/build';
+import { addMeshingGear, attachAll, autoConnect, buildBelt, drillHole, roundEdges, sliceBodies } from '../core/build';
 import { buildPhysicsModel, physicsSettings } from '../physics/model';
 import type { PhysicsBodySetting } from '../core/types';
 import { alignBodies, type AlignHow, type Box as AlignBox } from '../core/features';
@@ -277,6 +277,12 @@ export const schemas = {
     thickness: num('Belt thickness in mm. Default 2.').optional(),
     material: z.string().describe('Material id. Default rubber.').optional(),
   }),
+  slice_parts: z.object({
+    plane: z.enum(['xy', 'xz', 'yz']).describe('The view the cut is drawn in; it goes straight through along the third axis. xy: seen from above (points are [x, y], cuts upright); xz: from the front ([x, z]); yz: from the side ([y, z])'),
+    points: z.array(z.array(z.number()).length(2)).min(2).describe('The cut line in that view, mm: two points for a straight cut, more for a bent one. An open line is carried straight on past its ends, so it cuts right across'),
+    closed: z.boolean().describe('true: the points are a closed outline, and what is inside it is cut out of what is outside (a disc out of a plate). Default false: an open line').optional(),
+    ids: z.array(z.string()).describe('Top-level bodies to cut. Leave out to cut every visible body the line crosses').optional(),
+  }),
   set_physics: z.object({
     gravity: num('Down along -Z in m/s²: 9.81 Earth, 1.62 Moon, 0 none').optional(),
     floor: z.boolean().describe('The ground grid is a floor parts land on').optional(),
@@ -343,6 +349,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   connect_parts: 'Connects one body to another by their round features, as a person would assemble them: a gear or pulley onto a motor shaft (the bore resized to grip the shaft, or to turn freely on it), a pin or shaft into a hole, or two gears of the same module set at the right centre distance with a tooth in a gap so they mesh. The mover is turned and moved onto the target\'s axis; a part going onto a shaft goes to the end of the shaft nearer where it is, on the bare part outside the body the shaft comes out of, so place it near the end you want first. Returns what it connected and any warning (a bore too small, a short shaft). Run mode then turns what a motor drives.',
   attach_parts: 'Attaches every pair of parts that is roughly in place, in one go, as the Attach button does: a pin over or partly in a hole or slot goes into it (kept as it is when it already fits, else with a 0.3 mm gap so it turns or slides freely), a pin pushed through the rounded end of a bar (a slot shape) is joined to the bar so they move as one, a gear\'s bore near a shaft goes onto it, and gears about the right distance apart are set to mesh. Parts already connected stay put. Returns what it attached. In Run, a part on a pin turning freely in a hole of a turning gear away from its axis is carried round with it (a crank), a bar pinned to a fixed post as well swings about it (a four-bar linkage), and a pin in a slot slides along it.',
   add_belt: 'Wraps a belt round two or more round bodies on parallel axles, as the Belt button does: a band hugging their outsides (the convex hull of the rollers, so bodies inside the loop are left out), as wide as they overlap along their axles, 2 mm thick rubber. Put the drive roller on a motor shaft first (connect_parts), and the others on axles or pins held by a frame, all side by side along their axles. In Run, turning one roller turns the others the same way round at speeds set by their sizes (rim speed is the same); in Simulate (set_physics) the belt\'s upward-facing runs carry whatever rests on them at that rim speed. A belt with a roller that cannot turn cannot move. Returns the new id, its bounding box and the turning speeds. For a ready-made conveyor, add_component conveyor-belt and put a motor\'s shaft on the end of a roller axle (axles end 8 mm beyond each side of the belt at the roller centres).',
+  slice_parts: 'Cuts bodies into two separate pieces along a line, as Draw with Slice does: the cut goes straight through them at right angles to the view it is drawn in. An open line or bent line is carried on past its ends and splits each body it crosses into the part on one side and the part on the other; a closed outline cuts out what is inside it. Each piece is a combined body (the original and a cutter), so it stays editable; pieces are named "<name> (piece 1)" and "(piece 2)". Returns each body cut, its pieces\' ids and volumes. Use it to split a part to print in halves, cut a shape out of a plate as a separate part, or make a part from a slice of another.',
   set_physics: 'Sets up the Simulate tab (real-world physics: gravity, mass, friction, bounce, motors turning, belts carrying) and switches the user\'s view to it so they can watch. Changes gravity, the floor, and how bodies are held or start moving (parcels on a conveyor should be loose; a stand or the motor\'s mount can be fixed). Returns how the physics sees the design: which bodies move as one, which are held, each belt\'s speed and what drives it, and notes (unpowered motors, things below the grid, jammed belts). Run (run_mechanism) only turns things; use this for anything that falls, rolls, rides on a belt or is thrown.',
   align_bodies: 'Lines bodies up with a reference body by their bounding boxes: centred inside it (x and y centre), flush on a side, stacked on top (z after, with x and y centre), or put beside it. Use it to centre one object within another or line parts up before joining them.',
   add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
@@ -716,6 +723,26 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           notes: [...m.notes, ...(b && b.train >= 0 && m.trains[b.train]?.jammed ? [m.trains[b.train].jammed!] : [])],
         };
         return ok(`Added ${getNode(store.doc, res.id).name} round ${bodies.length - res.left.length} bodies`, report);
+      }
+
+      case 'slice_parts': {
+        const doc = store.doc;
+        for (const i of input.ids ?? []) getNode(doc, i);
+        const asked = ((input.ids ?? []) as string[]).map((i) => getNode(doc, topLevelOf(doc, i)).name);
+        const frames: Record<string, { normal: Vec3; xAxis: Vec3 }> = {
+          xy: { normal: [0, 0, 1], xAxis: [1, 0, 0] }, xz: { normal: [0, -1, 0], xAxis: [1, 0, 0] }, yz: { normal: [1, 0, 0], xAxis: [0, 1, 0] },
+        };
+        const f = frames[input.plane as string];
+        const res = store.apply('Slice', (d) => sliceBodies(d, engine, {
+          origin: [0, 0, 0], ...f, points: (input.points as number[][]).map((q) => [q[0], q[1]] as [number, number]),
+          closed: !!input.closed, ...(input.ids?.length ? { bodies: input.ids as string[] } : {}),
+        }));
+        const vol = (id: string) => { const m = engine.worldSolid(store.doc, id); const v = m ? r(m.volume(), 1) : 0; m?.delete(); return v; };
+        ctx.focus(res.sliced.flatMap((x) => x.pieces));
+        return ok(`Sliced ${res.sliced.map((x) => x.name).join(', ')} into two pieces each`, {
+          sliced: res.sliced.map((x) => ({ body: x.name, pieces: x.pieces.map((id) => ({ id, name: getNode(store.doc, id).name, volume_mm3: vol(id) })) })),
+          ...(asked.length && !res.sliced.some((x) => asked.includes(x.name)) ? { note: 'The line missed the bodies given in ids, so it cut the bodies it does cross.' } : {}),
+        });
       }
 
       case 'set_physics': {
