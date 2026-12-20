@@ -716,7 +716,7 @@ export const COMPONENTS: ComponentDef[] = [
     id: 'conveyor-belt',
     name: 'Conveyor belt',
     category: 'Frame',
-    summary: 'A belt conveyor on two Ø30 mm rollers: the length between the rollers and the belt width are options. In Physics its belt carries what sits on it along (set the belt speed there).',
+    summary: 'A belt conveyor on two Ø30 mm rollers: the length between the rollers and the belt width are options. In Simulate its belt carries what sits on it along (set the belt speed there).',
     origin: 'centre of the base, belt running along +X, top of the belt 60 mm up',
     options: [
       { key: 'length', label: 'Length (mm)', values: ['150', '200', '300', '400', '600'], default: '300' },

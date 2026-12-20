@@ -18,12 +18,12 @@ const DIR_NAME: Record<(typeof DIRS)[number], string> = {
 const gText = (g: number) => `${Number(g.toFixed(2))} m/s²`;
 const speedText = (mms: number) => (mms >= 1000 ? `${Number((mms / 1000).toFixed(2))} m/s` : `${Math.round(mms)} mm/s`);
 
-/** Physics workspace: gravity, the floor, slow motion, and how each part starts. */
+/** Simulate workspace (real-world physics): gravity, the floor, slow motion, and how each part starts. */
 export function createPhysicsPanel(app: App) {
   const clock = h('span', { class: 'panel-count' });
   const body = h('div', { class: 'ph' });
   const el = h('section', { class: 'panel-section ph-section' },
-    h('header', { class: 'panel-head' }, h('h2', {}, 'Physics'), clock),
+    h('header', { class: 'panel-head' }, h('h2', {}, 'Simulate'), clock),
     body);
   /** Live figures for the selected part, filled in as the physics runs. */
   let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement } | null = null;

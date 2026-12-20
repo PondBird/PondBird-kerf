@@ -22,7 +22,7 @@ function faceName(n: Vec3): string {
 export function createSimPanel(app: App) {
   const body = h('div', { class: 'sim-steps' });
   const el = h('section', { class: 'panel-section sim-section' },
-    h('header', { class: 'panel-head' }, h('h2', {}, 'Stress analysis'), h('span', { class: 'panel-count' }, 'Linear static')),
+    h('header', { class: 'panel-head' }, h('h2', {}, 'Stress test'), h('span', { class: 'panel-count' }, 'Linear static')),
     body);
 
   const step = (n: number, title: string, done: boolean, ...content: (HTMLElement | null)[]) =>
@@ -145,12 +145,12 @@ export function createSimPanel(app: App) {
     const ready = !!bodyId && fixed.length > 0 && loads.length > 0;
     const run = app.sim.running
       ? h('div', { class: 'run-state' },
-        h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(app.sim.progress * 100)), 'aria-label': 'Simulation progress' },
+        h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(app.sim.progress * 100)), 'aria-label': 'Stress test progress' },
           h('span', { style: `width:${Math.max(4, app.sim.progress * 100)}%` })),
         h('div', { class: 'run-line' }, h('span', { class: 'muted small' }, app.sim.stage),
           h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelSim() }, 'Stop')))
       : h('button', { class: 'btn primary block', type: 'button', disabled: !ready, onclick: () => app.runSimFromUI() },
-        svgIcon(ICONS.play, 15), app.sim.result ? 'Run again' : 'Run simulation');
+        svgIcon(ICONS.play, 15), app.sim.result ? 'Run again' : 'Run stress test');
     const r = app.sim.result;
     let results: HTMLElement | null = null;
     if (r && !app.sim.running) {

@@ -81,8 +81,8 @@ async function start() {
   const MODE_TAB = {
     design: ['box', 'Design', 'Model the parts'],
     run: ['motor', 'Run', 'Motors, gears and linkages at their steady speeds'],
-    physics: ['physics', 'Physics', 'Real-world physics: gravity, materials, collisions, spinning and sliding'],
-    simulate: ['stress', 'Simulate', 'Stress in a part under a load'],
+    physics: ['physics', 'Simulate', 'Run your design with real-world physics: gravity, materials, collisions, spinning and sliding'],
+    simulate: ['stress', 'Stress test', 'Stress in a part under a load'],
   } as const;
   const modeTabs = (['design', 'run', 'physics', 'simulate'] as const).map((m) => h('button', {
     class: 'mode-tab', type: 'button', role: 'tab', dataset: { mode: m }, title: MODE_TAB[m][2],
@@ -302,7 +302,7 @@ async function start() {
     if (!sim?.body) return 'Step 1: choose the body to test in the panel on the left.';
     if (!sim.fixed.length) return 'Step 3: choose Pick fixed faces, then click the faces that are bolted, clamped or resting on something.';
     if (!sim.loads.length) return 'Step 4: choose Pick a loaded face, then click the face the force pushes on. Set the force in newtons.';
-    return 'Ready. Choose Run simulation.';
+    return 'Ready. Choose Run stress test.';
   }
   function physicsHint() {
     const p = app.physics;

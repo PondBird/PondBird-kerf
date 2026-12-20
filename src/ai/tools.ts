@@ -422,7 +422,7 @@ export function modelState(doc: Doc, engine: GeometryEngine, selection: string[]
     : describeDesign(doc, engine, { boxes: 'top' });
   const sel = selection.length ? `\nSelected by the user: ${selection.map((id) => `${id} (${doc.nodes[id]?.name})`).join(', ')}` : '';
   const sim = doc.sim?.body && doc.nodes[doc.sim.body]
-    ? `\nSimulation setup: body ${doc.sim.body}, ${doc.sim.fixed.length} fixed face(s), loads ${JSON.stringify(doc.sim.loads.map((l) => l.force))} N, ${doc.sim.resolution} resolution`
+    ? `\nStress test setup: body ${doc.sim.body}, ${doc.sim.fixed.length} fixed face(s), loads ${JSON.stringify(doc.sim.loads.map((l) => l.force))} N, ${doc.sim.resolution} resolution`
     : '';
   return `<model_state>\n${JSON.stringify(design)}${sel}${sim}\n</model_state>`;
 }
@@ -590,7 +590,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
       case 'setup_simulation': {
         const doc = store.doc;
         const body = getNode(doc, input.body_id);
-        if (body.parent) throw new Error(`${body.id} is inside ${body.parent}. Simulate the top-level body ${body.parent} instead.`);
+        if (body.parent) throw new Error(`${body.id} is inside ${body.parent}. Stress test the top-level body ${body.parent} instead.`);
         const solid = engine.localSolid(doc, body.id);
         if (!solid) throw new Error(`${body.name} has no geometry`);
         const faces = planarFaces(solid);
@@ -598,7 +598,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const pick = (f: { side: Side; at?: number }) => faceBySide(faces, W, f.side, f.at);
         const fixed = (input.fixed_faces as { side: Side; at?: number }[]).map(pick);
         const loads = (input.loads as { side: Side; at?: number; force: Vec3 }[]).map((l) => ({ face: pick(l), force: l.force }));
-        store.apply('Set up simulation', (d) => {
+        store.apply('Set up stress test', (d) => {
           d.sim = {
             body: body.id,
             fixed: fixed.map(toFaceRef),

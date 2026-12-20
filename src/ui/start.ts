@@ -10,7 +10,7 @@ export function quickGuide(): HTMLElement {
   const steps: [string, string][] = [
     ['Add shapes', 'Pick a box, cylinder or gear from the toolbar, or Shapes for many more, then type exact sizes in Properties. Draw sketches your own outline.'],
     ['Shape it', 'Drill puts a hole wherever you click a face. Round softens edges. Join and Cut combine bodies; Connect puts a gear on a motor shaft.'],
-    ['Test its strength', 'Open the Simulate tab, click the faces that are held and the face that is pushed, and run. You get stress colours and a safety factor.'],
+    ['Test its strength', 'Open the Stress test tab, click the faces that are held and the face that is pushed, and run. You get stress colours and a safety factor.'],
     ['Or just ask', 'Describe the part to the Assistant. It builds it in front of you, checks it, and can run the stress test too.'],
   ];
   return h('ol', { class: 'guide' }, steps.map(([title, text]) => h('li', {}, h('strong', {}, title), h('span', {}, text))));

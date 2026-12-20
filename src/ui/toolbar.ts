@@ -176,7 +176,7 @@ export function createToolbar(app: App) {
       b.setAttribute('aria-checked', String(on));
       b.disabled = !!app.sim.running;
     }
-    runBtn.replaceChildren(svgIcon(ICONS[app.sim.running ? 'stop' : 'play'], 16), app.sim.running ? 'Stop' : 'Run simulation');
+    runBtn.replaceChildren(svgIcon(ICONS[app.sim.running ? 'stop' : 'play'], 16), app.sim.running ? 'Stop' : 'Run stress test');
     runBtn.disabled = !app.sim.running && !(hasBody && s!.fixed.length && s!.loads.length);
     runBtn.title = runBtn.disabled ? 'Choose a body, at least one fixed face and one force first' : '';
     deformBtn.disabled = !app.sim.result;

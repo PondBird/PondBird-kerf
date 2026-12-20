@@ -509,7 +509,7 @@ export class App {
           return n.visible && !(n.kind === 'part' && n.shape === 'hole');
         });
         const body = sel ?? (candidates.length === 1 ? candidates[0] : null);
-        if (body) this.store.apply('Choose body to simulate', (d) => { d.sim = { ...DEFAULT_SIM, ...d.sim, body, fixed: [], loads: [] }; });
+        if (body) this.store.apply('Choose body to test', (d) => { d.sim = { ...DEFAULT_SIM, ...d.sim, body, fixed: [], loads: [] }; });
       }
     }
     this.refreshSimView();
@@ -721,7 +721,7 @@ export class App {
           })
           .catch((e) => {
             p.loading = false;
-            p.error = `The physics engine did not load (${e instanceof Error ? e.message : String(e)}). Check the connection and open Physics again.`;
+            p.error = `The physics engine did not load (${e instanceof Error ? e.message : String(e)}). Check the connection and open Simulate again.`;
             console.error(e);
             this.emit();
           });
@@ -1671,7 +1671,7 @@ export class App {
   }
 
   setSimBody(id: string | null) {
-    this.editSim('Choose body to simulate', (s) => {
+    this.editSim('Choose body to test', (s) => {
       if (s.body !== id) { s.fixed = []; s.loads = []; }
       s.body = id;
     });
@@ -1712,7 +1712,7 @@ export class App {
   }
 
   async runSim(signal?: AbortSignal): Promise<SimResult> {
-    if (this.sim.running) throw new SimError('A simulation is already running.');
+    if (this.sim.running) throw new SimError('A stress test is already running.');
     const ctrl = new AbortController();
     signal?.addEventListener('abort', () => ctrl.abort(), { once: true });
     this.setFacePick(null);
@@ -1730,7 +1730,7 @@ export class App {
       this.refreshSimView();
       return result;
     } catch (e) {
-      const msg = e instanceof DOMException && e.name === 'AbortError' ? 'Simulation stopped.' : e instanceof Error ? e.message : String(e);
+      const msg = e instanceof DOMException && e.name === 'AbortError' ? 'Stress test stopped.' : e instanceof Error ? e.message : String(e);
       this.sim.error = msg;
       throw e instanceof SimError ? e : new SimError(msg);
     } finally {

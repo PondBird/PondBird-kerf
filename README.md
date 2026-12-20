@@ -1,6 +1,6 @@
 # Kerf
 
-Parametric 3D design and stress simulation for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
+Parametric 3D design, real-world physics simulation and stress testing for engineers, in the browser, with an AI design assistant that builds, checks and tests parts for you.
 
 **Use it online:** https://kerfcreate.com (home page) or go straight to the app at https://kerfcreate.com/app/ . Until the domain is set up, the site is at https://pondbird.github.io/PondBird-kerf/ , which then sends visitors to the domain.
 
@@ -65,7 +65,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Wire motors to batteries: batteries that touch form a series pack. Speed and current follow from the pack voltage, its internal resistance and the load, using a standard DC motor model; steppers turn at the speed you set until the load is too much, servos turn to an angle or sweep, fans spin up with voltage.
 - Shows speed, torque, current, voltage at the motor and battery life, and flags stalls, gears that nearly mesh, gears that lock each other, and batteries pushed past their rating. Motion is slowed down automatically so you can follow it.
 
-**Physics**
+**Simulate**
 - Real-world physics for the whole design, run live in the browser on the Rapier engine. Parts fall, slide, roll, bounce, spin and knock into each other, each with its own material's weight, friction and bounciness, and the mass and inertia of its exact shape.
 - Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. The grid is the floor: parts drawn up in the air fall onto it, and loose parts drawn below it start standing on it. You can turn the floor off. Slow motion down to 40× slower.
 - Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
@@ -73,7 +73,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. The conveyor belt component carries what sits on it at the belt speed you set.
 - Drag any part to pull it about. Restart puts everything back where the design has it.
 
-**Simulate**
+**Stress test**
 - Linear static stress analysis of one body: pick fixed faces, apply forces to faces, run.
 - Shows a von Mises stress map, the deformed shape, peak stress, maximum displacement and the safety factor against yield.
 - Solved in a Web Worker so the app stays responsive.
@@ -85,7 +85,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Attach, paste or drop a photo, sketch or drawing and ask it to make the whole thing or one part of it. It works out the shape, sets the scale from any size you give (or a sensible one it states), builds it, and compares its model with the picture.
 - Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
-## How the simulation works, and its limits
+## How the stress test works, and its limits
 
 The body is meshed on a regular grid of brick elements that spans its bounding box exactly, so plate and beam thicknesses are captured without rounding. The solver uses 8-node hexahedra with incompatible modes (they bend correctly with only a few elements through the thickness) and a matrix-free preconditioned conjugate gradient solve. Tests check it against cantilever beam theory to within a few percent.
 
@@ -123,7 +123,7 @@ Limits to keep in mind:
 | R, F while mounting | Turn the component 90°, or put it on the far side of the plate |
 | X | See-through on or off |
 | Esc | Cancel a push/pull drag; stop a tool, routing, mounting, picking or measuring; leave the flat 2D view; then clear the selection |
-| Space | Pause or play the motion (Run and Physics tabs) |
+| Space | Pause or play the motion (Run and Simulate tabs) |
 | ? | Help |
 
 ## Project layout
@@ -133,14 +133,14 @@ src/core       document model, geometry kernel wrapper, analysis, export, undo s
                push/pull, component library, mounting and fasteners, manufacturing checks (with a
                ray-casting BVH), mechanism and motor models (Run tab), cable routing,
                cost and carbon estimates
-src/physics    Physics tab: mass properties from meshes, the physics model of a design
+src/physics    Simulate tab (real-world physics): mass properties from meshes, the physics model of a design
                (bodies, hinges, slots, welds, motors, gears, soft parts, belts) and the
                Rapier world that runs it
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,
-               Run mode motion and wires, Physics mode drawing and dragging
-src/ui         toolbar, parts tree, properties, simulation workflow, Run and Physics panels, assistant, key setup,
+               Run mode motion and wires, Simulate mode drawing and dragging
+src/ui         toolbar, parts tree, properties, stress test workflow, Run and Simulate panels, assistant, key setup,
                settings, start screen, help
 src/home       home page styles and screenshots
 src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, gear pair)

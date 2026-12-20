@@ -101,21 +101,21 @@ function findFace(faces: PlanarFace[], ref: FaceRef, what: string): PlanarFace {
 /** Builds the FEA problem for the document's simulation setup. Throws SimError with a user-facing message. */
 export function prepareSimulation(doc: Doc, engine: GeometryEngine): PreparedSim {
   const sim = simSetup(doc);
-  if (!sim.body) throw new SimError('Choose a body to simulate.');
+  if (!sim.body) throw new SimError('Choose a body to test.');
   const body = doc.nodes[sim.body];
-  if (!body || !doc.order.includes(sim.body)) throw new SimError('The simulated body no longer exists. Choose a body again.');
-  if (body.kind === 'part' && body.shape === 'hole') throw new SimError('A hole is a cutting tool, not a solid body. Simulate the body it cuts into.');
+  if (!body || !doc.order.includes(sim.body)) throw new SimError('The body being tested no longer exists. Choose a body again.');
+  if (body.kind === 'part' && body.shape === 'hole') throw new SimError('A hole is a cutting tool, not a solid body. Test the body it cuts into.');
   if (!sim.fixed.length) throw new SimError('Add at least one fixed face: the places where the part is bolted, clamped or supported.');
   if (!sim.loads.length) throw new SimError('Add at least one load: a force on a face of the part.');
   const solid = engine.localSolid(doc, sim.body);
-  if (!solid) throw new SimError(`${body.name} has no geometry to simulate. Fix its errors first.`);
+  if (!solid) throw new SimError(`${body.name} has no geometry to test. Fix its errors first.`);
   const mat = getMaterial(body.material);
   const faces = planarFaces(solid);
   const fixedFaces = sim.fixed.map((f, i) => findFace(faces, f, `Fixed face ${i + 1}`));
   const loadFaces = sim.loads.map((l, i) => findFace(faces, l.face, `The face of load ${i + 1}`));
 
   const grid = voxelize(solid, RESOLUTION_ELEMENTS[sim.resolution]);
-  if (grid.count < 8) throw new SimError(`${body.name} is too thin or small to simulate at this resolution. Try Fine.`);
+  if (grid.count < 8) throw new SimError(`${body.name} is too thin or small to test at this resolution. Try Fine.`);
   const warnings: string[] = [];
   const NX = grid.nx + 1, NY = grid.ny + 1;
   const nNodes = NX * NY * (grid.nz + 1);
@@ -278,7 +278,7 @@ export function solveProblem(
     const worker = new Worker(new URL('./fea.worker.ts', import.meta.url), { type: 'module' });
     const stop = () => {
       worker.terminate();
-      reject(new DOMException('Simulation cancelled', 'AbortError'));
+      reject(new DOMException('Stress test cancelled', 'AbortError'));
     };
     signal?.addEventListener('abort', stop, { once: true });
     worker.onmessage = (e: MessageEvent) => {
