@@ -45,6 +45,7 @@ export function createToolbar(app: App) {
     connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole or a slot, a pin through the end of a bar, or mesh two gears (J)', () => app.startTool('connect')),
   };
   const attach = tool('attach', 'Attach', 'Attach parts that are roughly in place, all at once: pins into holes and slots, pins through bar ends, gears onto shafts and into mesh. Works on the selected parts, or everything (Shift+J)', () => app.attachParts());
+  const belt = tool('belt', 'Belt', 'Wrap a belt round the selected rollers, pulleys or wheels: in Run turning one turns the rest, and in Simulate it carries what sits on it', () => app.beltAround());
   const align = tool('align', 'Align', 'Line the selected bodies up with the first one you selected');
   menuButton(align, () => {
     const many = app.store.selection.filter((id) => app.store.doc.order.includes(id)).length >= 2;
@@ -101,7 +102,7 @@ export function createToolbar(app: App) {
       tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
     group('Shape', pushPull, toolBtns.drill, toolBtns.edges),
     group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, pattern),
-    group('Arrange', move, rotate, align, toolBtns.connect, attach, routeBtns[0]),
+    group('Arrange', move, rotate, align, toolBtns.connect, attach, belt, routeBtns[0]),
     group('Edit', editBtns.duplicate, editBtns.ungroup, editBtns.del),
     group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),
     group('Make', tool('printer3d', '3D print', 'Lay the parts out for your 3D printer, preview the layers and download the file to print (Ctrl+P)', () => openPrint(app))),

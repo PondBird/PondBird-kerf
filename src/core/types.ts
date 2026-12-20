@@ -22,9 +22,10 @@ export type ShapeType =
   | 'polygon'
   | 'star'
   | 'text'
-  | 'section';
+  | 'section'
+  | 'belt';
 
-/** Shapes that can be added directly. A sweep is made by Route, along the path it finds. */
+/** Shapes that can be added directly. A sweep is made by Route, along the path it finds; a belt by Belt, round the pulleys it wraps. */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
   'wedge', 'pyramid', 'polygon', 'star', 'text', 'section',
@@ -82,6 +83,11 @@ export interface ShapeParams {
   angle?: number;
   /** Sweep: the centre line, as points in the body's own frame. */
   path?: Vec3[];
+  /**
+   * Belt: the pulleys it wraps, as [x, y, radius] in its own plane (it turns about its own Z),
+   * in order round the loop, anticlockwise looking down Z. The belt's inside rests on them.
+   */
+  pulleys?: Vec3[];
   /** Polygon: number of sides. Star: number of points. */
   sides?: number;
   /** Text: the words to raise or engrave (set in capitals). */

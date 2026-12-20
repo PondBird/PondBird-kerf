@@ -63,6 +63,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 **Run**
 - Motors, steppers, servos and fans from the library move. Parts touching a motor shaft turn with it, gears that mesh drive each other (with the right ratio and direction), and parts centred on a turning axle turn with it. A pin turning freely in a hole off a gear's axis carries a bar round with it: cranks, four-bar linkages and slider-cranks move with the right geometry (solved each frame), pins slide along slots, and a linkage whose lengths make it lock up stops the motor with a note saying where it sticks.
 - Wire motors to batteries: batteries that touch form a series pack. Speed and current follow from the pack voltage, its internal resistance and the load, using a standard DC motor model; steppers turn at the speed you set until the load is too much, servos turn to an angle or sweep, fans spin up with voltage.
+- Belts: select two or more rollers, pulleys or wheels on parallel axles and choose Belt (Arrange group) to wrap a rubber belt round them. Turning one roller turns the rest the same way round, each at the belt's speed over its radius, and the Run panel shows the belt speed. A belt that bends round something that cannot turn stops, with a note saying why. A motor whose shaft is on the end of a conveyor component's roller axle drives that conveyor.
 - Shows speed, torque, current, voltage at the motor and battery life, and flags stalls, gears that nearly mesh, gears that lock each other, and batteries pushed past their rating. Motion is slowed down automatically so you can follow it.
 
 **Simulate**
@@ -70,7 +71,7 @@ Otherwise, to use the assistant on the website, each person connects their own A
 - Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. The grid is the floor: parts drawn up in the air fall onto it, and loose parts drawn below it start standing on it. You can turn the floor off. Slow motion down to 40× slower.
 - Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
 - Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
-- Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. The conveyor belt component carries what sits on it at the belt speed you set.
+- Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. Belts and the conveyor component carry what sits on them at their driving roller's rim speed (or a speed you set when no motor drives them), and keep their rollers turning together. The Belt conveyor template shows two parcels riding off the end.
 - Drag any part to pull it about. Restart puts everything back where the design has it.
 
 **Stress test**

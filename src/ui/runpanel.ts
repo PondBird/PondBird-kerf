@@ -1,5 +1,5 @@
 import type { App } from '../app';
-import { fmtAmps, fmtTorque, fmtTorqueOf, type Driver, type DriverState, type Mechanism, type RunState, type TurningGroup } from '../core/mechanism';
+import { beltSpeed, fmtAmps, fmtBeltSpeed, fmtTorque, fmtTorqueOf, type Driver, type DriverState, type Mechanism, type RunState, type TurningGroup } from '../core/mechanism';
 import { openLibrary } from './library';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
@@ -117,7 +117,19 @@ export function createRunPanel(app: App) {
   function groupWhy(m: Mechanism, g: TurningGroup): string {
     if (g.drivers.length) return `On the shaft of ${g.drivers.map((id) => m.drivers.find((d) => d.id === id)?.name).join(' and ')}`;
     const mesh = m.meshes.find((x) => x.a === g.index || x.b === g.index);
-    if (!mesh) return 'Not driven';
+    if (!mesh) {
+      // on a belt: it turns as much faster than the other pulleys as it is smaller
+      for (const b of m.belts ?? []) {
+        const mine = b.pulleys.find((p) => p.group === g.index);
+        const other = b.pulleys.find((p) => p.group >= 0 && p.group !== g.index);
+        if (!mine || !other) continue;
+        const f = other.radius / mine.radius;
+        const how = Math.abs(f - 1) < 0.005 ? 'same speed' : f > 1 ? `${Number(f.toFixed(2))}× faster` : `${Number((1 / f).toFixed(2))}× slower, ${Number((1 / f).toFixed(2))}× the torque`;
+        const by = app.store.doc.nodes[m.groups[other.group].bodies[0] ?? '']?.name ?? 'the drive';
+        return `On ${b.name} from ${by}: ${how}`;
+      }
+      return 'Not driven';
+    }
     const [mine, other] = mesh.a === g.index ? [mesh.gearA, mesh.gearB] : [mesh.gearB, mesh.gearA];
     const ratio = mine.teeth / other.teeth;
     const how = ratio > 1 ? `${Number(ratio.toFixed(2))}× slower, ${Number(ratio.toFixed(2))}× the torque` : ratio < 1 ? `${Number((1 / ratio).toFixed(2))}× faster` : 'same speed';
@@ -196,7 +208,7 @@ export function createRunPanel(app: App) {
     }
     const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
     const parts: (HTMLElement | null)[] = [
-      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, and gears that mesh turn each other. A part on a pin turning freely in a gear\'s hole is carried round with it. Batteries that touch form a pack, wired in series.'),
+      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, gears that mesh turn each other, and a belt turns every roller it goes round. A part on a pin turning freely in a gear\'s hole is carried round with it. Batteries that touch form a pack, wired in series.'),
       ...m.drivers.map((d) => driverCard(m, s, d)),
     ];
     if (turning.length) parts.push(h('h3', { class: 'rn-sub' }, 'Turning parts'), ...turning.map((g) => groupCard(m, s, g)));
@@ -210,6 +222,17 @@ export function createRunPanel(app: App) {
           return h('li', { class: L.jammed ? 'warn' : '' }, svgIcon(ICONS[L.jammed ? 'alert' : 'connect'], 14),
             h('span', {}, L.jammed ? `${what}: locked up.` : `${what} ${L.links.length === 1 ? 'moves' : 'move'} with ${by}, on ${L.joints.length === 1 ? 'a pin' : `${L.joints.length} pins`}.`));
         })));
+    }
+    const running = (m.belts ?? []).filter((b) => b.train >= 0 && m.trains[b.train]?.drivers.length);
+    if (running.length) {
+      parts.push(h('h3', { class: 'rn-sub' }, 'Belts'),
+        ...running.map((b) => h('article', { class: 'rn-card quiet' },
+          h('div', { class: 'rn-card-head' },
+            h('button', { class: 'rn-name', type: 'button', onclick: () => app.store.select([b.id]) }, b.name),
+            h('span', { class: 'rn-speed' }, fmtBeltSpeed(beltSpeed(b, s)))),
+          h('p', { class: 'rn-kind' }, b.kind === 'conveyor'
+            ? 'Its belt runs at this speed. In Simulate it carries what sits on it.'
+            : `Goes round ${b.pulleys.length} pulleys. In Simulate its top carries what sits on it.`))));
     }
     if (m.packs.length) parts.push(h('h3', { class: 'rn-sub' }, 'Batteries'), ...m.packs.map((p) => packCard(m, s, p.index)));
     const notes = [...m.notes, ...m.trains.filter((t) => t.jammed && t.drivers.length).map((t) => t.jammed!)];

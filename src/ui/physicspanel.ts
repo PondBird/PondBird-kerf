@@ -26,7 +26,7 @@ export function createPhysicsPanel(app: App) {
     h('header', { class: 'panel-head' }, h('h2', {}, 'Simulate'), clock),
     body);
   /** Live figures for the selected part, filled in as the physics runs. */
-  let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement } | null = null;
+  let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; belt?: { index: number; el: HTMLElement } } | null = null;
   let behind: HTMLElement | null = null;
   let lastTick = 0;
 
@@ -66,8 +66,9 @@ export function createPhysicsPanel(app: App) {
     ];
   }
 
-  function holdField(id: string, s: PhysicsBodySetting, conveyor: boolean) {
-    if (conveyor) return h('p', { class: 'muted small' }, 'Conveyors stay where they are; their belt moves.');
+  function holdField(id: string, s: PhysicsBodySetting, conveyor: boolean, belt: boolean) {
+    if (conveyor) return h('p', { class: 'muted small' }, 'Conveyors stay where they are; their belt moves. A motor on a roller\'s axle is mounted on it.');
+    if (belt) return h('p', { class: 'muted small' }, 'A belt is held by what holds its rollers, and carries what sits on it.');
     const sel = h('select', {
       id: 'ph-hold',
       onchange: () => app.setPhysicsBody(id, { hold: sel.value === 'auto' ? undefined : (sel.value as PhysicsBodySetting['hold']) }),
@@ -111,12 +112,17 @@ export function createPhysicsPanel(app: App) {
     const n = doc.nodes[id];
     const set = physicsSettings(doc).bodies[id] ?? {};
     const conveyor = componentOf(doc, id)?.def.id === CONVEYOR_ID;
+    const beltPart = n.kind === 'part' && n.shape === 'belt';
     const model = app.physics.model;
+    const beltIndex = model ? model.belts.findIndex((b) => b.id === id) : -1;
+    const belt = beltIndex >= 0 ? model!.belts[beltIndex] : null;
     const index = model ? model.bodies.findIndex((b) => b.bodies.includes(id)) : -1;
     const mb = index >= 0 ? model!.bodies[index] : null;
     const m = getMaterial(n.material);
     const speed = h('span', {}, '–'), spin = h('span', {}, '–'), height = h('span', {}, '–');
-    live = index >= 0 ? { index, speed, spin, height } : null;
+    const beltNow = h('span', {}, '–');
+    live = index >= 0 ? { index, speed, spin, height, belt: belt ? { index: beltIndex, el: beltNow } : undefined } : null;
+    const driver = belt?.drive ? model!.bodies[belt.drive.body]?.name : '';
     const others = mb ? mb.bodies.filter((b) => b !== id).map((b) => doc.nodes[b]?.name ?? b) : [];
     const how = mb?.fixed ? 'Held in place.'
       : mb?.soft ? `${m.name} is soft: it bends under load as the real material would.`
@@ -125,13 +131,15 @@ export function createPhysicsPanel(app: App) {
     return h('article', { class: 'rn-card ph-part' },
       h('div', { class: 'rn-card-head' }, h('span', { class: 'rn-name' }, n.name), h('span', { class: 'rn-kind' }, m.name)),
       mb ? h('dl', { class: 'rn-figs' },
-        fig('Speed', speed), fig('Spin', spin), fig('Centre', height),
+        belt ? fig('Belt', beltNow) : fig('Speed', speed), fig('Spin', spin), fig('Centre', height),
         fig('Mass', mb.mass.mass >= 1 ? `${Number(mb.mass.mass.toFixed(2))} kg` : `${Number((mb.mass.mass * 1000).toFixed(1))} g`)) : null,
-      how ? h('p', { class: 'rn-kind' }, how) : null,
-      holdField(id, set, conveyor),
-      conveyor
-        ? numberField('ph-belt', 'Belt speed (mm/s, negative runs it back)', set.beltSpeed ?? DEFAULT_BELT_SPEED, 10, 5000, (v) => app.setPhysicsBody(id, { beltSpeed: v }))
-        : set.hold === 'fixed' ? null : h('div', { class: 'ph-start' }, h('h3', { class: 'rn-sub' }, 'At the start'), startFields(id, set)));
+      how && !beltPart ? h('p', { class: 'rn-kind' }, how) : null,
+      holdField(id, set, conveyor, beltPart),
+      belt?.drive ? h('p', { class: 'muted small' }, `${driver} turns it: the belt goes as fast as that roller's rim.`)
+        : conveyor || beltPart
+          ? numberField('ph-belt', beltPart ? 'Belt speed with no motor (mm/s, negative runs it back)' : 'Belt speed (mm/s, negative runs it back)',
+            set.beltSpeed ?? (conveyor ? DEFAULT_BELT_SPEED : 0), 10, 5000, (v) => app.setPhysicsBody(id, { beltSpeed: v }))
+          : set.hold === 'fixed' ? null : h('div', { class: 'ph-start' }, h('h3', { class: 'rn-sub' }, 'At the start'), startFields(id, set)));
   }
 
   function render() {
@@ -144,7 +152,7 @@ export function createPhysicsPanel(app: App) {
     if (p.error) parts.push(h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, p.error)));
     else if (!p.engine) parts.push(h('p', { class: 'ph-loading' }, 'Loading the physics engine…'));
     parts.push(
-      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Rubber and foam bend. Motors, gears, pins and conveyor belts work. Drag a part to pull it about.'),
+      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Rubber and foam bend. Motors, gears, pins, belts and conveyors work. Drag a part to pull it about.'),
       gravityField(), ...worldFields(), behind);
     if (!doc.order.length) {
       parts.push(h('p', { class: 'rn-empty' }, 'Add some parts in Design to see them move.'));
@@ -181,6 +189,7 @@ export function createPhysicsPanel(app: App) {
       live.spin.textContent = `${Math.round(r.rpm).toLocaleString('en')} rpm`;
       const floor = app.physics.model?.floor;
       live.height.textContent = `${Math.round(r.height - (floor ?? 0))} mm${floor !== null && floor !== undefined ? ' up' : ''}`;
+      if (live.belt) live.belt.el.textContent = speedText(Math.abs(w.beltSpeed(live.belt.index)));
     }
   }
 

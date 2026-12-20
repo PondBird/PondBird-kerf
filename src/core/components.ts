@@ -196,6 +196,8 @@ function finish(doc: Doc, id: string, name: string, look: Look): string {
 
 /** Height of a conveyor belt's top surface above its base, mm. */
 export const CONVEYOR_TOP = 60;
+/** The conveyor component's rollers: diameter, the belt's thickness, and how high their axles are. mm. */
+export const CONVEYOR_ROLLER = { diameter: 30, belt: 2, z: CONVEYOR_TOP - 2 - 30 / 2 };
 
 /** Joins parts into one body (or returns the single part). */
 const join = (doc: Doc, name: string, ids: string[]) => (ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0]);
@@ -716,7 +718,7 @@ export const COMPONENTS: ComponentDef[] = [
     id: 'conveyor-belt',
     name: 'Conveyor belt',
     category: 'Frame',
-    summary: 'A belt conveyor on two Ø30 mm rollers: the length between the rollers and the belt width are options. In Simulate its belt carries what sits on it along (set the belt speed there).',
+    summary: 'A belt conveyor on two Ø30 mm rollers: the length between the rollers and the belt width are options. In Simulate its belt carries what sits on it along. Put a motor\'s shaft on the end of a roller\'s axle to drive it; otherwise set its belt speed in Simulate.',
     origin: 'centre of the base, belt running along +X, top of the belt 60 mm up',
     options: [
       { key: 'length', label: 'Length (mm)', values: ['150', '200', '300', '400', '600'], default: '300' },
@@ -724,7 +726,7 @@ export const COMPONENTS: ComponentDef[] = [
     ],
     build(doc, o) {
       const L = Number(o.length), W = Number(o.width);
-      const D = 30, t = 2, zr = CONVEYOR_TOP - t - D / 2;
+      const D = CONVEYOR_ROLLER.diameter, t = CONVEYOR_ROLLER.belt, zr = CONVEYOR_ROLLER.z;
       const name = `Conveyor belt, ${L} × ${W} mm`;
       const outer = part(doc, 'slot', { name: 'Belt', params: { length: L + D + 2 * t, width: D + 2 * t, height: W }, at: [0, 0, zr], rot: [90, 0, 0] });
       const inner = part(doc, 'slot', { name: 'Belt inside', params: { length: L + D, width: D, height: W + 2 }, at: [0, 0, zr], rot: [90, 0, 0] });

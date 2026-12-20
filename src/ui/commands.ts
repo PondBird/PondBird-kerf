@@ -107,6 +107,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     // assemble
     { id: 'assemble.joint', label: 'Joint', key: 'J', icon: 'connect', group: 'Assemble', hint: 'Connect parts: a gear on a shaft, a pin in a hole or slot, a pin through a bar end, gears meshing', also: 'connect mate shaft gear pin slot', enabled: design, run: () => app.startTool('connect') },
     { id: 'assemble.attach', label: 'Attach automatically', key: 'Shift+J', icon: 'attach', group: 'Assemble', hint: 'Attach every pin, gear and shaft that is roughly in place: the selected parts, or all', also: 'auto snap connect fit pin hole slot mate join', enabled: () => app.mode !== 'simulate', run: () => app.attachParts() },
+    { id: 'assemble.belt', label: 'Belt', icon: 'belt', group: 'Assemble', hint: 'Wrap a belt round the selected rollers, pulleys or wheels: they turn together, and it carries things in Simulate', also: 'belt pulley roller conveyor drive band loop', enabled: design, run: () => app.beltAround() },
     { id: 'assemble.components', label: 'Insert component…', icon: 'motor', group: 'Assemble', hint: 'Motors, fans, batteries, sensors, screws', also: 'library part motor fan battery', run: () => openLibrary(app) },
     { id: 'assemble.wire', label: 'Route wire', key: 'W', icon: 'route', group: 'Assemble', hint: 'Run a wire, tube or hose between two parts', also: 'cable hose tube', enabled: () => app.mode !== 'simulate', run: () => (app.routing ? app.cancelRoute() : app.startRoute()) },
     // inspect

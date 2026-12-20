@@ -12,7 +12,7 @@
 import { Box3, Vector3 } from 'three';
 import type { Manifold } from 'manifold-3d';
 import type { Doc, DocNode, DriveSetting, RunSettings } from './types';
-import { componentOf, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
+import { componentOf, CONVEYOR_ROLLER, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
 import { descendants, getNode, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { findLinkages, pinPairs, type Linkage } from './linkage';
@@ -81,6 +81,29 @@ export interface GearMesh {
   ratio: number;
 }
 
+/**
+ * A belt round pulleys on parallel axles, or a conveyor component driven by a
+ * motor on one of its rollers. The pulleys turn the same way, their rims at the
+ * belt's speed, so a small pulley turns faster than a big one.
+ */
+export interface BeltDrive {
+  /** The belt part, or the conveyor component. */
+  id: string;
+  name: string;
+  kind: 'belt' | 'conveyor';
+  /** The belt's own axis (world): it goes round anticlockwise seen from its tip at positive speeds. */
+  axis: Vector3;
+  /**
+   * Each pulley in order round the loop: the turning group it is (-1 when nothing turns there:
+   * a conveyor's own roller), its centre, and the radius to the middle of the belt.
+   */
+  pulleys: { group: number; centre: Vector3; radius: number }[];
+  /** Its train, or -1 when nothing turns it. */
+  train: number;
+  /** Belt speed (mm/s, anticlockwise about `axis`) per rad/s of its train's first group. */
+  speedPerOmega: number;
+}
+
 export interface Train {
   index: number;
   groups: number[];
@@ -129,6 +152,8 @@ export interface Mechanism {
   drivers: Driver[];
   groups: TurningGroup[];
   meshes: GearMesh[];
+  /** Belts, and conveyors driven by a motor: they link the pulleys they go round like gears do, without reversing. */
+  belts: BeltDrive[];
   trains: Train[];
   batteries: Battery[];
   packs: Pack[];
@@ -281,6 +306,11 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const solids = new Solids(doc, engine);
   const groups: TurningGroup[] = [];
   const owner = new Map<string, number>();
+  const belts: BeltDrive[] = [];
+  const isBelt = (id: string) => { const n = doc.nodes[id]; return n?.kind === 'part' && n.shape === 'belt'; };
+  const isConveyor = (id: string) => componentOf(doc, id)?.def.id === 'conveyor-belt';
+  // a belt goes round its pulleys and a conveyor's frame stays put: neither turns with what it touches
+  const noTurn = new Set(candidates.filter((id) => isBelt(id) || isConveyor(id)));
   const rotorSolids: { solid: Manifold | null; box: Box3 }[] = [];
   const boxes = new Map<string, Box3>();
   try {
@@ -297,7 +327,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       d.group = g.index;
       if (!rotor.solid) continue;
       for (const id of candidates) {
-        if (freeOn(id, d.id) || Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
+        if (noTurn.has(id) || freeOn(id, d.id) || Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
         const had = owner.get(id);
         if (had === undefined) {
           owner.set(id, g.index);
@@ -313,7 +343,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       for (let changed = true; changed;) {
         changed = false;
         for (const id of candidates) {
-          if (owner.has(id)) continue;
+          if (owner.has(id) || noTurn.has(id)) continue;
           const s = solids.get(id);
           if (!s.solid) continue;
           const held = g.bodies.some((b) => gripped.has(pairKey(id, b)));
@@ -332,7 +362,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     groups.forEach(grow);
     // 3. other gears turn on their own axes, with whatever is centred on them
     for (const id of candidates) {
-      if (owner.has(id)) continue;
+      if (owner.has(id) || noTurn.has(id)) continue;
       const gears = gearsIn(doc, id);
       if (!gears.length) continue;
       const g: TurningGroup = {
@@ -342,6 +372,55 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       owner.set(id, g.index);
       groups.push(g);
       grow(g);
+    }
+    // 3b. belts: whatever a belt goes round turns, with what is centred on it; a motor on a conveyor's roller drives its belt
+    const touchesGroup = (g: TurningGroup, s: { solid: Manifold | null; box: Box3 }) =>
+      g.bodies.some((b) => Solids.gap(solids.get(b), s, TOUCH) < Infinity)
+      || g.drivers.some((id) => Solids.gap(rotorSolids[drivers.findIndex((d) => d.id === id)], s, TOUCH) < Infinity);
+    const groupOn = (line: Axis, s: { solid: Manifold | null; box: Box3 }) =>
+      groups.find((q) => Math.abs(q.axis.dir.dot(line.dir)) > 0.999 && offAxis(line.origin, q.axis) < 0.5 && touchesGroup(q, s));
+    for (const id of candidates) {
+      const n = doc.nodes[id];
+      if (n.kind !== 'part' || n.shape !== 'belt') continue;
+      const m = worldMatrix(doc, id);
+      const axis = new Vector3(0, 0, 1).transformDirection(m).normalize();
+      const t = n.params.thickness ?? 2;
+      const belt = solids.get(id);
+      const pulleys = (n.params.pulleys ?? []).map(([x, y, r]) => {
+        const line: Axis = { origin: new Vector3(x, y, 0).applyMatrix4(m), dir: axis };
+        let g = groupOn(line, belt);
+        if (!g) {
+          // a roller nothing turns yet, an idler: it turns now, about the belt's axis through its centre
+          const on = candidates.find((c) => {
+            if (owner.has(c) || noTurn.has(c)) return false;
+            const s = solids.get(c);
+            if (!s.solid) return false;
+            const size = s.box.getSize(new Vector3()).length();
+            return offAxis(s.box.getCenter(new Vector3()), line) <= Math.max(0.5, 0.02 * size) && Solids.gap(s, belt, TOUCH) < Infinity;
+          });
+          if (on) {
+            g = { index: groups.length, axis: line, bodies: [on], drivers: [], gears: [], train: -1, ratio: 1, phase: 0 };
+            owner.set(on, g.index);
+            groups.push(g);
+            grow(g);
+          }
+        }
+        return { group: g ? g.index : -1, centre: line.origin, radius: r + t / 2 };
+      });
+      belts.push({ id, name: n.name, kind: 'belt', axis, pulleys, train: -1, speedPerOmega: 0 });
+    }
+    for (const id of candidates) {
+      const c = componentOf(doc, id);
+      if (!c || !isConveyor(id)) continue;
+      const L = Number(doc.nodes[id].component?.options.length ?? 300);
+      const axis = new Vector3(0, 1, 0).transformDirection(c.frame).normalize();
+      const conveyor = solids.get(id);
+      const pulleys = [-L / 2, L / 2].map((x) => {
+        const line: Axis = { origin: new Vector3(x, 0, CONVEYOR_ROLLER.z).applyMatrix4(c.frame), dir: axis };
+        const g = groupOn(line, conveyor);
+        return { group: g ? g.index : -1, centre: line.origin, radius: CONVEYOR_ROLLER.diameter / 2 + CONVEYOR_ROLLER.belt / 2 };
+      });
+      if (pulleys.some((p) => p.group >= 0)) belts.push({ id, name: doc.nodes[id].name, kind: 'conveyor', axis, pulleys, train: -1, speedPerOmega: 0 });
     }
     for (const id of candidates) if (!owner.has(id)) boxes.set(id, solids.get(id).box.clone());
   } finally {
@@ -376,7 +455,21 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     }
   }
 
-  // 5. gear trains: groups linked by meshes
+  // 5. gear trains: groups linked by meshes and belts
+  const groupName = (g: TurningGroup) => doc.nodes[g.bodies[0] ?? '']?.name ?? 'a shaft';
+  const links: { a: number; b: number; ratio: number; jam: (o: TurningGroup) => string }[] = meshes.map((m) => ({
+    a: m.a, b: m.b, ratio: m.ratio,
+    jam: (o) => `The gears lock up: ${m.gearA.name} and ${m.gearB.name} close a loop that would make ${groupName(o)} turn at two speeds at once.`,
+  }));
+  for (const b of belts) {
+    const on = b.pulleys.filter((p) => p.group >= 0);
+    for (const p of on.slice(1)) {
+      if (p.group === on[0].group) continue;
+      // the rims go at the belt's speed: about the belt's axis, ω·r is the same for every pulley
+      const sa = Math.sign(groups[on[0].group].axis.dir.dot(b.axis)), sb = Math.sign(groups[p.group].axis.dir.dot(b.axis));
+      links.push({ a: on[0].group, b: p.group, ratio: (on[0].radius / p.radius) * sa * sb, jam: (o) => `${b.name} locks up: the belt and the gears would make ${groupName(o)} turn at two speeds at once.` });
+    }
+  }
   const trains: Train[] = [];
   for (const g of groups) {
     if (g.train >= 0) continue;
@@ -388,7 +481,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     while (queue.length) {
       const cur = groups[queue.shift()!];
       t.groups.push(cur.index);
-      for (const m of meshes) {
+      for (const m of links) {
         const other = m.a === cur.index ? m.b : m.b === cur.index ? m.a : -1;
         if (other < 0) continue;
         const r = m.a === cur.index ? m.ratio : 1 / m.ratio;
@@ -399,7 +492,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
           o.ratio = want;
           queue.push(other);
         } else if (Math.abs(o.ratio - want) > 1e-6 * Math.max(1, Math.abs(want)) && !t.jammed) {
-          t.jammed = `The gears lock up: ${m.gearA.name} and ${m.gearB.name} close a loop that would make ${doc.nodes[o.bodies[0] ?? '']?.name ?? 'a shaft'} turn at two speeds at once.`;
+          t.jammed = m.jam(o);
         }
       }
     }
@@ -413,6 +506,21 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     }
   }
   setPhases(groups, meshes, trains);
+  // each belt's speed per unit speed of its train, and belts that go round something that cannot turn
+  for (const b of belts) {
+    const on = b.pulleys.filter((p) => p.group >= 0);
+    if (!on.length) {
+      notes.push(`${b.name} goes round nothing that can turn. Put rollers or pulleys on axles where it bends round.`);
+      continue;
+    }
+    const g = groups[on[0].group];
+    b.train = g.train;
+    b.speedPerOmega = g.ratio * Math.sign(g.axis.dir.dot(b.axis)) * on[0].radius;
+    if (b.kind === 'belt' && on.length < b.pulleys.length) {
+      const t = trains[g.train];
+      if (t && !t.jammed) t.jammed = `${b.name} cannot move: where it bends round at one end there is no roller that turns. Put a roller on an axle there.`;
+    }
+  }
 
   // 6. linkages: links that gears carry round by pins turning freely in their holes
   const servoTrains = new Set(trains.filter((t) => t.drivers.some((id) => drivers.find((d) => d.id === id)?.spec.kind === 'servo')).map((t) => t.index));
@@ -449,7 +557,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const isDriver = new Set(drivers.map((d) => d.id));
   const isBattery = new Set(batteries.map((b) => b.id));
   const wires = laidWires(doc).filter((w) => isDriver.has(w.driver) && isBattery.has(w.battery));
-  return { wires, linkages: found.linkages, drivers, groups, meshes, trains, batteries, packs, notes: [...new Set(notes)] };
+  return { wires, linkages: found.linkages, drivers, groups, meshes, belts, trains, batteries, packs, notes: [...new Set(notes)] };
 }
 
 function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {
@@ -819,6 +927,17 @@ export function solveMechanism(m: Mechanism, settings: RunSettings | undefined):
     return { index: p.index, volts: packV[p.index], amps, hours, warning };
   });
   return { drivers: r.drivers, groups: r.groups, packs, trains: r.trains };
+}
+
+/** How fast a belt runs, mm/s (positive anticlockwise about its axis), in a solved state. */
+export function beltSpeed(b: BeltDrive, s: RunState): number {
+  return b.train >= 0 ? (s.trains[b.train]?.omega ?? 0) * b.speedPerOmega : 0;
+}
+
+/** A belt or conveyor speed for people: mm/s, or m/s from 1 m/s up. */
+export function fmtBeltSpeed(v: number): string {
+  const a = Math.abs(v);
+  return a >= 1000 ? `${(a / 1000).toFixed(2)} m/s` : `${a >= 100 ? Math.round(a) : Number(a.toFixed(1))} mm/s`;
 }
 
 export function fmtAmps(a: number): string {

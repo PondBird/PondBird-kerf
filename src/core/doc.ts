@@ -14,7 +14,7 @@ import { missingGlyphs } from './font';
 export const SHAPE_LABEL: Record<ShapeType, string> = {
   box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
-  wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section',
+  wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -41,6 +41,7 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'star': return { sides: 5, outer_diameter: 40, inner_diameter: 18, height: 5 };
     case 'text': return { text: 'KERF', letter_height: 10, height: 2 };
     case 'section': return { section: 'angle', width: 20, height: 20, thickness: 3, length: 100, corner_radius: 0 };
+    case 'belt': return { pulleys: [[0, 0, 15], [100, 0, 15]], width: 40, thickness: 2 };
   }
 }
 
@@ -64,6 +65,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   star: ['sides', 'outer_diameter', 'inner_diameter', 'height'],
   text: ['text', 'letter_height', 'height'],
   section: ['section', 'width', 'height', 'thickness', 'length', 'corner_radius'],
+  belt: ['width', 'thickness'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -248,6 +250,26 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.angle = a;
       break;
     }
+    case 'belt': {
+      out.width = pos('width', p.width);
+      out.thickness = pos('thickness', p.thickness);
+      const list = p.pulleys;
+      if (!Array.isArray(list) || list.length < 2) throw new Error('pulleys must be a list of at least 2 [x, y, radius] triples');
+      out.pulleys = list.map((q, i) => {
+        if (!Array.isArray(q) || q.length !== 3 || !q.every((c) => typeof c === 'number' && Number.isFinite(c))) {
+          throw new Error(`pulleys[${i}] must be an [x, y, radius] triple of numbers`);
+        }
+        if (q[2] <= 0) throw new Error(`pulleys[${i}] radius must be greater than 0`);
+        return [q[0], q[1], q[2]] as Vec3;
+      });
+      for (let i = 0; i < out.pulleys.length; i++) {
+        for (let j = i + 1; j < out.pulleys.length; j++) {
+          const [a, b] = [out.pulleys[i], out.pulleys[j]];
+          if (Math.hypot(a[0] - b[0], a[1] - b[1]) < a[2] + b[2] + 0.5) throw new Error(`pulleys ${i} and ${j} overlap: a belt needs a gap between them`);
+        }
+      }
+      break;
+    }
     case 'sweep': {
       out.diameter = pos('diameter', p.diameter);
       const path = p.path;
@@ -282,7 +304,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
-  gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat',
+  gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
 };
 
 export function newId(doc: Doc, kind: string): string {
@@ -407,8 +429,9 @@ export interface AddPartSpec {
   color?: string | null;
 }
 
-export function addPart(doc: Doc, spec: AddPartSpec): string {
-  if (!SHAPE_TYPES.includes(spec.shape)) throw new Error(`Unknown shape "${spec.shape}". Use one of ${SHAPE_TYPES.join(', ')}.`);
+/** Adds a part. `made`: a shape Kerf makes itself (a belt), which cannot be added by name. */
+export function addPart(doc: Doc, spec: AddPartSpec, made = false): string {
+  if (!made && !SHAPE_TYPES.includes(spec.shape)) throw new Error(`Unknown shape "${spec.shape}". Use one of ${SHAPE_TYPES.join(', ')}.`);
   const params = normalizeParams(spec.shape, spec.params ?? {});
   const material = spec.material ?? DEFAULT_MATERIAL;
   if (!isMaterialId(material)) throw new Error(`Unknown material "${material}"`);

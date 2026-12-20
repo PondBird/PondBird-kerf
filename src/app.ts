@@ -38,7 +38,7 @@ import { createDrawTool } from './tools/draw-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
 import { alignBodies, connect, roundFeatures, type AlignHow, type Box as AlignBox, type ConnectResult, type Fit } from './core/features';
-import { addMeshingGear, attachAll, autoConnect, nearSnap, placeOffTip, snapFit } from './core/build';
+import { addMeshingGear, attachAll, autoConnect, buildBelt, nearSnap, placeOffTip, snapFit } from './core/build';
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
@@ -200,6 +200,10 @@ export class App {
           return this.runSim(signal);
         },
         showRun: () => this.setMode('run'),
+        showPhysics: () => {
+          this.setMode('physics');
+          if (!this.physics.playing) this.setPhysicsPlaying(true);
+        },
         showCost: (q) => {
           if (this.mode === 'simulate') this.setMode('design');
           this.setQuantity(q);
@@ -1099,6 +1103,26 @@ export class App {
     const head = `Attached ${res.made.length} ${res.made.length === 1 ? 'pair' : 'pairs'}.`;
     this.setStatus(`${head} ${res.made.join(' ')} Ctrl+Z undoes it.`);
     toast(res.warnings.length ? `${head} ${res.warnings.join(' ')}` : `${head} ${res.made.join(' ')}`, 'info', res.warnings.length ? 10000 : 7000);
+  }
+
+  /** Wraps a belt round the selected rollers, pulleys, wheels or motor shafts. */
+  beltAround() {
+    const doc = this.store.doc;
+    const bodies = [...new Set(this.store.selection.filter((id) => doc.nodes[id]).map((id) => topLevelOf(doc, id)))];
+    if (bodies.length < 2) {
+      const msg = 'Select two or more rollers, pulleys or wheels on parallel axles (Shift+click to add), then choose Belt.';
+      this.setStatus(msg);
+      toast(msg, 'info', 7000);
+      return;
+    }
+    const res = this.tryApply('Add belt', (d) => buildBelt(d, { bodies }));
+    if (!res) return;
+    this.store.select([res.id]);
+    const name = (id: string) => this.store.doc.nodes[id]?.name ?? id;
+    const inside = res.left.length ? ` ${res.left.map(name).join(', ')} ${res.left.length === 1 ? 'is' : 'are'} inside the loop, so the belt does not touch ${res.left.length === 1 ? 'it' : 'them'}.` : '';
+    const msg = `Wrapped a belt round ${bodies.length - res.left.length} parts. In Run, turning one turns the rest; in Simulate it also carries what sits on it.${inside}`;
+    this.setStatus(`${msg} Ctrl+Z undoes it.`);
+    toast(msg, 'info', inside ? 10000 : 7000);
   }
 
   /**

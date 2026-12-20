@@ -291,6 +291,12 @@ export function buildPart(node: PartNode): Manifold {
       }
       case 'sweep':
         return sweepSolid(p.path!, p.diameter! / 2);
+      case 'belt': {
+        // a band round the pulleys: its inside is the hull of their circles, its outside that grown by the thickness
+        const inner = keep(CS.hull(p.pulleys!.map(([x, y, r]) => keep(keep(CS.circle(r, Math.max(48, Math.ceil(r * 3)))).translate([x, y])))));
+        const band = keep(keep(inner.offset(p.thickness!, 'Round')).subtract(inner));
+        return band.extrude(p.width!, 0, 0, [1, 1], true);
+      }
     }
   });
 }

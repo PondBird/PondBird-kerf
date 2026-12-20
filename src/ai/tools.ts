@@ -19,12 +19,14 @@ import {
   applySuggestion, mountComponent, rebuildComponent, suggestionsFor, unmountComponent, type MountReport, type SuggestionResult,
 } from '../core/mount';
 import { verdict, type SimResult } from '../sim/run';
-import { analyzeMechanism, solveMechanism } from '../core/mechanism';
+import { analyzeMechanism, beltSpeed, solveMechanism } from '../core/mechanism';
 import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
 import { QUANTITIES, estimateCost, formatMoney, stockSearchUrl } from '../core/cost';
-import { addMeshingGear, attachAll, autoConnect, drillHole, roundEdges } from '../core/build';
+import { addMeshingGear, attachAll, autoConnect, buildBelt, drillHole, roundEdges } from '../core/build';
+import { buildPhysicsModel, physicsSettings } from '../physics/model';
+import type { PhysicsBodySetting } from '../core/types';
 import { alignBodies, type AlignHow, type Box as AlignBox } from '../core/features';
 import { DEFAULT_PRINT, FILAMENTS, PRINTERS, QUALITIES, type PrintSettings } from '../core/print/printers';
 import { defaultItems, preparePrint } from '../core/print/job';
@@ -42,6 +44,8 @@ export interface ToolContext {
   simulate(signal?: AbortSignal): Promise<SimResult>;
   /** Switches the user's view to Run mode, where the motors turn what they drive. */
   showRun?(): void;
+  /** Switches the user's view to the Simulate tab (real-world physics) and plays it. */
+  showPhysics?(): void;
   /** Opens the Cost and carbon panel at a batch size. */
   showCost?(quantity: number): void;
   /** Opens the 3D print window with these settings and parts. */
@@ -266,6 +270,27 @@ export const schemas = {
   attach_parts: z.object({
     ids: z.array(z.string()).describe('Top-level bodies to attach (and whatever they go with). Leave out to attach everything in the design that is roughly in place.').optional(),
   }),
+  add_belt: z.object({
+    ids: z.array(z.string()).min(2).describe('Top-level bodies the belt goes round: rollers, pulleys, wheels, gears or a motor (its shaft). Their axles must be parallel, side by side along them, and not touching each other.'),
+    name: z.string().optional(),
+    width: num('Belt width in mm. Default: as wide as the rollers overlap along their axles.').optional(),
+    thickness: num('Belt thickness in mm. Default 2.').optional(),
+    material: z.string().describe('Material id. Default rubber.').optional(),
+  }),
+  set_physics: z.object({
+    gravity: num('Down along -Z in m/s²: 9.81 Earth, 1.62 Moon, 0 none').optional(),
+    floor: z.boolean().describe('The ground grid is a floor parts land on').optional(),
+    bodies: z.array(z.object({
+      id: z.string().describe('Top-level body'),
+      hold: z.enum(['auto', 'loose', 'fixed']).describe('auto (default): joined to the parts it touches as if glued or bolted; loose: rests on and knocks into parts (parcels on a belt, balls, blocks); fixed: clamped where it is drawn (a frame, a stand, a motor\'s mount)').optional(),
+      spin_rpm: num('Spin at the start, rpm (0 removes it)').optional(),
+      spin_axis: z.enum(['x', 'y', 'z']).describe('The body\'s own axis to spin about. Default z.').optional(),
+      launch_mm_s: num('Speed at the start, mm/s (0 removes it)').optional(),
+      launch_dir: z.enum(['+x', '-x', '+y', '-y', '+z', '-z']).describe('World direction of the launch. Default +x.').optional(),
+      belt_speed_mm_s: num('Conveyors and belts that no motor drives: surface speed in mm/s, negative runs it back').optional(),
+    })).optional(),
+    show: z.boolean().describe('Switch the user\'s view to the Simulate tab and play it. Default true.').optional(),
+  }),
   align_bodies: z.object({
     reference: z.string().describe('Top-level body to line up with; it does not move'),
     ids: z.array(z.string()).min(1).describe('Top-level bodies to move'),
@@ -317,6 +342,8 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   round_edges: 'Rounds (fillets) or bevels (chamfers) edges of a body by a rule, straight ones and curved ones where a flat face meets a round side (the rim of a cylinder or boss, the edge of a hole, rounded corners, the foot of a peg on a plate): all of them, the top or bottom ones, the upright ones, or only the outside ones. A plain box or cylinder with every edge rounded uses its own setting, which also rounds the corners. The rounds follow the body when its sizes change. Returns how many edges were changed. Round edges after cutting holes and pockets, so the pocket edges are rounded too, or before, to round only the outside.',
   connect_parts: 'Connects one body to another by their round features, as a person would assemble them: a gear or pulley onto a motor shaft (the bore resized to grip the shaft, or to turn freely on it), a pin or shaft into a hole, or two gears of the same module set at the right centre distance with a tooth in a gap so they mesh. The mover is turned and moved onto the target\'s axis; a part going onto a shaft goes to the end of the shaft nearer where it is, on the bare part outside the body the shaft comes out of, so place it near the end you want first. Returns what it connected and any warning (a bore too small, a short shaft). Run mode then turns what a motor drives.',
   attach_parts: 'Attaches every pair of parts that is roughly in place, in one go, as the Attach button does: a pin over or partly in a hole or slot goes into it (kept as it is when it already fits, else with a 0.3 mm gap so it turns or slides freely), a pin pushed through the rounded end of a bar (a slot shape) is joined to the bar so they move as one, a gear\'s bore near a shaft goes onto it, and gears about the right distance apart are set to mesh. Parts already connected stay put. Returns what it attached. In Run, a part on a pin turning freely in a hole of a turning gear away from its axis is carried round with it (a crank), a bar pinned to a fixed post as well swings about it (a four-bar linkage), and a pin in a slot slides along it.',
+  add_belt: 'Wraps a belt round two or more round bodies on parallel axles, as the Belt button does: a band hugging their outsides (the convex hull of the rollers, so bodies inside the loop are left out), as wide as they overlap along their axles, 2 mm thick rubber. Put the drive roller on a motor shaft first (connect_parts), and the others on axles or pins held by a frame, all side by side along their axles. In Run, turning one roller turns the others the same way round at speeds set by their sizes (rim speed is the same); in Simulate (set_physics) the belt\'s upward-facing runs carry whatever rests on them at that rim speed. A belt with a roller that cannot turn cannot move. Returns the new id, its bounding box and the turning speeds. For a ready-made conveyor, add_component conveyor-belt and put a motor\'s shaft on the end of a roller axle (axles end 8 mm beyond each side of the belt at the roller centres).',
+  set_physics: 'Sets up the Simulate tab (real-world physics: gravity, mass, friction, bounce, motors turning, belts carrying) and switches the user\'s view to it so they can watch. Changes gravity, the floor, and how bodies are held or start moving (parcels on a conveyor should be loose; a stand or the motor\'s mount can be fixed). Returns how the physics sees the design: which bodies move as one, which are held, each belt\'s speed and what drives it, and notes (unpowered motors, things below the grid, jammed belts). Run (run_mechanism) only turns things; use this for anything that falls, rolls, rides on a belt or is thrown.',
   align_bodies: 'Lines bodies up with a reference body by their bounding boxes: centred inside it (x and y centre), flush on a side, stacked on top (z after, with x and y centre), or put beside it. Use it to centre one object within another or line parts up before joining them.',
   add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
@@ -672,6 +699,67 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         return ok(`Attached ${res.made.length}: ${res.made.join(' ')}`, { attached: res.made, warnings: res.warnings, bodies: res.bodies });
       }
 
+      case 'add_belt': {
+        const doc = store.doc;
+        const bodies = [...new Set((input.ids as string[]).map((i) => topLevelOf(doc, i)))];
+        if (input.material && !MATERIALS.some((m) => m.id === input.material)) throw new Error(`Unknown material ${input.material}. Use one of: ${MATERIALS.map((m) => m.id).join(', ')}.`);
+        const res = store.apply('Add belt', (d) => buildBelt(d, { bodies, name: input.name, width: input.width, thickness: input.thickness, material: input.material }));
+        ctx.focus([res.id]);
+        const m = analyzeMechanism(store.doc, engine);
+        const st = solveMechanism(m, store.doc.run);
+        const b = m.belts.find((x) => x.id === res.id);
+        const report = {
+          id: res.id, body: describeNode(store.doc, engine, res.id, true),
+          ...(res.left.length ? { inside_the_loop: res.left } : {}),
+          rollers: b?.pulleys.map((p) => ({ bodies: p.group >= 0 ? m.groups[p.group].bodies : [], turns: p.group >= 0, radius_mm: r(p.radius, 2), ...(p.group >= 0 ? { speed_rpm: r(st.groups[p.group].rpm, 1) } : {}) })) ?? [],
+          belt_speed_mm_s: b ? r(Math.abs(beltSpeed(b, st)), 1) : 0,
+          notes: [...m.notes, ...(b && b.train >= 0 && m.trains[b.train]?.jammed ? [m.trains[b.train].jammed!] : [])],
+        };
+        return ok(`Added ${getNode(store.doc, res.id).name} round ${bodies.length - res.left.length} bodies`, report);
+      }
+
+      case 'set_physics': {
+        const doc = store.doc;
+        for (const b of input.bodies ?? []) getNode(doc, b.id);
+        const ids = (input.bodies ?? []).map((b: { id: string }) => topLevelOf(doc, b.id));
+        if (input.gravity !== undefined || input.floor !== undefined || ids.length) {
+          store.apply('Set up Simulate', (d) => {
+            d.physics = { ...physicsSettings(d), bodies: { ...(d.physics?.bodies ?? {}) } };
+            if (input.gravity !== undefined) d.physics.gravity = Math.max(0, Math.min(30, input.gravity));
+            if (input.floor !== undefined) d.physics.floor = input.floor;
+            (input.bodies ?? []).forEach((b: Record<string, unknown>, i: number) => {
+              const id = ids[i];
+              const next: PhysicsBodySetting = { ...d.physics!.bodies[id] };
+              if (b.hold !== undefined) next.hold = b.hold === 'auto' ? undefined : (b.hold as PhysicsBodySetting['hold']);
+              if (b.spin_rpm !== undefined) next.spin = (b.spin_rpm as number) || undefined;
+              if (b.spin_axis !== undefined) next.spinAxis = b.spin_axis === 'z' ? undefined : (b.spin_axis as 'x' | 'y');
+              if (b.launch_mm_s !== undefined) next.launch = b.launch_mm_s ? { speed: b.launch_mm_s as number, dir: (b.launch_dir as NonNullable<PhysicsBodySetting['launch']>['dir']) ?? next.launch?.dir ?? '+x' } : undefined;
+              else if (b.launch_dir !== undefined && next.launch) next.launch = { ...next.launch, dir: b.launch_dir as NonNullable<PhysicsBodySetting['launch']>['dir'] };
+              if (b.belt_speed_mm_s !== undefined) next.beltSpeed = b.belt_speed_mm_s as number;
+              for (const k of Object.keys(next) as (keyof PhysicsBodySetting)[]) if (next[k] === undefined) delete next[k];
+              if (Object.keys(next).length) d.physics!.bodies[id] = next;
+              else delete d.physics!.bodies[id];
+            });
+          });
+        }
+        const model = buildPhysicsModel(store.doc, engine);
+        if (input.show !== false) ctx.showPhysics?.();
+        const set = physicsSettings(store.doc);
+        const report = {
+          gravity_m_s2: set.gravity, floor: set.floor,
+          bodies: model.bodies.map((b) => ({ bodies: b.bodies, held: b.fixed, ...(b.soft ? { bends: true } : {}), mass_g: r(b.mass.mass * 1000, 1) })),
+          hinges: model.joints.filter((j) => j.kind !== 'weld').length,
+          motors: model.motors.map((m) => ({ id: m.driver, volts: r(m.volts, 2) })),
+          belts: model.belts.map((b) => ({
+            id: b.id, name: b.name,
+            ...(b.drive ? { driven_by: model.bodies[b.drive.body].bodies.join(', ') || model.bodies[b.drive.body].name } : { speed_mm_s: b.speed }),
+            carrying_runs: b.runs.length,
+          })),
+          notes: model.notes,
+        };
+        return ok(`Simulate: ${model.bodies.length} moving or held bodies, gravity ${set.gravity} m/s²`, report);
+      }
+
       case 'align_bodies': {
         const doc = store.doc;
         const ref = topLevelOf(doc, input.reference);
@@ -753,6 +841,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             ...(s.packs[p.index].hours ? { lasts_hours: r(s.packs[p.index].hours!, 1) } : {}),
             ...(s.packs[p.index].warning ? { warning: s.packs[p.index].warning } : {}),
           })),
+          belts: m.belts.map((b) => ({ id: b.id, name: b.name, kind: b.kind, speed_mm_s: r(Math.abs(beltSpeed(b, s)), 1), rollers: b.pulleys.map((p) => (p.group >= 0 ? m.groups[p.group].bodies : [])) })),
           notes: [...m.notes, ...m.trains.filter((t) => t.jammed).map((t) => t.jammed!)],
         };
         const running = report.motors.filter((x) => x.status === 'running' || x.status === 'servo').length;

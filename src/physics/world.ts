@@ -16,7 +16,7 @@
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
-import type { PhysicsModel, PhysBody, PhysJoint } from './model';
+import type { PhysicsModel, PhysBelt, PhysBody, PhysJoint } from './model';
 import { aboutAxis, principal, quatOf, type V3 } from './mass';
 
 export type Rapier = typeof RAPIER_NS;
@@ -102,7 +102,7 @@ export class PhysicsWorld {
   /** Run before each step: a mouse pulling a part. */
   beforeStep: (() => void) | null = null;
   private motorRuns: MotorRun[] = [];
-  private belts: { rb: RigidBody; p0: Vector3; v: Vector3 }[] = [];
+  private belts: { belt: PhysBelt; host: RigidBody; drive: RigidBody | null; support: RigidBody | null; runs: RigidBody[] }[] = [];
   private noContact = new Set<string>();
   /** Rapier only runs the contact filter (hooks) when stepping with an event queue. */
   private events: InstanceType<Rapier['EventQueue']>;
@@ -141,6 +141,7 @@ export class PhysicsWorld {
     for (const j of model.joints) this.addJoint(j);
     this.addMotors();
     this.addGears();
+    this.addBelts();
     this.addSoftSprings();
     // assemblies drawn partly below the grid start standing on it: every part of one raised together, so joints still line up
     model.bodies.forEach((b, i) => {
@@ -171,6 +172,7 @@ export class PhysicsWorld {
     const rb = this.world.createRigidBody(desc);
     this.owner.set(rb.handle, b.index);
     for (const piece of b.pieces) {
+      if (piece.ghost) continue;
       const local = new Float32Array(piece.mesh.positions.length);
       for (let i = 0; i < local.length; i += 3) {
         local[i] = piece.mesh.positions[i] - com.x;
@@ -192,14 +194,6 @@ export class PhysicsWorld {
       cd.setDensity(0).setFriction(b.friction).setRestitution(b.restitution);
       cd.setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS);
       this.world.createCollider(cd, rb);
-    }
-    if (b.belt) {
-      const kb = this.world.createRigidBody(R.RigidBodyDesc.kinematicVelocityBased().setTranslation(...b.belt.centre));
-      const [x, y, z, w] = b.belt.rotation;
-      this.world.createCollider(R.ColliderDesc.cuboid(...b.belt.half).setRotation({ x, y, z, w }).setFriction(0.9).setRestitution(0.1), kb);
-      this.belts.push({ rb: kb, p0: new Vector3(...b.belt.centre), v: new Vector3(...b.belt.dir).multiplyScalar(b.belt.speed) });
-      this.owner.set(kb.handle, b.index);
-      this.noContact.add(pairKey(kb.handle, rb.handle));
     }
     return [{ rb, p0: com.clone(), q0: new Quaternion() }];
   }
@@ -344,6 +338,71 @@ export class PhysicsWorld {
     }
   }
 
+  /** Belts: they pass through their rollers; their runs that face up are boxes that move things along. */
+  private addBelts() {
+    const R = this.R;
+    for (const belt of this.model.belts) {
+      const host = this.segs[belt.body]?.[0]?.rb;
+      if (!host) continue;
+      const through = belt.through.map((i) => this.segs[i]?.[0]?.rb).filter((rb): rb is RigidBody => !!rb);
+      for (const t of through) this.noContact.add(pairKey(host.handle, t.handle));
+      const runs = belt.runs.map((run) => {
+        const [x, y, z, w] = run.rotation;
+        const kb = this.world.createRigidBody(R.RigidBodyDesc.kinematicVelocityBased().setTranslation(...run.centre).setRotation({ x, y, z, w }));
+        const cd = R.ColliderDesc.cuboid(...run.half).setFriction(0.9).setRestitution(0.1);
+        cd.setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS);
+        this.world.createCollider(cd, kb);
+        this.owner.set(kb.handle, belt.body);
+        for (const t of [host, ...through]) this.noContact.add(pairKey(kb.handle, t.handle));
+        return kb;
+      });
+      const d = belt.drive;
+      this.belts.push({
+        belt, host, runs,
+        drive: d ? this.segs[d.body]?.[0]?.rb ?? null : null,
+        support: d && d.support >= 0 ? this.segs[d.support]?.[0]?.rb ?? null : null,
+      });
+    }
+  }
+
+  /** How fast a belt goes now, mm/s along its runs: its driving roller's spin (relative to what holds it) × radius. */
+  beltSpeed(i: number): number {
+    const b = this.belts[i];
+    if (!b) return 0;
+    const d = b.belt.drive;
+    if (!d || !b.drive) return b.belt.speed;
+    // the belt's axis turns with the belt's body
+    const r = b.host.rotation();
+    const q0 = this.segs[b.belt.body][0].q0;
+    const axis = new Vector3(...d.axis).applyQuaternion(tmpQ.set(r.x, r.y, r.z, r.w).multiply(q0.clone().invert()));
+    return (this.spinAbout(b.drive, axis) - this.spinAbout(b.support, axis)) * d.radius;
+  }
+
+  /** The belts' runs follow their belt's body and move at the belt's speed. */
+  private moveBelts() {
+    const M = new Matrix4(), q = new Quaternion(), p = new Vector3(), dir = new Vector3(), arm = new Vector3();
+    this.belts.forEach((b, i) => {
+      const speed = this.beltSpeed(i);
+      this.delta(b.belt.body, 0, M);
+      M.decompose(p, q, tmpV);
+      const t = b.host.translation(), w = b.host.angvel(), v = b.host.linvel();
+      b.belt.runs.forEach((run, k) => {
+        const kb = b.runs[k];
+        p.set(...run.centre).applyMatrix4(M);
+        const [x, y, z, ww] = run.rotation;
+        const rq = new Quaternion(x, y, z, ww).premultiply(q);
+        kb.setTranslation({ x: p.x, y: p.y, z: p.z }, false);
+        kb.setRotation({ x: rq.x, y: rq.y, z: rq.z, w: rq.w }, false);
+        // along the run, plus how the belt's body carries that point
+        dir.set(...run.dir).applyQuaternion(q).multiplyScalar(speed);
+        arm.set(p.x - t.x, p.y - t.y, p.z - t.z);
+        const carry = new Vector3(w.x, w.y, w.z).cross(arm);
+        kb.setLinvel({ x: dir.x + v.x + carry.x, y: dir.y + v.y + carry.y, z: dir.z + v.z + carry.z }, true);
+        kb.setAngvel({ x: w.x, y: w.y, z: w.z }, true);
+      });
+    });
+  }
+
   /** The springs between a soft part's pieces: as stiff in bending and twist as the material and section. */
   private addSoftSprings() {
     const R = this.R;
@@ -404,10 +463,7 @@ export class PhysicsWorld {
   /** One step of `dt`. */
   step() {
     const dt = this.dt;
-    for (const b of this.belts) {
-      b.rb.setTranslation({ x: b.p0.x, y: b.p0.y, z: b.p0.z }, false);
-      b.rb.setLinvel({ x: b.v.x, y: b.v.y, z: b.v.z }, true);
-    }
+    this.moveBelts();
     this.driveMotors(dt);
     this.beforeStep?.();
     this.world.step(this.events, this.hooks as never);

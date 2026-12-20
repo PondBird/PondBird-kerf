@@ -10,13 +10,15 @@
  *   shape spins (a rim-heavy wheel keeps going longer).
  * - Rubber, silicone, TPU and foam parts that are long and thin bend: they are
  *   split into short pieces joined by springs as stiff as the material.
+ * - A belt is held with what holds its rollers, keeps its rollers turning
+ *   together (like gears in mesh) and carries what sits on it at its rollers' speed.
  *
  * Lengths are mm, masses kg, times s. Everything here is in world space as the
  * design is drawn.
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { Manifold } from 'manifold-3d';
-import type { Doc, DocNode, PhysicsBodySetting, PhysicsSettings } from '../core/types';
+import type { Doc, DocNode, PhysicsBodySetting, PhysicsSettings, Vec3 } from '../core/types';
 import type { GeometryEngine } from '../core/kernel';
 import { getMaterial, SOFT_E, surfaceOf } from '../core/materials';
 import { componentOf, CONVEYOR_TOP } from '../core/components';
@@ -53,6 +55,8 @@ export interface PhysPiece {
   mesh: MeshData;
   /** False when the shape has hollows a single convex hull would fill (a plate with a hole, a U bracket). */
   convex: boolean;
+  /** Weighs but does not collide: a belt, whose moving runs do the touching. */
+  ghost?: boolean;
 }
 
 /** A long soft part, split into pieces along its length that bend at springy joints. */
@@ -88,8 +92,6 @@ export interface PhysBody {
   /** mm/s at the start. */
   velocity?: V3;
   soft?: SoftSpec;
-  /** A conveyor's moving surface: a box just proud of the belt, moving along `dir` at `speed` mm/s. */
-  belt?: { speed: number; dir: V3; centre: V3; half: V3; rotation: [number, number, number, number] };
   /** Gear teeth: kept from colliding with the gears they mesh with (the coupling turns them). */
   gears: boolean;
   /** From the design's pose to where the physics starts (gears turned so their teeth sit in gaps). */
@@ -141,11 +143,37 @@ export interface PhysGear {
   supportB: number;
 }
 
+/** A straight run of a belt that things ride on: a box just proud of it, moving along `dir` as the belt goes forward. */
+export interface PhysBeltRun {
+  dir: V3;
+  centre: V3;
+  half: V3;
+  rotation: [number, number, number, number];
+}
+
+/** A belt (a belt part, or a conveyor's): where things ride on it, and how fast it goes. */
+export interface PhysBelt {
+  /** The belt part or conveyor. */
+  id: string;
+  name: string;
+  /** The model body it moves with. */
+  body: number;
+  /** Its runs that face up, world where the design draws them. */
+  runs: PhysBeltRun[];
+  /** mm/s along each run when no roller drives it. */
+  speed: number;
+  /** The roller that sets its speed: (its spin − its support's) about `axis` (world as drawn, turning with the belt's body) × `radius`. */
+  drive?: { body: number; support: number; axis: V3; radius: number };
+  /** Bodies it passes through: the rollers it goes round. */
+  through: number[];
+}
+
 export interface PhysicsModel {
   bodies: PhysBody[];
   joints: PhysJoint[];
   motors: PhysMotor[];
   gears: PhysGear[];
+  belts: PhysBelt[];
   /** Height of the floor's top (the grid, 0), or null for no floor. */
   floor: number | null;
   /** The design's size, mm (the diagonal of its bounding box). */
@@ -284,6 +312,8 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     // pins in holes and slots
     const { pairs } = pinPairs(doc);
     for (const p of pairs) {
+      // a motor's shaft through a clearance hole: the motor is held by its mounting, not by its own shaft
+      if (mech.drivers.some((d) => d.id === p.pinBody)) continue;
       const ua = unitOf.get(p.pinBody), ub = unitOf.get(p.holeBody);
       if (ua === undefined || ub === undefined || ua === ub) continue;
       if (p.fit === 'grip') {
@@ -316,11 +346,12 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     }
 
     // ---------------------------------------------------------------- soft parts
+    const isBeltPart = (id: string) => doc.nodes[id]?.kind === 'part' && doc.nodes[id].shape === 'belt';
     const softOf = new Map<string, SoftSpec>();
     for (const id of present) {
       const n = doc.nodes[id];
       const m = getMaterial(n.material);
-      if (m.E >= SOFT_E || n.component || set(id).hold === 'fixed' || isGroup(unitOf.get(id)!)) continue;
+      if (m.E >= SOFT_E || n.component || isBeltPart(id) || set(id).hold === 'fixed' || isGroup(unitOf.get(id)!)) continue;
       if (raw.some((j) => j.kind !== 'weld' && (j.ua === unitOf.get(id) || j.ub === unitOf.get(id)))) continue;
       const solid = solids.get(id)!;
       const spec = softSpec(meshOf(solid), m.E * 1e9, m.nu, m.density * 1e-6);
@@ -340,10 +371,43 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       if (ra === rb || hingedRoots(ra, rb) || (groupsNow.has(ra) && groupsNow.has(rb))) continue;
       uf.union(a, b);
     }
+    // a belt is held by what holds its rollers (a motor's case, a frame), or stays where it is drawn
+    const beltFixed = new Set<string>();
+    for (const id of present) {
+      if (!isBeltPart(id)) continue;
+      const bu = unitOf.get(id)!;
+      const drive = mech.belts.find((b) => b.id === id);
+      let held = -1;
+      for (const p of drive?.pulleys ?? []) {
+        const gu = groupUnit.get(p.group);
+        if (gu === undefined || held >= 0) continue;
+        for (const j of raw) {
+          if (j.kind !== 'hinge' || (j.ua !== gu && j.ub !== gu)) continue;
+          const o = j.ua === gu ? j.ub : j.ua;
+          if (uf.find(o) === uf.find(bu) || groupRoots().has(uf.find(o))) continue;
+          held = o;
+          break;
+        }
+      }
+      if (held >= 0) uf.union(bu, held);
+      else beltFixed.add(id);
+    }
+    // a motor that turns a conveyor's roller is mounted on the conveyor
+    for (const b of mech.belts) {
+      if (b.kind !== 'conveyor' || !unitOf.has(b.id)) continue;
+      for (const p of b.pulleys) {
+        for (const d of p.group >= 0 ? mech.groups[p.group].drivers : []) {
+          const hu = unitOf.get(d);
+          if (hu === undefined || set(d).hold === 'loose') continue;
+          const ra = uf.find(hu), rb = uf.find(unitOf.get(b.id)!);
+          if (ra !== rb && !hingedRoots(ra, rb) && !groupRoots().has(ra)) uf.union(hu, unitOf.get(b.id)!);
+        }
+      }
+    }
     // then parts that touch, as if glued or bolted, unless set loose. Never into something that turns.
     const isConveyor = (id: string) => componentOf(doc, id)?.def.id === CONVEYOR_ID;
-    // set loose, set spinning or thrown, or on a conveyor: free to move on its own
-    const loose = (id: string) => set(id).hold === 'loose' || !!set(id).spin || !!set(id).launch?.speed || isConveyor(id);
+    // set loose, set spinning or thrown, on a conveyor or a belt: free to move on its own
+    const loose = (id: string) => set(id).hold === 'loose' || !!set(id).spin || !!set(id).launch?.speed || isConveyor(id) || isBeltPart(id);
     for (let i = 0; i < present.length; i++) {
       for (let j = i + 1; j < present.length; j++) {
         const a = present[i], b = present[j];
@@ -415,7 +479,9 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
           }
         }
         const solid = solids.get(id)!;
-        addPiece({ id, role: 'body', node: id, mesh: meshOf(solid, moved), convex: isConvex(solid) }, densityOf(doc, id, n), n.material);
+        const piece: PhysPiece = { id, role: 'body', node: id, mesh: meshOf(solid, moved), convex: isBeltPart(id) || isConvex(solid) };
+        if (isBeltPart(id)) piece.ghost = true;
+        addPiece(piece, densityOf(doc, id, n), n.material);
       }
       // the turning parts of motors this group's shaft is
       if (group) {
@@ -435,7 +501,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const index = bodies.length;
       for (const [u] of unitGroup) if (uf.find(u) === root) rootIndex.set(u, index);
       for (const id of ids) rootIndex.set(unitOf.get(id)!, index);
-      const fixed = ids.some((id) => set(id).hold === 'fixed' || componentOf(doc, id)?.def.id === CONVEYOR_ID);
+      const fixed = ids.some((id) => set(id).hold === 'fixed' || componentOf(doc, id)?.def.id === CONVEYOR_ID || beltFixed.has(id));
       const body: PhysBody = {
         index, name: ids.length ? doc.nodes[ids[0]].name + (ids.length > 1 ? ` and ${ids.length - 1} more` : '') : group ? `${mech.drivers.find((d) => d.id === group.drivers[0])?.name ?? 'Motor'} shaft` : 'Part',
         bodies: ids, pieces, fixed, mass,
@@ -453,8 +519,6 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
           body.spin = { axis: v3(new Vector3(...local).applyQuaternion(q).normalize()), omega: s.spin * RPM };
         }
         if (s.launch?.speed && !body.velocity) body.velocity = DIRS[s.launch.dir].map((c) => c * s.launch!.speed) as V3;
-        const c = componentOf(doc, id);
-        if (c?.def.id === CONVEYOR_ID) body.belt = beltOf(c.frame, Number(doc.nodes[id].component?.options.length ?? 300), Number(doc.nodes[id].component?.options.width ?? 60), s.beltSpeed ?? DEFAULT_BELT_SPEED);
       }
       bodies.push(body);
     }
@@ -524,6 +588,56 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
         supportA: supportOf(a), supportB: supportOf(b),
       });
     }
+
+    // ---------------------------------------------------------------- belts
+    // the rollers a belt goes round turn together, like gears in mesh but the same way round;
+    // what sits on it rides along at the speed of the roller that drives it
+    const belts: PhysBelt[] = [];
+    const bodyOf = (id: string) => rootIndex.get(uf.find(unitOf.get(id) ?? -1)) ?? (unitOf.has(id) ? rootIndex.get(unitOf.get(id)!) : undefined);
+    for (const b of mech.belts) {
+      const body = bodyOf(b.id);
+      if (body === undefined) continue;
+      const on = b.pulleys.filter((p) => p.group >= 0 && bodyOfGroup(p.group) !== undefined);
+      const axisOf = (g: number) => v3(mech.groups[g].axis.dir);
+      for (const p of on.slice(1)) {
+        const a = bodyOfGroup(on[0].group)!, c = bodyOfGroup(p.group)!;
+        if (a === c) continue;
+        const sa = Math.sign(mech.groups[on[0].group].axis.dir.dot(b.axis)), sb = Math.sign(mech.groups[p.group].axis.dir.dot(b.axis));
+        gears.push({
+          a, b: c, ratio: (on[0].radius / p.radius) * sa * sb, axisA: axisOf(on[0].group), axisB: axisOf(p.group),
+          atA: v3(mech.groups[on[0].group].axis.origin), atB: v3(mech.groups[p.group].axis.origin), supportA: supportOf(a), supportB: supportOf(c),
+        });
+      }
+      // the roller with a motor on it, else any
+      const lead = on.find((p) => mech.groups[p.group].drivers.length) ?? on[0];
+      const stuck = b.kind === 'belt' && on.length < b.pulleys.length;
+      const n = doc.nodes[b.id];
+      const runs = b.kind === 'conveyor'
+        ? [conveyorRun(componentOf(doc, b.id)!.frame, Number(n.component?.options.length ?? 300), Number(n.component?.options.width ?? 60))]
+        : n.kind === 'part' ? beltRuns(worldMatrix(doc, b.id), n.params.pulleys ?? [], n.params.thickness ?? 2, n.params.width ?? 40) : [];
+      const belt: PhysBelt = {
+        id: b.id, name: b.name, body, runs, speed: stuck ? 0 : set(b.id).beltSpeed ?? (b.kind === 'conveyor' ? DEFAULT_BELT_SPEED : 0),
+        through: [...new Set(on.map((p) => bodyOfGroup(p.group)!))].filter((x) => x !== body),
+      };
+      if (lead && !stuck) {
+        const db = bodyOfGroup(lead.group)!;
+        belt.drive = { body: db, support: supportOf(db), axis: v3(b.axis), radius: lead.radius };
+      }
+      belts.push(belt);
+    }
+    // a conveyor nothing drives still runs at the speed set for it
+    for (const id of present) {
+      if (!isConveyor(id) || mech.belts.some((b) => b.id === id)) continue;
+      const body = bodyOf(id);
+      const c = componentOf(doc, id)!;
+      if (body === undefined) continue;
+      const n = doc.nodes[id];
+      belts.push({
+        id, name: n.name, body, runs: [conveyorRun(c.frame, Number(n.component?.options.length ?? 300), Number(n.component?.options.width ?? 60))],
+        speed: set(id).beltSpeed ?? DEFAULT_BELT_SPEED, through: [],
+      });
+    }
+
     // gear trains speed up or slow down what the motors turn
     for (const m of motors) {
       const d = mech.drivers.find((x) => x.id === m.driver)!;
@@ -546,6 +660,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       for (const j of joints) tie(j.a, j.b);
       for (const m of motors) tie(m.rotor, m.housing);
       for (const g of gears) { tie(g.a, g.b); tie(g.a, g.supportA); tie(g.b, g.supportB); }
+      for (const b of belts) for (const t of b.through) tie(b.body, t);
       const lowest = new Map<number, number>(), held = new Set<number>();
       bodies.forEach((b, i) => {
         const r = top(i);
@@ -593,7 +708,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     for (const t of mech.trains) if (t.jammed) notes.push(t.jammed);
     for (const m of motors) if (m.volts === 0 && (m.kind === 'dc' || m.kind === 'fan')) notes.push(`${m.name} has no power. Wire it in Run.`);
 
-    return { bodies, joints, motors, gears, floor, size, maxOmega, gravity, notes };
+    return { bodies, joints, motors, gears, belts, floor, size, maxOmega, gravity, notes };
   } finally {
     for (const s of solids.values()) s.delete();
     for (const s of disposables) s.delete();
@@ -678,13 +793,48 @@ function softPieces(solid: Manifold, spec: SoftSpec): SoftSpec['pieces'] {
 }
 
 /** A conveyor's moving surface, from its frame: the belt runs along its X, its top CONVEYOR_TOP up. */
-function beltOf(frame: Matrix4, length: number, width: number, speed: number): PhysBody['belt'] {
+function conveyorRun(frame: Matrix4, length: number, width: number): PhysBeltRun {
   const p = new Vector3(), q = new Quaternion(), s = new Vector3();
   frame.decompose(p, q, s);
   // a box 2 mm deep whose top is 0.3 mm above the belt, over the straight top run
   const centre = new Vector3(0, 0, CONVEYOR_TOP - 0.7).applyMatrix4(frame);
   const dir = new Vector3(1, 0, 0).applyQuaternion(q).normalize();
-  return { speed, dir: v3(dir), centre: v3(centre), half: [length / 2, width / 2, 1], rotation: [q.x, q.y, q.z, q.w] };
+  return { dir: v3(dir), centre: v3(centre), half: [length / 2, width / 2, 1], rotation: [q.x, q.y, q.z, q.w] };
+}
+
+/**
+ * The straight runs of a belt part that face up, as boxes just proud of its outside.
+ * Its pulleys are [x, y, radius] in its own plane, in order anticlockwise about its Z,
+ * so each run goes from one pulley to the next with the outside on its right.
+ */
+export function beltRuns(m: Matrix4, pulleys: Vec3[], thickness: number, width: number): PhysBeltRun[] {
+  const runs: PhysBeltRun[] = [];
+  const q = new Quaternion();
+  m.decompose(new Vector3(), q, new Vector3());
+  for (let i = 0; i < pulleys.length; i++) {
+    const [x1, y1, r1] = pulleys[i], [x2, y2, r2] = pulleys[(i + 1) % pulleys.length];
+    const L = Math.hypot(x2 - x1, y2 - y1);
+    if (L <= Math.abs(r1 - r2)) continue;
+    const d = new Vector3((x2 - x1) / L, (y2 - y1) / L, 0);
+    const right = new Vector3(d.y, -d.x, 0);
+    // the outer tangent: its normal leans toward the smaller pulley
+    const s = (r1 - r2) / L;
+    const n = right.clone().multiplyScalar(Math.sqrt(1 - s * s)).addScaledVector(d, s);
+    const p1 = new Vector3(x1, y1, 0).addScaledVector(n, r1), p2 = new Vector3(x2, y2, 0).addScaledVector(n, r2);
+    const along = p2.clone().sub(p1);
+    const len = along.length();
+    if (len < 1) continue;
+    const dir = along.divideScalar(len);
+    const nWorld = n.clone().applyQuaternion(q);
+    if (nWorld.z < 0.5) continue;
+    // 2 mm deep, its top 0.3 mm above the belt's outside
+    const centre = p1.clone().add(p2).multiplyScalar(0.5).addScaledVector(n, thickness + 0.3 - 1).applyMatrix4(m);
+    // the box's X along the run, Y out of the belt, Z across it
+    const frame = new Matrix4().makeBasis(dir, n, new Vector3(0, 0, 1));
+    const rq = new Quaternion().setFromRotationMatrix(frame).premultiply(q);
+    runs.push({ dir: v3(dir.clone().applyQuaternion(q).normalize()), centre: v3(centre), half: [len / 2, 1, width / 2], rotation: [rq.x, rq.y, rq.z, rq.w] });
+  }
+  return runs;
 }
 
 export type { M3 };

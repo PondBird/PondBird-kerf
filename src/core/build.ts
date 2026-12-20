@@ -219,6 +219,121 @@ export function buildSpun(doc: Doc, spec: SpinSpec): { id: string } {
   return { id };
 }
 
+// ---------------------------------------------------------------------------
+// Belts
+// ---------------------------------------------------------------------------
+
+export interface BeltSpec {
+  /** The bodies it goes round: rollers, pulleys, wheels, a motor's shaft. */
+  bodies: string[];
+  /** Across the belt, mm. Default: the stretch the rollers share along their axles. */
+  width?: number;
+  thickness?: number;
+  name?: string;
+  material?: string;
+}
+
+/** How far out a belt sits on a round feature: a shaft's radius, a gear's tooth tips. */
+function runRadius(f: RoundFeature): number {
+  return f.kind === 'gear' ? f.radius + (f.gear?.module ?? 0) : f.radius;
+}
+
+/**
+ * The round surface of a body a belt runs on: its biggest roller, pulley, wheel
+ * or gear, or for a motor its shaft.
+ */
+export function pulleyOf(doc: Doc, body: string): RoundFeature | null {
+  const all = roundFeatures(doc, body).filter((f) => f.kind === 'shaft' || f.kind === 'gear');
+  const turning = all.filter((f) => isRotor(doc, f.node));
+  const pick = turning.length ? turning : all;
+  return pick.sort((a, b) => runRadius(b) - runRadius(a))[0] ?? null;
+}
+
+/** The circles on the outside of a group of circles, in order anticlockwise. */
+function hullOrder<T extends { x: number; y: number; r: number }>(circles: T[]): T[] {
+  const pts: { x: number; y: number; c: number }[] = [];
+  circles.forEach((c, i) => {
+    for (let k = 0; k < 90; k++) {
+      const a = (k / 90) * Math.PI * 2;
+      pts.push({ x: c.x + c.r * Math.cos(a), y: c.y + c.r * Math.sin(a), c: i });
+    }
+  });
+  pts.sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (o: typeof pts[0], a: typeof pts[0], b: typeof pts[0]) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: typeof pts = [], upper: typeof pts = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  const hull = [...lower.slice(0, -1), ...upper.slice(0, -1)];
+  const order: number[] = [];
+  for (const p of hull) if (order[order.length - 1] !== p.c) order.push(p.c);
+  while (order.length > 1 && order[0] === order[order.length - 1]) order.pop();
+  // a circle met twice round the hull (it cannot be, for circles that do not overlap) is kept once
+  return [...new Set(order)].map((i) => circles[i]);
+}
+
+/**
+ * Wraps a belt round two or more round parts whose axles are parallel: a
+ * rubber band whose inside rests on each of them, as wide as the stretch they
+ * share along their axles. Run and Simulate then turn them together, and the
+ * belt carries what sits on it. Parts inside the loop are left out (the belt
+ * does not touch them); their ids come back in `left`.
+ */
+export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[] } {
+  const ids = [...new Set(spec.bodies.filter((b) => doc.nodes[b]).map((b) => topLevelOf(doc, b)))];
+  if (ids.length < 2) throw new Error('Select two or more round parts for the belt to go round: rollers, pulleys, wheels or a motor.');
+  const name = (id: string) => doc.nodes[id]?.name ?? id;
+  const ps = ids.map((id) => {
+    const f = pulleyOf(doc, id);
+    if (!f) throw new Error(`${name(id)} has nothing round for a belt to run on. Use rollers, pulleys, wheels or a motor's shaft.`);
+    return { id, f, r: runRadius(f) };
+  });
+  const Z = V(ps[0].f.dir).normalize();
+  for (const p of ps.slice(1)) {
+    if (Math.abs(V(p.f.dir).dot(Z)) < 0.999) throw new Error(`${name(p.id)} turns about a different direction from ${name(ps[0].id)}, so one belt cannot go round both. Turn them so their axles are parallel.`);
+  }
+  const O = V(ps[0].f.origin);
+  // along the axles: the stretch every roller covers
+  let lo = -Infinity, hi = Infinity;
+  for (const p of ps) {
+    const o = V(p.f.origin).sub(O).dot(Z), s = V(p.f.dir).dot(Z);
+    const a = o + p.f.t0 * s, b = o + p.f.t1 * s;
+    lo = Math.max(lo, Math.min(a, b));
+    hi = Math.min(hi, Math.max(a, b));
+  }
+  if (hi - lo < 1) throw new Error('The rollers are not side by side along their axles, so a belt cannot sit on all of them. Move them into line first (Align can centre them).');
+  const width = spec.width ?? r4(hi - lo);
+  // across: each roller's centre in the belt's plane
+  const flat = (p: Vector3) => { const v = p.clone().sub(O); return v.addScaledVector(Z, -v.dot(Z)); };
+  const toward = ps.slice(1).map((p) => flat(V(p.f.origin))).find((v) => v.length() > 1e-6);
+  if (!toward) throw new Error('The rollers are on the same axle. A belt needs rollers side by side, apart from each other.');
+  const X = toward.normalize();
+  const Y = new Vector3().crossVectors(Z, X);
+  const circles = ps.map((p) => { const v = flat(V(p.f.origin)); return { id: p.id, x: v.dot(X), y: v.dot(Y), r: p.r }; });
+  for (let i = 0; i < circles.length; i++) {
+    for (let j = i + 1; j < circles.length; j++) {
+      const [a, b] = [circles[i], circles[j]];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r + 0.5) throw new Error(`${name(a.id)} and ${name(b.id)} touch or overlap. Move them apart so a belt can run between them.`);
+    }
+  }
+  const loop = hullOrder(circles);
+  const left = circles.filter((c) => !loop.includes(c)).map((c) => c.id);
+  const id = addPart(doc, {
+    shape: 'belt',
+    name: spec.name ?? 'Belt',
+    params: { pulleys: loop.map((c) => [r4(c.x), r4(c.y), r4(c.r)] as Vec3), width, thickness: spec.thickness ?? 2 },
+    material: spec.material ?? 'rubber',
+  }, true);
+  place(doc, id, frameFor(O.clone().addScaledVector(Z, (lo + hi) / 2), Z, X));
+  return { id, left };
+}
+
 /** Which edges "Round all" and its friends pick. Up and down are the world's, wherever the body is turned. */
 export type EdgeRule = 'all' | 'top' | 'bottom' | 'upright' | 'outside';
 

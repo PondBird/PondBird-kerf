@@ -24,6 +24,7 @@ export const ICONS = {
   hole: '<rect x="3" y="7" width="18" height="10" rx="1"/><circle cx="12" cy="12" r="3"/><path d="M12 4v2M12 18v2"/>',
   gear: '<path d="M12 2.8l1.4 2.6 2.9-.6.6 2.9 2.6 1.4-1.4 2.6 1.4 2.6-2.6 1.4-.6 2.9-2.9-.6L12 21.2l-1.4-2.6-2.9.6-.6-2.9L4.5 15l1.4-2.6L4.5 9.7l2.6-1.4.6-2.9 2.9.6z"/><circle cx="12" cy="12" r="2.6"/>',
   extrude: '<path d="M4 18h6v-8h10V6H4z"/><path d="M4 18l3-3M10 18l3-3M20 6l-3 3M4 6"/>',
+  belt: '<circle cx="6.5" cy="12" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><path d="M6.5 7h11a5 5 0 0 1 0 10h-11a5 5 0 0 1 0-10z"/>',
   revolve: '<path d="M12 3v18"/><path d="M12 6h5v3h-2v7h3v3h-6"/><path d="M6 9a7 4 0 0 0 0 8" stroke-dasharray="2 2"/>',
   union: '<rect x="3" y="7" width="11" height="11" rx="1"/><circle cx="15" cy="10" r="6"/>',
   subtract: '<path d="M3 7h11v3.2a6 6 0 0 0 0 7.8V18H3z"/><circle cx="15" cy="10" r="6" stroke-dasharray="2.5 2"/>',

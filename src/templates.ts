@@ -1,5 +1,6 @@
 import { addPart, combine, createDoc, createPattern } from './core/doc';
 import { insertComponent } from './core/components';
+import { buildBelt } from './core/build';
 import type { Doc } from './core/types';
 
 /**
@@ -104,11 +105,40 @@ export function gearDriveDoc(): Doc {
   return doc;
 }
 
+/**
+ * A small belt conveyor: a 100 rpm gear motor turns one roller, the belt turns
+ * the other, and two parcels (set loose in Simulate) ride along the top.
+ */
+export function beltConveyorDoc(): Doc {
+  const doc = createDoc('Belt conveyor');
+  addPart(doc, { shape: 'box', name: 'Base plate', params: { width: 300, depth: 90, height: 6, corner_radius: 6 }, position: [100, 0, 3], material: 'pla' });
+  // side plates either side of the rollers; the near one has a hole for the motor's shaft
+  const near = addPart(doc, { shape: 'box', name: 'Side plate', params: { width: 260, depth: 4, height: 44 }, position: [100, 27, 28], material: 'pla' });
+  const shaftHole = addPart(doc, { shape: 'cylinder', name: 'Shaft hole', params: { diameter: 4.5, height: 10 }, position: [0, 27, 40], rotation: [90, 0, 0] });
+  combine(doc, 'subtract', near, [shaftHole], 'Near side');
+  addPart(doc, { shape: 'box', name: 'Far side', params: { width: 260, depth: 4, height: 44 }, position: [100, -27, 28], material: 'pla' });
+  // rollers 200 mm apart, axles along Y 40 mm up; the drive roller's axle is the motor shaft on the near side
+  const drive = addPart(doc, { shape: 'cylinder', name: 'Drive roller', params: { diameter: 30, height: 40 }, position: [0, 0, 40], rotation: [90, 0, 0], material: 'pla' });
+  addPart(doc, { shape: 'cylinder', name: 'Drive axle', params: { diameter: 6, height: 14 }, position: [0, -25, 40], rotation: [90, 0, 0], material: 'steel_1018' });
+  const idler = addPart(doc, { shape: 'cylinder', name: 'Idler roller', params: { diameter: 30, height: 40 }, position: [200, 0, 40], rotation: [90, 0, 0], material: 'pla' });
+  addPart(doc, { shape: 'cylinder', name: 'Idler axle', params: { diameter: 6, height: 64 }, position: [200, 0, 40], rotation: [90, 0, 0], material: 'steel_1018' });
+  // the gear motor's face against the near side, its shaft through the hole and 1 mm into the drive roller
+  const motor = insertComponent(doc, 'n20-gear-motor', { speed: '100' }, { position: [0, 29, 40], rotation: [90, 0, 0] });
+  buildBelt(doc, { bodies: [drive, idler], name: 'Belt' });
+  // parcels just above the belt's top run (57 mm up)
+  const a = addPart(doc, { shape: 'box', name: 'Parcel 1', params: { width: 30, depth: 30, height: 20 }, position: [30, 0, 68], material: 'pla', color: '#c8a26b' });
+  const b = addPart(doc, { shape: 'box', name: 'Parcel 2', params: { width: 24, depth: 24, height: 24 }, position: [100, 0, 70], material: 'pla', color: '#b98d52' });
+  // run the belt toward the idler end
+  doc.run = { drives: { [motor]: { reverse: true } }, loads: {} };
+  doc.physics = { gravity: 9.81, floor: true, speed: 1, bodies: { [a]: { hold: 'loose' }, [b]: { hold: 'loose' } } };
+  return doc;
+}
+
 export interface Template {
   id: string;
   name: string;
   summary: string;
-  icon: 'box' | 'gear' | 'stress';
+  icon: 'box' | 'gear' | 'stress' | 'belt';
   build: () => Doc;
 }
 
@@ -116,5 +146,6 @@ export const TEMPLATES: Template[] = [
   { id: 'motor-mount', name: 'NEMA 17 motor mount', summary: 'Bracket with bore, screw pattern and slots. Stress test ready to run.', icon: 'stress', build: exampleDoc },
   { id: 'shelf-bracket', name: 'Wall shelf bracket', summary: 'L-bracket with a gusset and countersunk holes. Stress test ready to run.', icon: 'stress', build: shelfBracketDoc },
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
+  { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];
