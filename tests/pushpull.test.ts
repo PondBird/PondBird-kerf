@@ -5,6 +5,7 @@ import { addPart, combine, createDoc, createPattern, getNode, worldMatrix } from
 import { applyPushPull, findPushPull, findRound, holeName, pushPullLabel, resetDoc, snapPushPull } from '../src/core/pushpull';
 import { faceBySide, planarFaces, type Side } from '../src/sim/faces';
 import type { Doc } from '../src/core/types';
+import { drillHole, sliceBodies } from '../src/core/build';
 
 beforeAll(async () => {
   await initKernel();
@@ -334,5 +335,53 @@ describe('push/pull on round faces', () => {
     expect(findRound(doc, engine, box, v(10, 0, 0), v(1, 0, 0))).toBeNull();
     // a point off the surface
     expect(findRound(doc, engine, cyl, v(9, 0, 0), v(1, 0, 0))).toBeNull();
+  });
+});
+
+describe('push/pull keeps cuts open', () => {
+  it('pulls the top of a sliced piece: only that piece grows, in its own shape', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    addPart(doc, { shape: 'box', name: 'Box', params: { width: 100, depth: 100, height: 40 }, position: [0, 0, 20] });
+    // sliced from corner to corner, drawn on the top
+    const res = sliceBodies(doc, engine, { origin: [0, 0, 40], normal: [0, 0, 1], xAxis: [1, 0, 0], points: [[-50, -50], [50, 50]], closed: false });
+    const [a, b] = res.sliced[0].pieces;
+    const half = 100 * 100 / 2;
+    expect(bounds(doc, engine, a).volume).toBeCloseTo(half * 40, 0);
+    // pull the top of one piece up 25 mm
+    const { f, p } = face(doc, engine, b, '+z');
+    const pp = findPushPull(doc, engine, b, f, p)!;
+    expect(pp.kind).toBe('resize');
+    applyPushPull(doc, pp, 25);
+    const grown = bounds(doc, engine, b);
+    expect(grown.max[2]).toBeCloseTo(65, 3);
+    expect(grown.volume).toBeCloseTo(half * 65, 0);
+    // the other piece is untouched
+    expect(bounds(doc, engine, a).volume).toBeCloseTo(half * 40, 0);
+    // and the other piece's top pushed down 10 mm
+    const fa = face(doc, engine, a, '+z');
+    const down = findPushPull(doc, engine, a, fa.f, fa.p)!;
+    applyPushPull(doc, down, -10);
+    expect(bounds(doc, engine, a).volume).toBeCloseTo(half * 30, 0);
+    expect(bounds(doc, engine, b).volume).toBeCloseTo(half * 65, 0);
+  });
+
+  it('keeps a hole through when the top is pulled, and leaves cuts that do not reach the face alone', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const plate = addPart(doc, { shape: 'box', name: 'Plate', params: { width: 60, depth: 40, height: 10 }, position: [0, 0, 5] });
+    const through = drillHole(doc, engine, { body: plate, point: [10, 0, 10], normal: [0, 0, 1], size: 'CUSTOM', diameter: 6, depth: 'through' });
+    // a blind hole from underneath, and one into the side just under the top
+    drillHole(doc, engine, { body: through.body, point: [-15, 0, 0], normal: [0, 0, -1], size: 'CUSTOM', diameter: 4, depth: 5 });
+    drillHole(doc, engine, { body: through.body, point: [30, 10, 7], normal: [1, 0, 0], size: 'CUSTOM', diameter: 6, depth: 8 });
+    const body = through.body;
+    const before = bounds(doc, engine, body).volume;
+    const { f, p } = face(doc, engine, body, '+z', [-20, -10, 10]);
+    const pp = findPushPull(doc, engine, body, f, p)!;
+    expect(pp).toMatchObject({ kind: 'resize', param: 'height' });
+    expect(pp.kind === 'resize' && pp.follow?.map((x) => getNode(doc, x.partId).name)).toEqual(['Ø6 mm hole']);
+    applyPushPull(doc, pp, 20);
+    // 20 mm more plate, less a Ø6 hole 20 mm longer
+    expect(bounds(doc, engine, body).volume - before).toBeCloseTo(60 * 40 * 20 - Math.PI * 9 * 20, -1);
   });
 });

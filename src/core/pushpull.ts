@@ -10,6 +10,10 @@
  * Round faces work too: the wall of a hole, the side of a cylinder, tube, cone or
  * ball, the bore of a gear and the round end of a slot. Dragging one changes the
  * diameter (or, for a slot end, the length) of the part it belongs to.
+ *
+ * A cut that comes out through the face being dragged moves with it, so it stays
+ * open: a hole drilled through stays through, a pocket stays open at the top,
+ * and a part sliced in two keeps its sliced shape however far its face is pulled.
  */
 import { Matrix4, Vector3, Euler, MathUtils } from 'three';
 import type { GeometryEngine } from './kernel';
@@ -69,6 +73,8 @@ export type PushPull =
     axis?: Vec3;
     /** A round face: its triangles in the body's frame, to highlight it, and a key that names it. */
     round?: { key: string; tris: number[] };
+    /** Cutters that come out through the face: their ends move with it, so the cuts stay open. */
+    follow?: Follow[];
   }
   | {
     kind: 'extrude';
@@ -95,7 +101,13 @@ export function findPushPull(doc: Doc, engine: GeometryEngine, bodyId: string, f
   const normalW = face.normal.clone().transformDirection(B);
   if (!opts.extrude) {
     const r = findResize(doc, engine, bodyId, normalW, hit);
-    if (r) return r;
+    if (r) {
+      if (r.sign > 0) {
+        const follow = followers(doc, engine, r.partId, normalW, hit);
+        if (follow.length) r.follow = follow;
+      }
+      return r;
+    }
   }
   const hitLocal = hit.clone().applyMatrix4(B.clone().invert());
   const outline = faceOutline(face.tris, face.normal, hitLocal);
@@ -168,6 +180,79 @@ export function findResize(doc: Doc, engine: GeometryEngine, bodyId: string, nor
     }
   }
   return best;
+}
+
+/** A cutter whose end moves with the dragged face: the parameter that sets its length along the drag. */
+export interface Follow {
+  partId: string;
+  param: keyof ShapeParams;
+  start: number;
+  startPos: Vec3;
+  /** Unit vector in the part's parent frame, along the drag. */
+  shift: Vec3;
+}
+
+/** Cones change their taper when they get longer, so they do not follow. */
+const FOLLOWS = new Set<ShapeType>(['box', 'cylinder', 'tube', 'slot', 'hole', 'gear', 'extrude']);
+
+/**
+ * The cutters that come out through the plane of the face at `hit` (world),
+ * normal `dir`: the tools cut from the body that `partId` is in (and, for an
+ * Intersect, the other bodies it is kept inside), lying along the drag. When the
+ * face moves, so do their ends, or what they cut away would come back as the part grows.
+ */
+export function followers(doc: Doc, engine: GeometryEngine, partId: string, dir: Vector3, hit: Vector3): Follow[] {
+  const out: Follow[] = [];
+  const D = dir.clone().normalize();
+  const plane = hit.dot(D);
+  const collect = (id: string) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    if (n.kind !== 'part') {
+      if (n.kind === 'pattern' || n.op === 'union') for (const c of n.children) collect(c);
+      else if (n.children[0]) collect(n.children[0]);
+      return;
+    }
+    if (!FOLLOWS.has(n.shape)) return;
+    const M = worldMatrix(doc, id);
+    const local = D.clone().transformDirection(M.clone().invert());
+    const la = [local.x, local.y, local.z];
+    const entry = Object.entries(AXIS_PARAM[n.shape] ?? {}).find(([k]) => Math.abs(la[Number(k)]) > 0.999);
+    if (!entry) return;
+    const ax = Number(entry[0]) as Axis, param = entry[1] as keyof ShapeParams;
+    const start = n.params[param];
+    if (typeof start !== 'number') return;
+    const solid = engine.localSolid(doc, id);
+    if (!solid) return;
+    const bb = solid.boundingBox();
+    const side = Math.sign(la[ax]) as 1 | -1;
+    const at = (end: number) => {
+      const p = [0, 1, 2].map((j) => (j === ax ? end : (bb.min[j] + bb.max[j]) / 2));
+      return new Vector3(p[0], p[1], p[2]).applyMatrix4(M).dot(D);
+    };
+    const near = at(side > 0 ? bb.max[ax] : bb.min[ax]), far = at(side > 0 ? bb.min[ax] : bb.max[ax]);
+    // it comes out through the face (or ends flush with it), from inside the body
+    if (near < plane - PLANE_TOL || far >= plane - PLANE_TOL) return;
+    const s = new Vector3(ax === 0 ? side : 0, ax === 1 ? side : 0, ax === 2 ? side : 0)
+      .applyMatrix4(new Matrix4().extractRotation(localMatrix(n)));
+    out.push({ partId: id, param, start, startPos: [...n.position], shift: [s.x, s.y, s.z] });
+  };
+  // up through the bodies it is part of: the cutters of each, while it is on the side that is kept
+  let child = partId;
+  let parent = doc.nodes[partId]?.parent ?? null;
+  while (parent) {
+    const g = doc.nodes[parent];
+    if (!g || g.kind !== 'combine') break;
+    if (g.op === 'subtract') {
+      if (g.children[0] !== child) break;
+      for (const c of g.children.slice(1)) collect(c);
+    } else if (g.op === 'intersect') {
+      for (const c of g.children) if (c !== child) collect(c);
+    }
+    child = parent;
+    parent = g.parent;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +554,14 @@ export function applyPushPull(doc: Doc, pp: PushPull, distance: number): void {
     for (const l of pp.linked ?? []) params[l.param] = round(Math.max(MIN_SIZE, l.start + pp.sign * l.rate * distance)) as never;
     updateNode(doc, pp.partId, { params });
     n.position = pp.startPos.map((v, i) => round(v + pp.shift[i] * grow / 2)) as Vec3;
+    // the cuts that come out through the face move with it
+    for (const f of pp.follow ?? []) {
+      const c = doc.nodes[f.partId];
+      if (!c || c.kind !== 'part') continue;
+      const v = Math.max(MIN_SIZE, f.start + pp.sign * grow);
+      updateNode(doc, f.partId, { params: { [f.param]: round(v) } });
+      c.position = f.startPos.map((x, i) => round(x + f.shift[i] * (v - f.start) / 2)) as Vec3;
+    }
     return;
   }
   if (Math.abs(distance) < MIN_SIZE / 2) return;
