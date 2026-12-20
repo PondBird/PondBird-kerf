@@ -199,7 +199,7 @@ export function createProperties(app: App) {
       const [kind, size] = k.split(':');
       const what = `${idx.length} ${kind === 'round' ? 'rounded' : 'bevelled'} edge${idx.length === 1 ? '' : 's'}`;
       ul.append(h('li', {},
-        numberField(`edge-${k}`, capital(what), Number(size), 'mm', (v) => {
+        numberField(`edge-${k}`, `${capital(what)}: ${kind === 'round' ? 'radius' : 'bevel'}`, Number(size), 'mm', (v) => {
           if (!(v > 0)) return;
           setEdges('Change edge size', (all) => all.map((e, i) => (idx.includes(i) ? { ...e, size: v } : e)));
         }),

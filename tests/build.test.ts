@@ -53,6 +53,26 @@ describe('beginner building tools', () => {
     expect(volume(engine, doc, down.body!)).toBeCloseTo(50 * 50 * 10 - 600, 2);
   });
 
+  it('makes a drawn rectangle a box and a drawn circle a cylinder, so their sizes stay editable', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    // on an upright plane facing -Y, 10 mm in front of the origin
+    const rect = buildOutline(doc, { origin: [0, -10, 0], normal: [0, -1, 0], xAxis: [1, 0, 0], points: [[0, 0], [40, 0], [40, 20], [0, 20]], height: 5, mode: 'add', as: 'rect', corner_radius: 3 });
+    const box = doc.nodes[rect.id];
+    expect(box.kind === 'part' && box.shape).toBe('box');
+    expect(box.kind === 'part' && box.params).toMatchObject({ width: 40, depth: 20, height: 5, corner_radius: 3 });
+    const b = engine.worldSolid(doc, rect.id)!.boundingBox();
+    expect(b.min).toEqual([0, -15, 0].map((v) => expect.closeTo(v, 3)));
+    expect(b.max).toEqual([40, -10, 20].map((v) => expect.closeTo(v, 3)));
+    const disc = buildOutline(doc, { origin: [0, 0, 0], normal: [0, 0, 1], xAxis: [1, 0, 0], points: [[90, -15], [120, -15], [120, 15], [90, 15]], height: 8, mode: 'add', as: 'circle' });
+    const cyl = doc.nodes[disc.id];
+    expect(cyl.kind === 'part' && cyl.shape).toBe('cylinder');
+    expect(cyl.kind === 'part' && cyl.params).toMatchObject({ diameter: 30, height: 8 });
+    expect(volume(engine, doc, disc.id)).toBeCloseTo(Math.PI * 15 * 15 * 8, -1);
+    const c = engine.worldSolid(doc, disc.id)!.boundingBox();
+    expect(c.min).toEqual([90, -15, 0].map((v) => expect.closeTo(v, 2)));
+  });
+
   it('adds a drawn outline onto the part it was drawn on, as one solid', () => {
     const doc = createDoc();
     const engine = new GeometryEngine();

@@ -151,6 +151,8 @@ export interface OutlineSpec {
   body?: string;
   corner_radius?: number;
   name?: string;
+  /** A drawn rectangle or circle becomes a box or cylinder, so its sizes stay editable. */
+  as?: 'rect' | 'circle';
 }
 
 /** Turns a drawn outline into a solid: raised from the plane, or cut into the body it was drawn on. */
@@ -170,11 +172,16 @@ export function buildOutline(doc: Doc, spec: OutlineSpec): { id: string; body: s
   const mid = cut ? (0.5 - spec.height) / 2 : spec.height / 2;
   const origin = V(spec.origin).addScaledVector(X, cx).addScaledVector(Y, cy).addScaledVector(Z, mid);
   frame.setPosition(origin);
-  const id = addPart(doc, {
-    shape: 'extrude',
-    name: spec.name ?? (cut ? 'Pocket' : 'Drawn shape'),
-    params: { points, holes: [], height: r4(height), corner_radius: spec.corner_radius ?? 0, wall: 0, open_top: false },
-  });
+  const w = r4(Math.max(...xs) - Math.min(...xs)), d = r4(Math.max(...ys) - Math.min(...ys));
+  const name = spec.name ?? (cut ? 'Pocket' : 'Drawn shape');
+  const id = spec.as === 'rect'
+    ? addPart(doc, { shape: 'box', name, params: { width: w, depth: d, height: r4(height), corner_radius: Math.max(0, Math.min(spec.corner_radius ?? 0, Math.min(w, d) / 2 - 0.01)) } })
+    : spec.as === 'circle'
+      ? addPart(doc, { shape: 'cylinder', name, params: { diameter: r4((w + d) / 2), height: r4(height) } })
+      : addPart(doc, {
+        shape: 'extrude', name,
+        params: { points, holes: [], height: r4(height), corner_radius: spec.corner_radius ?? 0, wall: 0, open_top: false },
+      });
   place(doc, id, frame);
   if (cut) return { id, body: cutInto(doc, topLevelOf(doc, spec.body!), [id]) };
   return { id, body: null };

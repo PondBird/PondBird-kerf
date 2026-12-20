@@ -39,6 +39,35 @@ export function createEdgesTool(app: App): BuildTool {
   const size = setting('edges.size', 2);
   const cache = new Map<string, { sharp: SharpEdge[]; curved: CurvedEdge[] }>();
   let hover: { id: string; edge: AnyEdge } | null = null;
+  /** What this tool rounded last: typing a new radius changes it as well. */
+  let last: { id: string; mods: EdgeMod[]; param?: 'edge_radius' | 'chamfer' } | null = null;
+  const sameEdge = (a: EdgeMod, b: EdgeMod) => a.kind === b.kind && a.at.join() === b.at.join() && a.n1.join() === b.n1.join() && a.n2.join() === b.n2.join();
+  const sizeWord = () => (kind.get() === 'round' ? 'radius' : 'bevel');
+
+  /** Changes the edges just rounded to the new size, if they are still there. */
+  const resizeLast = (v: number) => {
+    const doc = app.store.doc;
+    const n = last && doc.nodes[last.id];
+    if (!last || !n) { last = null; return; }
+    const L = last;
+    if (!L.param && !(n.edges ?? []).some((e) => L.mods.some((m) => sameEdge(e, m)))) { last = null; return; }
+    const ok = app.tryApply(`Change ${sizeWord()}`, (d) => {
+      const x = d.nodes[L.id];
+      if (L.param && x.kind === 'part') x.params = { ...x.params, [L.param]: v };
+      else x.edges = (x.edges ?? []).map((e) => (L.mods.some((m) => sameEdge(e, m)) ? { ...e, size: v } : e));
+      return true;
+    });
+    if (!ok) return;
+    const err = app.evalResult?.errors.get(L.id);
+    if (err) {
+      app.store.undo();
+      toast(`A ${fmt(v)} mm ${sizeWord()} does not fit there: ${err} Try a smaller one.`, 'error', 6000);
+      return;
+    }
+    L.mods = L.mods.map((m) => ({ ...m, size: v }));
+    const count = L.param ? 'every edge' : `${L.mods.length} edge${L.mods.length === 1 ? '' : 's'}`;
+    app.setStatus(`Changed ${count} of ${n.name} to a ${fmt(v)} mm ${sizeWord()}. Click more edges, or Esc to stop.`);
+  };
 
   const edgesOf = (id: string) => {
     const doc = app.store.doc;
@@ -106,12 +135,33 @@ export function createEdgesTool(app: App): BuildTool {
       return;
     }
     let msg = '';
+    const before = new Set((app.store.doc.nodes[id]?.edges ?? []).map((e) => JSON.stringify(e)));
     const ok = app.tryApply(`${kind.get() === 'round' ? 'Round' : 'Bevel'} edges`, (d) => { msg = roundEdges(d, app.engine, id, rule, kind.get(), size.get()); return true; });
-    if (ok) app.setStatus(msg);
+    if (!ok) return;
+    const n = app.store.doc.nodes[id];
+    const added = (n?.edges ?? []).filter((e) => !before.has(JSON.stringify(e)));
+    last = added.length ? { id, mods: added } : n?.kind === 'part' && !n.edges?.length ? { id, mods: [], param: kind.get() === 'round' ? 'edge_radius' : 'chamfer' } : null;
+    app.setStatus(`${msg} Type a new ${sizeWord()} in the bar to change it.`);
   };
 
-  const kindSeg = segmented('Edge shape', [['round', 'Round', 'A smooth curve'], ['chamfer', 'Bevel', 'A flat, angled cut']], kind.get, (v) => { kind.set(v); app.setStatus(tool.hint()); });
-  const sizeField = numberField('Size', 'mm', size.get, (v) => { if (v > 0) size.set(v); app.setStatus(tool.hint()); }, { min: 0.1, step: 0.5 });
+  const kindSeg = segmented('Edge shape', [['round', 'Round', 'A smooth curve'], ['chamfer', 'Bevel', 'A flat, angled cut']], kind.get, (v) => {
+    kind.set(v);
+    last = null;
+    labelSize();
+    app.setStatus(tool.hint());
+  });
+  const sizeField = numberField('Radius', 'mm', size.get, (v) => {
+    if (!(v > 0)) return;
+    size.set(v);
+    if (last) resizeLast(v);
+    else app.setStatus(tool.hint());
+  }, { min: 0.1, step: 0.5 });
+  sizeField.input.title = 'Type the size, then click edges. It also changes the edges you just rounded.';
+  const labelSize = () => {
+    const span = sizeField.el.querySelector('span');
+    if (span) span.textContent = kind.get() === 'round' ? 'Radius' : 'Bevel';
+    sizeField.input.setAttribute('aria-label', kind.get() === 'round' ? 'Radius' : 'Bevel size');
+  };
   const ruleBtn = (rule: EdgeRule, text: string, title: string) => h('button', { class: 'btn small', type: 'button', title, onclick: () => byRule(rule) }, text);
   const rules = h('span', { class: 'tool-group-inline' }, h('span', { class: 'tool-sub' }, 'Selected body:'),
     ruleBtn('all', 'All edges', 'Round or bevel every edge of the selected body'),
@@ -123,7 +173,7 @@ export function createEdgesTool(app: App): BuildTool {
     label: 'Round edges',
     cursor: 'pointer',
     bar: h('div', { class: 'tool-controls' }, kindSeg.el, sizeField.el, rules),
-    hint: () => `Click an edge to ${kind.get() === 'round' ? 'round it' : 'bevel it'} by ${fmt(size.get())} mm. Esc stops.`,
+    hint: () => `Type the ${sizeWord()} in the bar (now ${fmt(size.get())} mm), then click an edge to ${kind.get() === 'round' ? 'round it' : 'bevel it'}. Esc stops.`,
     move(e, hit) {
       const next = pick(e, hit);
       if (next?.id === hover?.id && next?.edge === hover?.edge) return;
@@ -175,7 +225,9 @@ export function createEdgesTool(app: App): BuildTool {
         toast(`That size does not fit there: ${err} Try a smaller size.`, 'error', 6000);
         return;
       }
-      app.setStatus(`${kind.get() === 'round' ? 'Rounded' : 'Bevelled'} an edge of ${name} by ${fmt(s)} mm. Click more edges, or Esc to stop. Change or remove it under Edges in Properties.`);
+      last = last && last.id === id && !last.param ? { id, mods: [...last.mods, mod] } : { id, mods: [mod] };
+      const many = last.mods.length > 1;
+      app.setStatus(`${kind.get() === 'round' ? 'Rounded' : 'Bevelled'} ${many ? `${last.mods.length} edges` : 'an edge'} of ${name} by ${fmt(s)} mm. Type a new ${sizeWord()} in the bar to change ${many ? 'them' : 'it'}, click more edges, or Esc to stop.`);
     },
     leave() { hover = null; draw(); },
     refresh() {
@@ -183,8 +235,9 @@ export function createEdgesTool(app: App): BuildTool {
       if (tool.startKind) { kind.set(tool.startKind); tool.startKind = undefined; }
       kindSeg.update();
       sizeField.update();
+      labelSize();
     },
-    stop() { hover = null; },
+    stop() { hover = null; last = null; },
   };
   return tool;
 }

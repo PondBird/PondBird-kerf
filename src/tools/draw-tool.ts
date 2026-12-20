@@ -4,7 +4,10 @@
  * point, double-click or Enter). It is raised and joined onto the part it was
  * drawn on, raised as a new part, cut into the part, or spun into a round part.
  * Rectangles and circles take two clicks. Points snap to the grid, along the
- * axes, and to 15° with Shift.
+ * axes, and to 15° with Shift. Sizes can be typed in the bar (or just typed:
+ * the first digit goes there): a circle's diameter, a rectangle's width and
+ * depth, the length and angle of an outline's next side. A drawn rectangle or
+ * circle becomes a box or cylinder, so its sizes stay editable afterwards.
  */
 import { BufferGeometry, DoubleSide, Float32BufferAttribute, Mesh, MeshBasicMaterial, ShapeUtils, Vector2, Vector3 } from 'three';
 import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
@@ -13,6 +16,7 @@ import type { Vec2, Vec3 } from '../core/types';
 import { buildOutline, buildSpun } from '../core/build';
 import { combineBodies } from '../core/join';
 import { topLevelOf } from '../core/doc';
+import { evalLength, evalNumber } from '../core/expr';
 import { COLORS, type ToolHit } from '../viewport/viewport';
 import { h, toast } from '../ui/dom';
 import { dot, rod } from './edges-tool';
@@ -74,6 +78,39 @@ export function createDrawTool(app: App): BuildTool {
   let closing = false;
   /** Where the pointer would start a drawing, before the first click. */
   let candidate: Plane | null = null;
+  /** Sizes typed in the bar for the shape being drawn (0, or NaN for the angle: follow the pointer). */
+  const typed = { d: 0, w: 0, dep: 0, len: 0, ang: NaN };
+  /** The pointer's last place on the drawing plane, kept while it is over the bar typing a size. */
+  let aim: Vector2 | null = null;
+  /** A rectangle or circle whose sizes are all typed: it can be placed with one click. */
+  const locked = () => (shape.get() === 'circle' ? typed.d > 0 : shape.get() === 'rect' ? typed.w > 0 && typed.dep > 0 : false);
+
+  /** Holds the point being drawn to the sizes typed in the bar, pointing the way the pointer is. */
+  const constrain = (q: Vector2 | null): Vector2 | null => {
+    const s = shape.get();
+    const a = pts[pts.length - 1];
+    if (!a) return q;
+    const toward = q ?? aim;
+    if (s === 'circle' && typed.d > 0) {
+      const dir = toward && toward.distanceTo(a) > 1e-6 ? toward.clone().sub(a).normalize() : new Vector2(1, 0);
+      return a.clone().addScaledVector(dir, typed.d / 2);
+    }
+    if (s === 'rect' && (typed.w > 0 || typed.dep > 0)) {
+      const t = toward ?? a.clone().add(new Vector2(1, 1));
+      const dx = t.x - a.x, dy = t.y - a.y;
+      return new Vector2(a.x + (typed.w > 0 ? (Math.sign(dx) || 1) * typed.w : dx), a.y + (typed.dep > 0 ? (Math.sign(dy) || 1) * typed.dep : dy));
+    }
+    if (s === 'outline' && (typed.len > 0 || Number.isFinite(typed.ang))) {
+      closing = false;
+      const t = toward ?? a.clone().add(new Vector2(1, 0));
+      const d = t.clone().sub(a);
+      const dir = Number.isFinite(typed.ang) ? new Vector2(Math.cos((typed.ang * Math.PI) / 180), Math.sin((typed.ang * Math.PI) / 180))
+        : d.length() > 1e-6 ? d.clone().normalize() : new Vector2(1, 0);
+      const L = typed.len > 0 ? typed.len : Math.max(0, d.dot(dir));
+      return a.clone().addScaledVector(dir, L);
+    }
+    return q;
+  };
 
   const vp = () => app.viewport;
   const toWorld = (p: Plane, q: Vector2) => p.origin.clone().addScaledVector(p.u, q.x).addScaledVector(p.v, q.y);
@@ -152,10 +189,17 @@ export function createDrawTool(app: App): BuildTool {
     const s = shape.get();
     if (s === 'outline') return cur && !closing ? [...pts, cur] : [...pts];
     if (s === 'curve') return smoothRing(cur && !closing ? [...pts, cur] : [...pts]);
+    // all its sizes typed: it follows the pointer, ready to be placed with a click
+    if (!pts.length && cur && locked()) {
+      if (s === 'rect') return [cur.clone(), cur.clone().add(new Vector2(typed.w, 0)), cur.clone().add(new Vector2(typed.w, typed.dep)), cur.clone().add(new Vector2(0, typed.dep))];
+      return ring(cur, typed.d / 2);
+    }
     if (!pts.length || !cur) return [...pts];
     const a = pts[0];
     if (s === 'rect') return [a, new Vector2(cur.x, a.y), cur, new Vector2(a.x, cur.y)];
-    const r = a.distanceTo(cur);
+    return ring(a, a.distanceTo(cur));
+  };
+  const ring = (a: Vector2, r: number) => {
     const n = Math.max(24, Math.min(96, Math.round(r * 2)));
     return Array.from({ length: n }, (_, i) => new Vector2(a.x + r * Math.cos((2 * Math.PI * i) / n), a.y + r * Math.sin((2 * Math.PI * i) / n)));
   };
@@ -213,7 +257,7 @@ export function createDrawTool(app: App): BuildTool {
       const s = shape.get();
       el.textContent = s === 'rect' ? `${fmt(Math.abs(at.x - last.x))} × ${fmt(Math.abs(at.y - last.y))} mm`
         : s === 'circle' ? `Ø${fmt(2 * at.distanceTo(last))} mm`
-        : `${fmt(at.distanceTo(last))} mm`;
+        : `${fmt(at.distanceTo(last))} mm, ${fmt(((Math.atan2(at.y - last.y, at.x - last.x) * 180) / Math.PI + 360) % 360)}°`;
       const label = new CSS2DObject(el);
       label.position.copy(s === 'outline' ? toWorld(p, last.clone().add(at).multiplyScalar(0.5)) : toWorld(p, at)).addScaledVector(p.normal, 4 * wpp);
       v.toolLayer.add(label);
@@ -225,6 +269,8 @@ export function createDrawTool(app: App): BuildTool {
     plane = null;
     pts = [];
     closing = false;
+    aim = null;
+    clearTyped();
     syncBar();
   };
 
@@ -245,7 +291,12 @@ export function createDrawTool(app: App): BuildTool {
     if (m === 'join' && !p.body) m = 'add';
     const r = (x: number) => Math.round(x * 1e4) / 1e4;
     const w = (x: Vector3) => [r(x.x), r(x.y), r(x.z)] as Vec3;
-    const points = ring.map((q) => [r(q.x), r(q.y)] as Vec2);
+    let points = ring.map((q) => [r(q.x), r(q.y)] as Vec2);
+    // a circle as the square round it: the cylinder made from it is centred and sized exactly
+    if (s === 'circle' && m !== 'spin' && pts[0] && at) {
+      const c = pts[0], rad = c.distanceTo(at);
+      points = [[r(c.x - rad), r(c.y - rad)], [r(c.x + rad), r(c.y - rad)], [r(c.x + rad), r(c.y + rad)], [r(c.x - rad), r(c.y + rad)]];
+    }
     const area = ShapeUtils.area(ring);
     if (Math.abs(area) < 1e-3) {
       toast('That outline has no area. Draw around a space.', 'error');
@@ -260,6 +311,7 @@ export function createDrawTool(app: App): BuildTool {
         origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u),
         points, height: height.get(), mode: m === 'cut' ? 'cut' : 'add', body: p.body ?? undefined, name,
         corner_radius: s === 'circle' || s === 'curve' ? 0 : radius.get(),
+        as: s === 'rect' ? 'rect' : s === 'circle' ? 'circle' : undefined,
       });
       if (m !== 'join' || !p.body || !d.nodes[p.body]) return made;
       const target = topLevelOf(d, p.body);
@@ -275,8 +327,77 @@ export function createDrawTool(app: App): BuildTool {
       ? `Cut ${fmt(height.get())} mm deep. Draw another, or Esc to stop. Its outline is under Parts if you want to change it.`
       : m === 'spin' ? 'Spun into a round part. Change its outline in Properties, or draw another. Esc stops.'
         : joined ? `Added ${fmt(height.get())} mm onto ${joined}, as one solid. Draw another, or Esc to stop. Its outline is under Parts if you want to change it.`
-          : `Raised ${fmt(height.get())} mm. Drag its faces with Push/pull or change it in Properties. Draw another, or Esc to stop.`);
+          : `Raised ${fmt(height.get())} mm. Drag its faces with Push/pull or change its sizes in Properties. Draw another, or Esc to stop.`);
   };
+
+  /** Enter in a size box: finishes the rectangle or circle, or puts down the outline's next corner. */
+  const commitTyped = () => {
+    const s = shape.get();
+    (document.activeElement as HTMLElement | null)?.blur();
+    if (s === 'outline') {
+      const last = pts[pts.length - 1];
+      if (!last) { app.setStatus('Click where the outline starts, then type the length of each side.'); return; }
+      const p = constrain(null);
+      if (p && p.distanceTo(last) > 1e-6) {
+        pts.push(p);
+        clearTyped();
+        syncBar();
+      }
+      at = aim ? constrain(aim) : null;
+      draw();
+      app.setStatus(tool.hint());
+      return;
+    }
+    if (!pts.length) {
+      draw();
+      app.setStatus(locked() ? `Click where the ${s === 'rect' ? 'corner' : 'middle'} goes.` : tool.hint());
+      return;
+    }
+    at = constrain(null);
+    if (!at || at.distanceTo(pts[0]) < 1e-6) { app.setStatus(tool.hint()); return; }
+    finish();
+  };
+
+  /** A box in the bar for a size: empty follows the pointer. Takes sums and units (2*12.5, 1in). */
+  const dimField = (label: string, unit: string, title: string, set: (v: number | null) => void, angle = false) => {
+    const input = h('input', { type: 'text', inputmode: 'decimal', class: 'tool-num', placeholder: '–', style: 'width:58px', 'aria-label': label, title, autocomplete: 'off' });
+    const read = (): number | null | undefined => {
+      if (!input.value.trim()) return null;
+      try { return angle ? evalNumber(input.value) : evalLength(input.value); } catch { return undefined; }
+    };
+    input.addEventListener('input', () => {
+      const v = read();
+      if (v === undefined) return;
+      set(v);
+      at = plane ? constrain(aim) : at;
+      draw();
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = read();
+        if (v === undefined) { toast(`Type a number for the ${label.toLowerCase()}, like 25 or 2*12.5.`, 'error'); return; }
+        set(v);
+        commitTyped();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        input.blur();
+      }
+    });
+    const el = h('label', { class: 'tool-field' }, h('span', {}, label), input, h('span', { class: 'tool-unit' }, unit));
+    return { el, input, clear: () => { input.value = ''; } };
+  };
+  const pos = (v: number | null) => (v !== null && v > 0 ? v : 0);
+  const diaField = dimField('Diameter', 'mm', 'Type the circle\'s diameter and press Enter, or leave it empty to drag it', (v) => { typed.d = pos(v); });
+  const widthField = dimField('Width', 'mm', 'Along the drawing\'s X. Empty follows the pointer', (v) => { typed.w = pos(v); });
+  const depthField = dimField('Depth', 'mm', 'Along the drawing\'s Y. Empty follows the pointer', (v) => { typed.dep = pos(v); });
+  const lengthField = dimField('Length', 'mm', 'The next side\'s length; Enter puts the corner down', (v) => { typed.len = pos(v); });
+  const angleField = dimField('Angle', '°', 'The next side\'s direction: 0 along X, 90 along Y. Empty follows the pointer', (v) => { typed.ang = v === null ? NaN : v; }, true);
+  function clearTyped() {
+    typed.d = typed.w = typed.dep = typed.len = 0;
+    typed.ang = NaN;
+    for (const f of [diaField, widthField, depthField, lengthField, angleField]) f?.clear();
+  }
 
   const shapeSeg = segmented('Shape', [
     ['outline', 'Outline', 'Straight sides: click corner after corner'],
@@ -294,6 +415,10 @@ export function createDrawTool(app: App): BuildTool {
   const finishBtn = h('button', { class: 'btn small primary', type: 'button', onclick: () => finish() }, 'Finish');
   const undoBtn = h('button', { class: 'btn small', type: 'button', title: 'Remove the last point (Backspace)', onclick: () => { tool.back!(); } }, 'Undo point');
   function syncBar() {
+    const s = shape.get();
+    diaField.el.hidden = s !== 'circle';
+    widthField.el.hidden = depthField.el.hidden = s !== 'rect';
+    lengthField.el.hidden = angleField.el.hidden = s !== 'outline';
     finishBtn.hidden = undoBtn.hidden = !multi();
     finishBtn.disabled = pts.length < 3;
     undoBtn.disabled = !pts.length;
@@ -306,7 +431,7 @@ export function createDrawTool(app: App): BuildTool {
     kind: 'draw',
     label: 'Draw',
     cursor: 'crosshair',
-    bar: h('div', { class: 'tool-controls' }, shapeSeg.el, modeSeg.el, heightField.el, radiusField.el, undoBtn, finishBtn),
+    bar: h('div', { class: 'tool-controls' }, shapeSeg.el, diaField.el, widthField.el, depthField.el, lengthField.el, angleField.el, modeSeg.el, heightField.el, radiusField.el, undoBtn, finishBtn),
     hint() {
       const s = shape.get();
       const m = mode.get();
@@ -319,27 +444,30 @@ export function createDrawTool(app: App): BuildTool {
         if (m === 'spin' && multi()) return `${where} to start half a side view, with the axis it turns about on its left. On the ground or a top face it stands up: the drawing's far edge becomes its top. Esc stops.`;
         return s === 'outline' ? `${where} to start an outline (${then}). Esc stops.`
           : s === 'curve' ? `${where} for the first point of a curve (${then}). Esc stops.`
-          : s === 'rect' ? `${where} for one corner of the rectangle. Esc stops.`
-          : `${where} for the middle of the circle. Esc stops.`;
+          : s === 'rect' ? (locked() ? `${where} to put the ${fmt(typed.w)} × ${fmt(typed.dep)} mm rectangle there by its corner. Esc stops.` : `${where} for one corner of the rectangle, or type its width and depth first. Esc stops.`)
+          : locked() ? `${where} to put the Ø${fmt(typed.d)} mm circle there. Esc stops.` : `${where} for the middle of the circle, or type its diameter first. Esc stops.`;
       }
-      if (!multi()) return `Click to finish the ${s === 'rect' ? 'rectangle' : 'circle'}; it will be ${then}. Esc starts again.`;
+      if (!multi()) return `Click to finish the ${s === 'rect' ? 'rectangle' : 'circle'}, or type its ${s === 'rect' ? 'width and depth (Tab between them)' : 'diameter'} and press Enter; it will be ${then}. Esc starts again.`;
       if (s === 'curve') {
         return pts.length < 3
           ? 'Click the next point: the curve passes smoothly through every one. Backspace undoes a point.'
           : `Click more points to shape the curve, or the first point to close it (Enter or double-click also close it). It will be ${then}.`;
       }
       return pts.length < 3
-        ? 'Click the next corner. Shift keeps to 15° steps, Alt turns off the grid. Backspace undoes a point.'
-        : `Click the next corner, or the first point to close (Enter or double-click also close it). It will be ${then}.`;
+        ? 'Click the next corner, or type the side\'s length (and Tab to its angle) and press Enter. Shift keeps to 15° steps, Alt turns off the grid. Backspace undoes a point.'
+        : `Click the next corner or type a length, or click the first point to close (Enter or double-click also close it). It will be ${then}.`;
     },
     move(e, hit) {
       if (!plane) {
         candidate = planeFor(hit);
         const q = onPlane(candidate, e);
         at = q ? snap(candidate, q, e) : null;
+        aim = at;
       } else {
         const q = onPlane(plane, e);
-        at = q ? snap(plane, q, e) : null;
+        const p = q ? snap(plane, q, e) : null;
+        if (p) aim = p;
+        at = constrain(p);
       }
       draw();
     },
@@ -349,7 +477,14 @@ export function createDrawTool(app: App): BuildTool {
         const q = onPlane(plane, e);
         if (!q) { plane = null; return; }
         pts = [snap(plane, q, e)];
-        at = pts[0].clone();
+        // its sizes all typed: one click puts it there
+        if (locked()) {
+          if (shape.get() === 'rect') aim = pts[0].clone().add(new Vector2(1, 1));
+          at = constrain(null);
+          finish();
+          return;
+        }
+        at = constrain(pts[0].clone());
         syncBar();
         draw();
         app.setStatus(tool.hint());
@@ -357,7 +492,8 @@ export function createDrawTool(app: App): BuildTool {
       }
       const q = onPlane(plane, e);
       if (!q) return;
-      const p = snap(plane, q, e);
+      const snapped = snap(plane, q, e);
+      const p = constrain(snapped) ?? snapped;
       if (!multi()) {
         at = p;
         if (p.distanceTo(pts[0]) < 1e-6) return;
@@ -371,6 +507,7 @@ export function createDrawTool(app: App): BuildTool {
         return;
       }
       pts.push(p);
+      clearTyped();
       syncBar();
       draw();
       app.setStatus(tool.hint());
@@ -378,7 +515,12 @@ export function createDrawTool(app: App): BuildTool {
     dblclick() {
       if (multi() && pts.length >= 3) finish();
     },
-    leave() { at = null; candidate = null; draw(); },
+    leave() {
+      // the drawing stays, held where the pointer last was, while a size is typed in the bar
+      if (plane) at = constrain(aim);
+      else { at = null; candidate = null; }
+      draw();
+    },
     back() {
       if (!pts.length) return false;
       if (multi()) pts.pop(); else pts = [];
@@ -389,6 +531,17 @@ export function createDrawTool(app: App): BuildTool {
       return true;
     },
     key(e) {
+      // typing a number goes to the size box for what is being drawn
+      if (/^[0-9.]$/.test(e.key)) {
+        const s = shape.get();
+        const f = s === 'circle' ? diaField : s === 'rect' ? widthField : s === 'outline' && pts.length ? lengthField : null;
+        if (f) {
+          f.input.focus();
+          f.input.value = e.key;
+          f.input.dispatchEvent(new Event('input'));
+          return true;
+        }
+      }
       if (e.key === 'Enter') { if (pts.length) finish(); return true; }
       if (e.key === 'Backspace' || e.key === 'Delete') { tool.back!(); return true; }
       return false;
