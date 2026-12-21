@@ -30,11 +30,11 @@ export interface Env {
   SESSION_SECRET?: string;
   /** Comma-separated origins of the website, e.g. https://pondbird.github.io */
   ALLOWED_ORIGINS?: string;
-  /** The model every request runs on. */
+  /** The model the free plan's requests run on. */
   MODEL?: string;
-  /** Each account's allowance per UTC day, in US dollars of API use. */
+  /** Each free account's allowance per UTC day, in US dollars of API use; 0 for none. */
   USER_DAILY_USD?: string;
-  /** Everyone together per UTC day, in US dollars. */
+  /** Free accounts together per UTC day, in US dollars. */
   DAILY_USD?: string;
   /** Requests per account per minute (one assistant reply is several requests). */
   PER_MINUTE?: string;
@@ -52,6 +52,20 @@ export interface Env {
   EMAIL_FROM?: string;
   /** Testing only: where to send emails instead of Resend's API. */
   EMAIL_API?: string;
+  /** Secret: the Stripe secret key that Kerf Pro is sold with. */
+  STRIPE_SECRET_KEY?: string;
+  /** Secret: the signing secret of the Stripe webhook that points at /stripe/webhook. */
+  STRIPE_WEBHOOK_SECRET?: string;
+  /** The Stripe price of Kerf Pro, like price_1Q...: a monthly price on a product. */
+  STRIPE_PRICE?: string;
+  /** "on" to have Stripe work out sales tax at checkout (Stripe Tax must be set up). */
+  STRIPE_TAX?: string;
+  /** Testing only: where to send Stripe requests instead of api.stripe.com. */
+  STRIPE_API?: string;
+  /** Each Kerf Pro account's assistant allowance per UTC day, in US dollars of API use. */
+  PRO_DAILY_USD?: string;
+  /** Comma-separated models a Kerf Pro account may choose; the first is the default. */
+  PRO_MODELS?: string;
 }
 
 export interface User {
@@ -64,4 +78,10 @@ export interface User {
   recovery_hash: string;
   blocked: number;
   daily_usd: number | null;
+  stripe_customer?: string | null;
+  stripe_subscription?: string | null;
+  plan_status?: string;
+  plan_until?: number | null;
+  plan_cancels?: number;
+  pro_grant?: number;
 }

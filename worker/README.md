@@ -1,14 +1,18 @@
 # Kerf's account server
 
 A small Cloudflare Worker with a D1 database. When it is set up, the Kerf website asks
-everyone to create an account (an email and a password) before the app opens, and each
-account gets a free daily allowance of the design assistant, billed to your Anthropic API
-key. Until it is set up, the website works as before: open to anyone, assistant on each
+everyone to create an account (an email and a password) before the app opens. Accounts are
+free; Kerf Pro, $20 a month through Stripe, adds the design assistant (billed to your
+Anthropic API key, up to $2 a day per member), every component and the designs gallery.
+Until the server is set up, the website works as before: open to anyone, assistant on each
 person's own key.
 
 What it holds, per account: the email, the name if one was given, a salted hash of the
-password, a hash of the recovery code, the account's designs, and how much of the assistant
-the account used each day. Passwords never reach it: the browser stretches the password
+password, a hash of the recovery code, the account's designs, how much of the assistant
+the account used each day, and for Kerf Pro the Stripe customer and subscription ids and
+when the plan renews (never card details: those stay with Stripe). Designs published to
+the gallery are stored with their picture, title, description and the name the author
+chose to show, plus who gave them a thumbs up and any reports. Passwords never reach it: the browser stretches the password
 (PBKDF2-SHA256, 600,000 rounds) and sends only the result.
 
 Designs are saved to the account as people work, so they open on any device signed in to
@@ -23,9 +27,15 @@ when they created the account.
 ## Costs
 
 - Cloudflare: the free plan covers it (100,000 requests and 5 million database reads a day).
-- Anthropic: what the assistant uses, up to the caps in `wrangler.toml`. With the defaults
-  each account can use $0.25 a day (about 15 to 25 replies on Claude Haiku 5.5) and
-  everyone together at most $3 a day, so at most about $90 a month.
+- Anthropic: what the assistant uses, up to the caps in `wrangler.toml`. Only Kerf Pro
+  members can use it (`USER_DAILY_USD = "0"` for free accounts), each up to
+  `PRO_DAILY_USD`, $2 a day. That is well over 100 replies on Claude Haiku 5.5; Sonnet uses
+  it about 20 times faster and Opus about 40 times. Most members use far less, but one who
+  used the whole $2 every day would cost $60 a month against the $20 they pay, so keep a
+  monthly spend limit on the Anthropic key (Claude Console, Limits) as a backstop.
+- Stripe: its card fee (in the US 2.9% + 30¢ a payment, more for cards from abroad), its
+  Billing fee for subscriptions (0.7%), and 0.5% more with Stripe Tax: roughly $1.05 of
+  each $20. Check stripe.com/pricing for your country.
 
 ## Set it up (about 15 minutes, once)
 
@@ -52,6 +62,52 @@ when they created the account.
    for an account.
 
 Changes to `worker/` redeploy the server by themselves after that.
+
+## Kerf Pro: take payments with Stripe
+
+Until this is done the app shows Kerf Pro as "not on sale yet", and only accounts you give
+Pro by hand (see Running it) can use the assistant and the gallery. Do it all in Stripe's
+**test mode** first (the toggle at the top of the Stripe dashboard), try a purchase with the
+card number 4242 4242 4242 4242, then repeat the steps in live mode.
+
+1. **A Stripe account.** Sign up at [dashboard.stripe.com](https://dashboard.stripe.com/register)
+   and fill in the business details Stripe asks for before it pays out.
+2. **The product.** In **Product catalog**, **Add product**: name it "Kerf Pro", choose
+   **Recurring**, **$20.00**, **Monthly**, and save. Open the price and copy its id, which
+   starts `price_`.
+3. **The secret key.** In **Developers**, **API keys**, reveal and copy the **Secret key**
+   (`sk_live_…`, or `sk_test_…` in test mode).
+4. **The webhook.** In **Developers**, **Webhooks**, **Add endpoint**: the URL is your
+   server's address with `/stripe/webhook` on the end, for example
+   `https://kerf-assistant.your-name.workers.dev/stripe/webhook`. Choose the events
+   `checkout.session.completed`, `customer.subscription.created`,
+   `customer.subscription.updated` and `customer.subscription.deleted`. Save it, then copy
+   its **Signing secret** (`whsec_…`).
+5. **The customer portal.** In **Settings**, **Billing**, **Customer portal**, allow
+   customers to update payment methods, see invoices and cancel (at the end of the billing
+   period), and save. Kerf's Manage subscription button opens this page.
+6. **GitHub.** In this repository's **Settings**, **Secrets and variables**, **Actions**:
+   - secrets `STRIPE_SECRET_KEY` (step 3) and `STRIPE_WEBHOOK_SECRET` (step 4)
+   - variable `KERF_STRIPE_PRICE` (the `price_…` id from step 2)
+   - optional variable `KERF_STRIPE_TAX` set to `on`, if you have turned on Stripe Tax
+     and want it to add sales tax or VAT at checkout. Selling to the public usually means
+     collecting tax somewhere; Stripe Tax does the sums, but registering where you owe it
+     is up to you. A merchant of record such as Paddle or Lemon Squeezy takes all of that
+     on for a larger fee, and would need a different integration.
+7. **Deploy.** Run **Deploy account server**. Its summary says whether Kerf Pro is on sale.
+
+Never paste these keys anywhere but GitHub's secrets page: the repository is public.
+
+The assistant also needs the `ANTHROPIC_API_KEY` secret from the setup above; without it,
+Pro members see "The assistant is not switched on yet" and everything else still works.
+
+How it fits together: Get Pro sends the person to a Stripe Checkout page and back to
+`/app/?pro=done`, where the app asks the server to confirm the payment with Stripe. The
+webhook keeps the plan up to date after that (renewals, failed payments, cancellations),
+and the server also checks with Stripe once an hour if a plan looks out of date, so a
+missed webhook corrects itself. A plan counts as Pro while Stripe calls the subscription
+`active`, `trialing` or `past_due` (Stripe retries a failed card for a while before it
+cancels). Deleting an account cancels its subscription straight away.
 
 ## Emails (optional): reset a forgotten password with a link
 
@@ -97,9 +153,35 @@ npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET dail
 npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET blocked = 1 WHERE email = 'someone@example.com'"
 ```
 
+Give an account Kerf Pro without paying (yourself, a tester), or take it back with `0`:
+
+```bash
+npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET pro_grant = 1 WHERE email = 'someone@example.com'"
+```
+
+See who is paying, and when each plan renews:
+
+```bash
+npx wrangler d1 execute kerf-assistant --remote --command "SELECT email, plan_status, datetime(plan_until / 1000, 'unixepoch') AS until, plan_cancels FROM users WHERE plan_status != '' OR pro_grant = 1"
+```
+
+Gallery reports, newest first, and how to hide a listing (it disappears from the gallery and
+its picture stops loading; its author still sees it, marked as taken down by Kerf), or show
+it again with `0`:
+
+```bash
+npx wrangler d1 execute kerf-assistant --remote --command "SELECT r.gallery_id, g.title, g.author, r.reason, datetime(r.created / 1000, 'unixepoch') AS reported FROM gallery_reports r JOIN gallery g ON g.id = r.gallery_id ORDER BY r.created DESC LIMIT 50"
+```
+
+```bash
+npx wrangler d1 execute kerf-assistant --remote --command "UPDATE gallery SET hidden = 1 WHERE id = 'g_…'"
+```
+
 To stop requiring accounts, delete the `KERF_SERVER_URL` variable and run **Deploy
-website** again. To stop the free assistant but keep accounts, delete the
-`ANTHROPIC_API_KEY` secret in Cloudflare (Workers & Pages, kerf-assistant, Settings).
+website** again. To switch the assistant off but keep accounts, delete the
+`ANTHROPIC_API_KEY` secret in Cloudflare (Workers & Pages, kerf-assistant, Settings). To
+stop selling Kerf Pro, delete the `KERF_STRIPE_PRICE` variable and run **Deploy account
+server**; cancel existing subscriptions in the Stripe dashboard.
 
 ## Developing
 
@@ -111,5 +193,5 @@ npx wrangler dev
 
 Put `ANTHROPIC_API_KEY=...` in `worker/.dev.vars` (ignored by git), and run the website
 with `VITE_KERF_SERVER=http://127.0.0.1:8787 npm run dev` from the repository root. The
-tests are in `tests/worker.test.ts` and `tests/account.test.ts`, run with the rest
+tests are in `tests/worker.test.ts`, `tests/account.test.ts` and `tests/pro.test.ts`, run with the rest
 (`npm test` at the root).

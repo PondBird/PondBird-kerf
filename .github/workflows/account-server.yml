@@ -75,12 +75,16 @@ jobs:
         env:
           # the sender of password reset emails, like: Kerf <no-reply@your-domain.com>
           EMAIL_FROM: ${{ vars.KERF_EMAIL_FROM }}
+          # the Stripe price of Kerf Pro, like price_1Q...
+          STRIPE_PRICE: ${{ vars.KERF_STRIPE_PRICE }}
+          # "on" to have Stripe work out sales tax at checkout
+          STRIPE_TAX: ${{ vars.KERF_STRIPE_TAX }}
         run: |
-          if [ -n "$EMAIL_FROM" ]; then
-            npx wrangler deploy --var "EMAIL_FROM:$EMAIL_FROM" | tee deploy.log
-          else
-            npx wrangler deploy | tee deploy.log
-          fi
+          args=()
+          if [ -n "$EMAIL_FROM" ]; then args+=(--var "EMAIL_FROM:$EMAIL_FROM"); fi
+          if [ -n "$STRIPE_PRICE" ]; then args+=(--var "STRIPE_PRICE:$STRIPE_PRICE"); fi
+          if [ -n "$STRIPE_TAX" ]; then args+=(--var "STRIPE_TAX:$STRIPE_TAX"); fi
+          npx wrangler deploy "${args[@]}" | tee deploy.log
 
       - name: Set the secrets
         if: steps.check.outputs.ready == 'true'
@@ -88,6 +92,8 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
         run: |
           have=$(npx wrangler secret list --format json 2>/dev/null || echo '[]')
           if ! printf '%s' "$have" | grep -q '"SESSION_SECRET"'; then
@@ -99,6 +105,12 @@ jobs:
           if [ -n "$RESEND_API_KEY" ]; then
             printf '%s' "$RESEND_API_KEY" | npx wrangler secret put RESEND_API_KEY
           fi
+          if [ -n "$STRIPE_SECRET_KEY" ]; then
+            printf '%s' "$STRIPE_SECRET_KEY" | npx wrangler secret put STRIPE_SECRET_KEY
+          fi
+          if [ -n "$STRIPE_WEBHOOK_SECRET" ]; then
+            printf '%s' "$STRIPE_WEBHOOK_SECRET" | npx wrangler secret put STRIPE_WEBHOOK_SECRET
+          fi
 
       - name: Summary
         if: steps.check.outputs.ready == 'true'
@@ -108,6 +120,9 @@ jobs:
           HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
           HAS_EMAIL_KEY: ${{ secrets.RESEND_API_KEY != '' }}
           EMAIL_FROM: ${{ vars.KERF_EMAIL_FROM }}
+          HAS_STRIPE_KEY: ${{ secrets.STRIPE_SECRET_KEY != '' }}
+          HAS_STRIPE_HOOK: ${{ secrets.STRIPE_WEBHOOK_SECRET != '' }}
+          STRIPE_PRICE: ${{ vars.KERF_STRIPE_PRICE }}
         run: |
           url=$(grep -o 'https://[A-Za-z0-9.-]*\.workers\.dev' deploy.log | head -1)
           {
@@ -122,7 +137,19 @@ jobs:
             fi
             if [ "$HAS_KEY" != "true" ]; then
               echo ""
-              echo "The free assistant is off until the **ANTHROPIC_API_KEY** secret is added and this workflow runs again. Accounts work without it."
+              echo "The assistant is off until the **ANTHROPIC_API_KEY** secret is added and this workflow runs again. Accounts work without it."
+            fi
+            echo ""
+            if [ "$HAS_STRIPE_KEY" = "true" ] && [ -n "$STRIPE_PRICE" ]; then
+              echo "Kerf Pro is on sale, at the Stripe price \`$STRIPE_PRICE\`."
+              if [ "$HAS_STRIPE_HOOK" != "true" ]; then
+                echo ""
+                echo "Add the **STRIPE_WEBHOOK_SECRET** secret too, from a Stripe webhook pointing at \`$url/stripe/webhook\` (worker/README.md, Kerf Pro), so cancellations and failed payments reach Kerf."
+              else
+                echo "Stripe's webhook should point at \`$url/stripe/webhook\`."
+              fi
+            else
+              echo "Kerf Pro is not on sale yet. To sell it, add the **STRIPE_SECRET_KEY** and **STRIPE_WEBHOOK_SECRET** secrets and the **KERF_STRIPE_PRICE** variable (worker/README.md, Kerf Pro), then run this workflow again."
             fi
             echo ""
             if [ "$HAS_EMAIL_KEY" = "true" ] && [ -n "$EMAIL_FROM" ]; then

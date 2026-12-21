@@ -467,6 +467,14 @@ function circle(d: number, n = 32): Vec2[] {
   return Array.from({ length: n }, (_, i) => [round((d / 2) * Math.cos((2 * Math.PI * i) / n)), round((d / 2) * Math.sin((2 * Math.PI * i) / n))] as Vec2);
 }
 
+/**
+ * Components every Kerf account has. On the website with accounts, the rest come with
+ * Kerf Pro (see src/ui/pro.ts, which lists these in words).
+ */
+export const FREE_COMPONENTS: ReadonlySet<string> = new Set([
+  'dc-motor-130', 'ball-bearing', 'socket-head-screw', 'hex-nut', 'washer', 'standoff', 'battery', 'led-5mm', 'push-button',
+]);
+
 export const COMPONENTS: ComponentDef[] = [
   {
     id: 'dc-motor-130',

@@ -6,7 +6,7 @@ import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
 import '@fontsource/ibm-plex-sans/600.css';
 import './home.css';
-import { ACCOUNTS, account } from '../account';
+import { ACCOUNTS, account, serverConfig } from '../account';
 import { openSignIn, resetTokenIn, safeNext } from './signin';
 
 if (ACCOUNTS) {
@@ -25,6 +25,14 @@ if (ACCOUNTS) {
     signInBtn.hidden = !!account();
     signInBtn.addEventListener('click', () => openSignIn({ view: 'signin', next: 'app/' }));
   }
+
+  // the API key section turns into Kerf Pro; say so until it is on sale
+  document.getElementById('key')?.setAttribute('aria-labelledby', 'pro-title');
+  void serverConfig().then((cfg) => {
+    if (cfg?.pro) return;
+    document.querySelectorAll<HTMLElement>('[data-pro-sale]').forEach((el) => { el.hidden = true; });
+    document.querySelectorAll<HTMLElement>('[data-pro-soon]').forEach((el) => { el.hidden = false; });
+  });
 
   // an emailed link to set a new password: #reset=… on the home page
   const resetToken = resetTokenIn(location.hash);

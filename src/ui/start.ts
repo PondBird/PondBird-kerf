@@ -4,6 +4,8 @@ import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
 import { openDesigns, whereSaved } from './designs-dialog';
 import { guideButtons } from './guide';
+import { ACCOUNTS, hasPro } from '../account';
+import { openGallery } from './gallery';
 
 /** The four ideas a new user needs, shared by the start screen and Help. */
 export function quickGuide(): HTMLElement {
@@ -52,6 +54,7 @@ export function openStart(app: App, opts: { firstVisit?: boolean } = {}) {
         mine,
         card('blank', 'Blank design', 'An empty workspace.', choose(() => app.newDesign(null)), 'blank'),
         TEMPLATES.map((t) => card(t.icon, t.name, t.summary, choose(() => app.newDesign(t.build())))),
+        ACCOUNTS ? card('gallery', hasPro() ? 'Designs gallery' : 'Designs gallery (Kerf Pro)', 'Open a copy of a design another Kerf Pro member published.', choose(() => openGallery(app)), 'gallery') : null,
         card('folder', 'Open a file', 'A design file saved from Kerf.', choose(() => app.open()))),
       h('section', { class: 'start-guide', 'aria-label': 'How Kerf works' },
         h('h3', {}, 'New to 3D design? Follow a guide'),

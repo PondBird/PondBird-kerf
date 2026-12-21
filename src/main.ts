@@ -28,6 +28,8 @@ import { BACKEND } from '@backend';
 import { ACCOUNTS, account, refresh } from './account';
 import { guardAccount, sendToSignIn } from './ui/account-screen';
 import { createAccountButton } from './ui/account-menu';
+import { createProButton, handleCheckoutReturn } from './ui/pro';
+import { openGallery, openPublish } from './ui/gallery';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
 import { ICONS } from './ui/icons';
@@ -63,6 +65,11 @@ async function start() {
   menuButton(fileBtn, () => [
     { label: 'New design or template…', action: () => openStart(app) },
     { label: 'My designs…', action: () => openDesigns(app) },
+    ...(ACCOUNTS ? [
+      'sep' as const,
+      { label: 'Designs gallery…', hint: 'Pro', action: () => openGallery(app) },
+      { label: 'Publish to the gallery…', hint: 'Pro', action: () => void openPublish(app) },
+    ] : []),
     'sep',
     { label: 'Open file…', hint: 'Ctrl+O', action: () => app.open() },
     { label: 'Save to file', hint: 'Ctrl+S', action: () => app.save() },
@@ -91,6 +98,9 @@ async function start() {
   const assistantToggle = h('button', { class: 'top-btn accent', type: 'button', 'aria-controls': 'assistant' }, svgIcon(ICONS.sparkle, 16), 'Assistant');
   const settingsBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Settings', title: BACKEND.settingsTitle }, svgIcon(ICONS.settings, 18));
   const helpBtn = h('button', { class: 'top-icon', type: 'button', 'aria-label': 'Help', title: 'Help (?)', onclick: () => openHelp(app) }, svgIcon(ICONS.help, 18));
+  const galleryBtn = ACCOUNTS
+    ? h('button', { class: 'top-btn gallery-btn', type: 'button', title: 'Designs gallery: what Kerf Pro members publish', onclick: () => openGallery(app) }, svgIcon(ICONS.gallery, 16), 'Gallery')
+    : null;
 
   const topbar = h('header', { class: 'topbar' },
     // inside Claude there is no home page to go back to
@@ -100,7 +110,8 @@ async function start() {
     h('div', { class: 'doc' }, docName, fileBtn, saveBadge),
     h('div', { class: 'top-history' }, undoBtn, redoBtn),
     h('nav', { class: 'mode-tabs', role: 'tablist', 'aria-label': 'Workspace' }, modeTabs),
-    h('div', { class: 'top-right' }, assistantToggle, helpBtn, settingsBtn, createAccountButton(() => showSettings())));
+    h('div', { class: 'top-right' }, galleryBtn, createProButton(), assistantToggle, helpBtn, settingsBtn,
+      createAccountButton(() => showSettings(), { openGallery: () => openGallery(app) })));
 
   // ---------------------------------------------------------------- panels
   const toolbar = createToolbar(app);
@@ -395,6 +406,10 @@ async function start() {
   // (Inside Claude the page address belongs to the viewer, so it is left alone.)
   const wanted = __ARTIFACT__ ? undefined : TEMPLATES.find((t) => t.id === new URLSearchParams(location.search).get('template'));
   if (wanted) history.replaceState(null, '', location.pathname + location.hash);
+  // back from Stripe Checkout
+  void handleCheckoutReturn();
+  // with Kerf accounts the assistant runs through Kerf's server: a key saved here before is not used
+  if (ACCOUNTS && app.settings.apiKey) app.saveSettings({ ...app.settings, apiKey: '' });
   void app.ready.then(async () => {
     if (wanted) {
       storage.set('kerf.seen', '1');

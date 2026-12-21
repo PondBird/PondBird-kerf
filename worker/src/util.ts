@@ -34,6 +34,10 @@ export function sameString(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export function hex(bytes: ArrayBuffer | Uint8Array): string {
+  return [...(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
 export function utcDay(now = Date.now()): string {
   return new Date(now).toISOString().slice(0, 10);
 }
@@ -83,11 +87,20 @@ export function num(v: string | undefined, fallback: number): number {
   return v !== undefined && v !== '' && Number.isFinite(n) ? n : fallback;
 }
 
+const PRO_MODELS = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'];
+
 export function limits(env: Env) {
+  const proModels = (env.PRO_MODELS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   return {
+    /** The free plan's model. */
     model: env.MODEL || 'claude-haiku-5-5',
-    userDaily: num(env.USER_DAILY_USD, 0.25),
+    /** Each free account a day; 0 means the assistant is for Kerf Pro only. */
+    userDaily: num(env.USER_DAILY_USD, 0),
+    /** Free accounts together a day. */
     daily: num(env.DAILY_USD, 3),
+    /** Each Kerf Pro account a day. */
+    proDaily: num(env.PRO_DAILY_USD, 2),
+    proModels: proModels.length ? proModels : PRO_MODELS,
     perMinute: num(env.PER_MINUTE, 40),
     maxTokens: num(env.MAX_TOKENS, 32000),
     signupsPerDay: num(env.SIGNUPS_PER_DAY, 5),

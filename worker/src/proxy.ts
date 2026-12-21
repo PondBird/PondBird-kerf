@@ -1,9 +1,12 @@
 /**
- * The Messages API, on this server's key, for signed-in accounts. Every request runs on
- * the configured model with a capped output length and no server tools, and is counted
- * against the account's daily allowance and everyone's daily cap.
+ * The Messages API, on this server's key, for signed-in accounts. Kerf Pro accounts choose
+ * among the allowed models and get the Pro daily allowance; free accounts run on the free
+ * model, within the free allowance (none by default) and the cap for all free accounts
+ * together. Output length is capped, server tools are refused, and every request is
+ * counted against the account's allowance.
  */
-import { addUsage, bump, daySpend, userSpend } from './db';
+import { isPro } from './billing';
+import { addUsage, bump, freeDaySpend, userSpend } from './db';
 import type { Env, ExecutionContext, User } from './types';
 import { apiError, limits, nextUtcMidnight } from './util';
 
@@ -28,15 +31,29 @@ export function costOf(model: string, u: Usage): number {
 
 const FIELDS = ['max_tokens', 'system', 'messages', 'tools', 'tool_choice', 'thinking', 'output_config', 'stream', 'cache_control', 'metadata', 'stop_sequences'];
 const MAX_BODY = 12 * 1024 * 1024;
+/** Beta features the website asks for, passed on in the anthropic-beta header; any other is dropped. */
+const BETAS = new Set(['server-side-fallback-2026-07-01', 'thinking-display-updates-2026-08-18']);
 
-/** The request as it goes upstream: our model, capped output, only plain fields and the page's own tools. */
-export function shapeRequest(input: Record<string, unknown>, env: Env): Record<string, unknown> | string {
+/** The anthropic-beta header to send on, keeping only the features Kerf uses. */
+export function betaHeader(v: string | null): string {
+  return (v ?? '').split(',').map((s) => s.trim()).filter((b) => BETAS.has(b)).join(',');
+}
+
+/**
+ * The request as it goes upstream: an allowed model, capped output, only plain fields and
+ * the page's own tools. Kerf Pro picks its model from PRO_MODELS; the free plan always
+ * runs on MODEL, at no more than high effort.
+ */
+export function shapeRequest(input: Record<string, unknown>, env: Env, pro = false): Record<string, unknown> | string {
   const lim = limits(env);
-  const out: Record<string, unknown> = { model: lim.model };
+  const asked = typeof input.model === 'string' ? input.model : '';
+  const out: Record<string, unknown> = { model: pro ? (lim.proModels.includes(asked) ? asked : lim.proModels[0]) : lim.model };
   for (const k of FIELDS) if (k in input) out[k] = input[k];
+  // a declined request retried on a fallback model, for Kerf Pro
+  if (pro && input.fallbacks === 'default') out.fallbacks = 'default';
   if (!Array.isArray(out.messages) || !out.messages.length) return 'messages must be a non-empty array.';
-  const asked = Number(input.max_tokens);
-  out.max_tokens = Math.max(1, Math.min(Number.isFinite(asked) ? asked : 4096, lim.maxTokens));
+  const tokens = Number(input.max_tokens);
+  out.max_tokens = Math.max(1, Math.min(Number.isFinite(tokens) ? tokens : 4096, lim.maxTokens));
   if (out.tools !== undefined) {
     if (!Array.isArray(out.tools)) return 'tools must be an array.';
     // server tools (web search, code execution, ...) cost extra and are not part of Kerf
@@ -45,8 +62,14 @@ export function shapeRequest(input: Record<string, unknown>, env: Env): Record<s
     }
   }
   const oc = out.output_config as { effort?: string } | undefined;
-  if (oc && typeof oc === 'object' && (oc.effort === 'xhigh' || oc.effort === 'max')) out.output_config = { ...oc, effort: 'high' };
+  if (!pro && oc && typeof oc === 'object' && (oc.effort === 'xhigh' || oc.effort === 'max')) out.output_config = { ...oc, effort: 'high' };
   return out;
+}
+
+/** The account's assistant allowance a day, in US dollars: its own if one was set by hand, else its plan's. */
+export function allowanceOf(user: User, env: Env): number {
+  const lim = limits(env);
+  return user.daily_usd ?? (isPro(user) ? lim.proDaily : lim.userDaily);
 }
 
 function readUsage(into: Usage, u: Partial<Usage> | undefined) {
@@ -59,15 +82,21 @@ function readUsage(into: Usage, u: Partial<Usage> | undefined) {
 
 export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContext, user: User, cors: Record<string, string>, search: string): Promise<Response> {
   const lim = limits(env);
-  if (!env.ANTHROPIC_API_KEY) return apiError(503, 'kerf_unavailable', 'The free assistant is not set up yet. Use your own API key in Settings for now.', cors);
+  if (!env.ANTHROPIC_API_KEY) return apiError(503, 'kerf_unavailable', 'The assistant is not switched on yet. Try again later.', cors);
 
-  const allowance = user.daily_usd ?? lim.userDaily;
+  const pro = isPro(user);
+  const allowance = allowanceOf(user, env);
+  if (allowance <= 0) {
+    return apiError(402, 'kerf_pro_required', 'The assistant comes with Kerf Pro. Get Kerf Pro from the account menu to use it.', cors);
+  }
   const resets = nextUtcMidnight();
   if (await userSpend(env.DB, user.id) >= allowance) {
-    return apiError(429, 'kerf_user_limit', 'You have used today\'s free assistant allowance. It resets at midnight UTC. To keep going now, add your own Anthropic API key in Settings.', { ...cors, 'x-kerf-resets': resets });
+    return apiError(429, 'kerf_user_limit', pro
+      ? 'You have used today\'s assistant allowance. It starts again at midnight UTC.'
+      : 'You have used today\'s free assistant allowance. It starts again at midnight UTC, or get Kerf Pro for a bigger one.', { ...cors, 'x-kerf-resets': resets });
   }
-  if (await daySpend(env.DB) >= lim.daily) {
-    return apiError(429, 'kerf_daily_limit', 'The free assistant has reached today\'s limit for everyone. It is back after midnight UTC. To keep going now, add your own Anthropic API key in Settings.', cors);
+  if (!pro && await freeDaySpend(env.DB) >= lim.daily) {
+    return apiError(429, 'kerf_daily_limit', 'The free assistant has reached today\'s limit for everyone. It is back after midnight UTC, and Kerf Pro has its own allowance.', cors);
   }
   if (await bump(env.DB, `m:${user.id}`, Math.floor(Date.now() / 60_000)) > lim.perMinute) {
     return apiError(429, 'kerf_slow_down', 'Too many requests in a minute. Wait a moment, then try again.', cors);
@@ -83,8 +112,9 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
   } catch {
     return apiError(400, 'invalid_request_error', 'The request is not valid JSON.', cors);
   }
-  const shaped = shapeRequest(input, env);
+  const shaped = shapeRequest(input, env, pro);
   if (typeof shaped === 'string') return apiError(400, 'invalid_request_error', shaped, cors);
+  const betas = betaHeader(req.headers.get('anthropic-beta'));
 
   const upstream = await fetch(`${env.UPSTREAM ?? 'https://api.anthropic.com'}/v1/messages${search}`, {
     method: 'POST',
@@ -92,6 +122,7 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
       'content-type': 'application/json',
       'anthropic-version': req.headers.get('anthropic-version') ?? '2023-06-01',
       'x-api-key': env.ANTHROPIC_API_KEY,
+      ...(betas ? { 'anthropic-beta': betas } : {}),
     },
     body: JSON.stringify(shaped),
     signal: req.signal,
@@ -103,14 +134,16 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
     if (v) headers.set(h, v);
   }
   headers.set('cache-control', 'no-store');
-  const model = String(shaped.model);
+  // the model that answered, which a fallback can change; priced as the one asked for if unknown
+  let model = String(shaped.model);
+  const served = (m: unknown) => { if (typeof m === 'string' && m in PRICES) model = m; };
   const usage: Usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   let recorded = false;
   const record = () => {
     if (recorded) return;
     recorded = true;
     if (usage.input_tokens + usage.output_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens === 0) return;
-    ctx.waitUntil(addUsage(env.DB, user.id, costOf(model, usage), usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens, usage.output_tokens)
+    ctx.waitUntil(addUsage(env.DB, user.id, costOf(model, usage), usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens, usage.output_tokens, !pro)
       .catch((e) => console.error('usage not recorded', e)));
   };
 
@@ -119,7 +152,8 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
   }
 
   if (!(upstream.headers.get('content-type') ?? '').includes('text/event-stream')) {
-    const data = (await upstream.json()) as { usage?: Usage };
+    const data = (await upstream.json()) as { usage?: Usage; model?: string };
+    served(data.model);
     readUsage(usage, data.usage);
     record();
     return new Response(JSON.stringify(data), { status: upstream.status, headers });
@@ -140,7 +174,10 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
       if (!data || !/message_start|message_delta/.test(data)) continue;
       try {
         const ev = JSON.parse(data.slice(5));
-        if (ev.type === 'message_start') readUsage(usage, ev.message?.usage);
+        if (ev.type === 'message_start') {
+          served(ev.message?.model);
+          readUsage(usage, ev.message?.usage);
+        }
         else if (ev.type === 'message_delta') readUsage(usage, ev.usage);
       } catch { /* not ours to judge */ }
     }
@@ -169,12 +206,14 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
   return new Response(body, { status: upstream.status, headers });
 }
 
-export function usageInfo(user: User, spent: number, everyone: number, env: Env) {
-  const lim = limits(env);
-  const allowance = user.daily_usd ?? lim.userDaily;
+/** Today's assistant use for the website: the share of the allowance used, and when it starts again. */
+export function usageInfo(user: User, spent: number, freeEveryone: number, env: Env) {
+  const allowance = allowanceOf(user, env);
   return {
     used: allowance > 0 ? Math.min(1, spent / allowance) : 1,
-    everyoneFull: everyone >= lim.daily,
+    /** False when the account has no allowance at all. */
+    included: allowance > 0,
+    everyoneFull: !isPro(user) && freeEveryone >= limits(env).daily,
     resetsAt: nextUtcMidnight(),
   };
 }

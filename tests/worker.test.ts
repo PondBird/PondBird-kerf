@@ -85,7 +85,10 @@ describe('account server: website only', () => {
 
   it('says whether the assistant is set up', async () => {
     const r = await call('/config');
-    expect(await r.json()).toEqual({ model: 'claude-haiku-5-5', assistant: true, email: false });
+    expect(await r.json()).toEqual({
+      model: 'claude-haiku-5-5', assistant: true, email: false,
+      pro: false, proDaily: 2, proModels: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'], freeDaily: 0.25,
+    });
   });
 });
 
@@ -228,7 +231,8 @@ describe('account server: the Messages API on the server key', () => {
     env.DB.raw.prepare('UPDATE users SET daily_usd = 1 WHERE id = ?').run(id);
     expect((await ask(token)).status).toBe(200);
     // everyone together
-    env.DB.raw.prepare('INSERT INTO usage (day, user_id, requests, usd) VALUES (?, ?, 1, 3)').run(day, 'someone-else');
+    // free accounts together (Kerf Pro use does not count towards this)
+    env.DB.raw.prepare('INSERT INTO usage (day, user_id, requests, usd, free_usd) VALUES (?, ?, 1, 3, 3)').run(day, 'someone-else');
     const other = await signIn('2');
     upstream = [];
     const all = await ask(other);
@@ -288,13 +292,15 @@ describe('account server: designs on the account', () => {
 
   it('remembers a deletion so other devices drop their copies, until a newer save', async () => {
     const a = await signIn();
-    await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 1000, data: 'j:{}' });
-    expect((await call('/designs/dabc123', { method: 'DELETE', headers: { ...authed(a), 'content-type': 'application/json' }, body: JSON.stringify({ updated: 3000 }) })).status).toBe(200);
-    expect(await list(a)).toEqual([{ id: 'dabc123', name: 'Bracket', bodies: 1, updated: 3000, deleted: true }]);
+    // recent times: the server's occasional clean-up forgets deletions older than 90 days
+    const t = Date.now() - 60_000;
+    await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: t + 1000, data: 'j:{}' });
+    expect((await call('/designs/dabc123', { method: 'DELETE', headers: { ...authed(a), 'content-type': 'application/json' }, body: JSON.stringify({ updated: t + 3000 }) })).status).toBe(200);
+    expect(await list(a)).toEqual([{ id: 'dabc123', name: 'Bracket', bodies: 1, updated: t + 3000, deleted: true }]);
     expect((await call('/designs/dabc123', { headers: authed(a) })).status).toBe(404);
     // a device that changed it before the deletion does not bring it back; one after does
-    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 2500, data: 'j:{}' })).status).toBe(409);
-    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: 4000, data: 'j:{}' })).status).toBe(200);
+    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: t + 2500, data: 'j:{}' })).status).toBe(409);
+    expect((await put(a, 'dabc123', { name: 'Bracket', bodies: 1, updated: t + 4000, data: 'j:{}' })).status).toBe(200);
     expect((await list(a))[0].deleted).toBe(false);
   });
 

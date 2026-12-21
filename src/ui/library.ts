@@ -1,12 +1,17 @@
 import type { App } from '../app';
+import { hasPro, onAccountChange } from '../account';
 import {
-  COMPONENTS, COMPONENT_CATEGORIES, componentOptions, insertComponent, type ComponentCategory, type ComponentDef,
+  COMPONENTS, COMPONENT_CATEGORIES, FREE_COMPONENTS, componentOptions, insertComponent, type ComponentCategory, type ComponentDef,
 } from '../core/components';
 import { createDoc, getNode } from '../core/doc';
 import { GeometryEngine } from '../core/kernel';
 import { SolidPreview } from '../viewport/preview';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
+import { openPro } from './pro';
+
+/** True when this account may add the component: free ones always, the rest with Kerf Pro. */
+export const componentOpen = (id: string) => FREE_COMPONENTS.has(id) || hasPro();
 
 const CATEGORY_ICON: Record<ComponentCategory, keyof typeof ICONS> = {
   Motors: 'motor', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
@@ -43,16 +48,21 @@ export function openLibrary(app: App) {
   }, svgIcon(ICONS.screw, 16), 'Mount on a face');
   const picture = h('div', { class: 'lib-preview' }, preview ? preview.canvas : h('span', { class: 'muted small' }, 'No preview in this browser'));
 
+  const getPro = h('button', {
+    class: 'btn primary', type: 'button', onclick: () => openPro({ kind: 'component', name: current.name }),
+  }, h('span', { class: 'pro-badge' }, 'Pro'), 'Get Kerf Pro to use it');
+  const offAccount = onAccountChange(() => { renderList(); renderDetail(); });
+
   const dlg = h('dialog', {
     class: 'dialog library', 'aria-labelledby': 'lib-title',
-    onclose: () => { preview?.dispose(); dlg.remove(); },
+    onclose: () => { offAccount(); preview?.dispose(); dlg.remove(); },
   },
     h('div', { class: 'dialog-head' },
       h('h2', { id: 'lib-title' }, 'Components'),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: close }, svgIcon(ICONS.close, 16))),
     h('p', { class: 'lib-intro' }, 'Motors, bearings, fasteners and boards at their real sizes, to design mounts and enclosures around. Each one is inserted as a group of ordinary parts you can edit.'),
     h('div', { class: 'lib-filter' }, search, chips),
-    h('div', { class: 'lib-body' }, list, h('div', { class: 'lib-side' }, picture, detail, h('div', { class: 'lib-actions' }, mountBtn, insertBtn))));
+    h('div', { class: 'lib-body' }, list, h('div', { class: 'lib-side' }, picture, detail, h('div', { class: 'lib-actions' }, getPro, mountBtn, insertBtn))));
 
   const matches = (c: ComponentDef) => {
     if (category !== 'All' && c.category !== category) return false;
@@ -77,7 +87,8 @@ export function openLibrary(app: App) {
       ondblclick: () => insert(),
     },
       h('span', { class: 'lib-icon' }, svgIcon(ICONS[CATEGORY_ICON[c.category]], 20)),
-      h('span', { class: 'lib-text' }, h('strong', {}, c.name), h('span', {}, c.summary)))));
+      h('span', { class: 'lib-text' }, h('strong', {}, c.name), h('span', {}, c.summary)),
+      componentOpen(c.id) ? null : h('span', { class: 'pro-badge', title: 'Comes with Kerf Pro' }, 'Pro'))));
     if (!shown.length) list.append(h('p', { class: 'lib-none' }, `Nothing matches "${query}". Try a size such as 608 or M4, or a kind of part such as motor.`));
   }
 
@@ -108,14 +119,18 @@ export function openLibrary(app: App) {
       }, o.values.map((v) => h('option', { value: v, selected: v === opts[o.key] }, v)));
       return h('div', { class: 'field' }, h('label', { for: id }, o.label), sel);
     });
+    const open = componentOpen(c.id);
     detail.replaceChildren(
       h('h3', {}, c.name),
       h('p', {}, c.summary),
       ...(fields.length ? [h('div', { class: 'lib-options' }, fields)] : []),
       h('p', { class: 'muted small' }, `Origin: ${c.origin}.`),
+      ...(open ? [] : [h('p', { class: 'lib-pro-note' }, h('span', { class: 'pro-badge' }, 'Pro'), 'This component comes with Kerf Pro, along with the assistant and the designs gallery.')]),
     );
     insertBtn.setAttribute('aria-label', `Insert ${c.name}`);
-    const mountable = !!c.mount;
+    getPro.hidden = open;
+    insertBtn.hidden = !open;
+    const mountable = !!c.mount && open;
     mountBtn.hidden = !mountable;
     mountBtn.setAttribute('aria-label', `Mount ${c.name} on a face`);
     insertBtn.classList.toggle('primary', !mountable);
@@ -141,12 +156,20 @@ export function openLibrary(app: App) {
   }
 
   function insert() {
+    if (!componentOpen(current.id)) {
+      void openPro({ kind: 'component', name: current.name });
+      return;
+    }
     const opts = options();
     close();
     app.addComponent(current.id, opts);
   }
 
   function mount() {
+    if (!componentOpen(current.id)) {
+      void openPro({ kind: 'component', name: current.name });
+      return;
+    }
     const opts = options();
     close();
     app.startMount(current.id, opts);

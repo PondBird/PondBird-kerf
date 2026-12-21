@@ -4,6 +4,8 @@ import { storage } from './storage';
 export interface Settings {
   apiKey: string;
   model: string;
+  /** The model a Kerf Pro account's assistant runs on (the website with accounts). */
+  proModel: string;
   effort: Effort;
   /** Used when Kerf runs inside Claude, in place of model and effort. */
   tier: ModelTier;
@@ -18,6 +20,7 @@ const KEY = 'kerf.settings';
 export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
   model: 'claude-opus-5-5',
+  proModel: 'claude-haiku-5-5',
   effort: 'medium',
   tier: 'default',
   snapMove: 1,

@@ -100,4 +100,6 @@ export const ICONS = {
   printer3d: '<path d="M4 21V4h16v17"/><path d="M4 8h16"/><path d="M10.5 8h3v2.5L12 12.5l-1.5-2z"/><path d="M8 21v-3.5h8V21"/><path d="M2.5 21h19"/>',
   learn: '<path d="M3 8.5L12 4l9 4.5-9 4.5z"/><path d="M7 10.5v5c1.5 1.4 3.2 2 5 2s3.5-.6 5-2v-5M21 8.5v6"/>',
   leaf: '<path d="M5 19c0-8 5-14 15-14 0 10-6 15-14 15"/><path d="M5 19c3-4 6-6.5 10-9"/>',
+  like: '<path d="M7 10v10H4.5A1.5 1.5 0 0 1 3 18.5v-7A1.5 1.5 0 0 1 4.5 10z"/><path d="M7 10l3.6-6.3a1.8 1.8 0 0 1 3.3 1.2L13.3 9h5.2a2 2 0 0 1 2 2.3l-1.2 7A2 2 0 0 1 17.3 20H7"/>',
+  gallery: '<rect x="3" y="4" width="8" height="7" rx="1"/><rect x="13" y="4" width="8" height="7" rx="1"/><rect x="3" y="13" width="8" height="7" rx="1"/><rect x="13" y="13" width="8" height="7" rx="1"/>',
 };

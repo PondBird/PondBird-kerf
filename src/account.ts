@@ -1,9 +1,11 @@
 /**
  * Kerf accounts on the website: an email and a password, held by Kerf's account server
  * (worker/). When the site is built with VITE_KERF_SERVER set, the app opens only for a
- * signed-in account, and that account can use the free assistant. Without it (local
- * development, or before the server is set up) the app opens for anyone. The Claude build
- * has no Kerf accounts: there the viewer's Claude account is used.
+ * signed-in account, and Kerf Pro (a monthly subscription) adds the assistant, every
+ * component and the designs gallery. Without it (local development, or before the server
+ * is set up) the app opens for anyone with everything unlocked, and the assistant runs on
+ * a person's own API key. The Claude build has no Kerf accounts: there the viewer's
+ * Claude account is used.
  *
  * The password never leaves the browser: it is stretched here (PBKDF2-SHA256, 600,000
  * rounds, salted with the email) and only the result is sent.
@@ -18,10 +20,25 @@ export const MIN_PASSWORD = 8;
 const PASSWORD_ROUNDS = 600_000;
 const TOKEN_KEY = 'kerf.session';
 const ACCOUNT_KEY = 'kerf.account';
+const PLAN_KEY = 'kerf.plan';
 
 export interface Account { name: string; email: string }
-/** The free assistant today: the share used (0 to 1), and when it starts again. */
-export interface Usage { used: number; everyoneFull: boolean; resetsAt: string }
+/** The assistant today: the share of the allowance used (0 to 1), and when it starts again. `included` is false with no allowance at all. */
+export interface Usage { used: number; included?: boolean; everyoneFull: boolean; resetsAt: string }
+/** The account's plan, as the server knows it. */
+export interface Plan {
+  pro: boolean;
+  /** Stripe's status of the subscription; '' if there never was one. */
+  status: string;
+  /** When the period paid for ends, ms since 1970: it renews then, or ends when `cancels`. */
+  until: number | null;
+  cancels: boolean;
+  /** Kerf Pro given at no charge. */
+  granted: boolean;
+  /** True when there is a subscription to manage in Stripe's customer portal. */
+  manage: boolean;
+}
+const FREE: Plan = { pro: false, status: '', until: null, cancels: false, granted: false, manage: false };
 
 export class AccountError extends Error {
   constructor(message: string, readonly code: string, readonly status = 0) {
@@ -41,15 +58,33 @@ let current: Account | null = (() => {
 let today: Usage | null = null;
 let assistantOn = false;
 let model = 'claude-haiku-5-5';
+// remembered, so a Pro account starts unlocked before the server answers, and offline
+let plan: Plan = (() => {
+  try {
+    const p = JSON.parse(storage.get(PLAN_KEY) ?? 'null');
+    return p && typeof p.pro === 'boolean' ? { ...FREE, ...p } : FREE;
+  } catch {
+    return FREE;
+  }
+})();
 const listeners = new Set<() => void>();
 
 export const sessionToken = () => token;
 export const account = () => (token ? current : null);
 export const usage = () => today;
-/** The model the free assistant runs on. */
+/** The model the free plan's assistant runs on. */
 export const sharedModel = () => model;
-/** True when the free assistant can take a message from this account. */
-export const sharedAssistant = () => ACCOUNTS && !!token && assistantOn;
+/** The account's plan; the free plan when signed out. */
+export const currentPlan = (): Plan => (token ? plan : FREE);
+/** True when Kerf Pro's features are open: a Pro account, or a build without Kerf accounts, where nothing is locked. */
+export const hasPro = () => !ACCOUNTS || (!!token && plan.pro);
+/**
+ * True when the assistant can take a message from this account through Kerf's server: the
+ * server has the assistant on, and the account has an allowance (Kerf Pro, or a free one).
+ */
+export const sharedAssistant = () => ACCOUNTS && !!token && assistantOn && (plan.pro || today?.included !== false);
+/** True when Kerf's server has the assistant switched on. */
+export const assistantAvailable = () => assistantOn;
 
 export function onAccountChange(fn: () => void): () => void {
   listeners.add(fn);
@@ -74,9 +109,16 @@ function forget() {
   token = '';
   current = null;
   today = null;
+  plan = FREE;
   storage.remove(TOKEN_KEY);
   storage.remove(ACCOUNT_KEY);
+  storage.remove(PLAN_KEY);
   changed();
+}
+
+function setPlan(p: Partial<Plan> | undefined) {
+  plan = { ...FREE, ...(p ?? {}) };
+  storage.set(PLAN_KEY, JSON.stringify(plan));
 }
 
 export const normalEmail = (email: string) => email.trim().toLowerCase();
@@ -94,6 +136,7 @@ export async function stretch(email: string, password: string, rounds = PASSWORD
 }
 
 async function api<T>(path: string, body?: object, auth = false, opts: { method?: string; keepalive?: boolean; ok?: number[] } = {}): Promise<T> {
+  if (!SERVER) throw new AccountError('This copy of Kerf has no account server.', 'kerf_no_server');
   let res: Response;
   try {
     res = await fetch(`${SERVER}${path}`, {
@@ -115,15 +158,27 @@ async function api<T>(path: string, body?: object, auth = false, opts: { method?
   return data as T;
 }
 
-/** A request to Kerf's server as the signed-in account (designs). `ok` lists statuses that are answers, not errors. */
-export function accountRequest<T>(method: 'GET' | 'PUT' | 'DELETE', path: string, body?: object, opts: { keepalive?: boolean; ok?: number[] } = {}): Promise<T> {
+/** A request to Kerf's server as the signed-in account (designs, the gallery). `ok` lists statuses that are answers, not errors. */
+export function accountRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: object, opts: { keepalive?: boolean; ok?: number[] } = {}): Promise<T> {
   return api<T>(path, body, true, { ...opts, method });
 }
 
-interface Config { model: string; assistant: boolean; email?: boolean }
+interface Config {
+  model: string;
+  assistant: boolean;
+  email?: boolean;
+  /** Kerf Pro is on sale. */
+  pro?: boolean;
+  /** Kerf Pro's assistant allowance a day, in US dollars. */
+  proDaily?: number;
+  /** The models a Kerf Pro account may choose; the first is the default. */
+  proModels?: string[];
+  /** A free account's assistant allowance a day, in US dollars; 0 for none. */
+  freeDaily?: number;
+}
 let config: Promise<Config | null> | null = null;
 
-/** What the server offers: the free assistant, and emails to reset a password. Asked once a visit. */
+/** What the server offers: the assistant, Kerf Pro, and emails to reset a password. Asked once a visit. */
 export function serverConfig(): Promise<Config | null> {
   if (!ACCOUNTS) return Promise.resolve(null);
   config ??= api<Config>('/config').catch(() => { config = null; return null; });
@@ -201,13 +256,14 @@ export async function refresh(): Promise<'ok' | 'signed-out' | 'offline'> {
   if (!ACCOUNTS || !token) return 'signed-out';
   try {
     const [me, cfg] = await Promise.all([
-      api<{ user: Account; usage: Usage; model: string }>('/me', undefined, true),
+      api<{ user: Account; usage: Usage; model: string; plan?: Plan }>('/me', undefined, true),
       api<Config>('/config'),
     ]);
     config = Promise.resolve(cfg);
     current = me.user;
     storage.set(ACCOUNT_KEY, JSON.stringify(me.user));
     today = me.usage;
+    setPlan(me.plan);
     model = cfg.model || model;
     assistantOn = cfg.assistant;
     changed();
@@ -216,4 +272,31 @@ export async function refresh(): Promise<'ok' | 'signed-out' | 'offline'> {
     if (e instanceof AccountError && e.code === 'kerf_signin') return 'signed-out';
     return token ? 'offline' : 'signed-out';
   }
+}
+
+/** The page Stripe sends people back to: this page, without its query. */
+const here = () => `${location.origin}${location.pathname}`;
+
+/** Opens Stripe Checkout for Kerf Pro, in this tab. Throws AccountError (kerf_billing_off when it is not on sale). */
+export async function startCheckout(): Promise<void> {
+  const r = await api<{ url: string }>('/billing/checkout', { return: here() }, true);
+  location.assign(r.url);
+}
+
+/** Opens Stripe's customer portal (card, invoices, cancelling), in this tab. */
+export async function openBillingPortal(): Promise<void> {
+  const r = await api<{ url: string }>('/billing/portal', { return: here() }, true);
+  location.assign(r.url);
+}
+
+/**
+ * Asks the server how the subscription stands, passing on the checkout just finished, if
+ * any, so Kerf Pro is on as soon as the person is back from paying.
+ */
+export async function syncPlan(checkoutSession = ''): Promise<Plan> {
+  const r = await api<{ plan: Plan }>('/billing/sync', checkoutSession ? { session: checkoutSession } : {}, true);
+  setPlan(r.plan);
+  changed();
+  void refresh();
+  return plan;
 }

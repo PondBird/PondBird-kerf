@@ -8,6 +8,7 @@
  * the website shows once only while there is no email service.
  */
 import { addReset, bump, clearCounter, createSession, createUser, deleteUser, endResets, endSessions, peek, resetUser, setPassword, touchUser, userByEmail } from './db';
+import { cancelForDeletion } from './billing';
 import { emailOn, resetEmail, sendEmail } from './email';
 import type { Env, ExecutionContext, User } from './types';
 import { allowedOrigins, apiError, json, limits, pbkdf2, randomToken, sameString, sha256 } from './util';
@@ -248,6 +249,13 @@ export async function deleteAccount(req: Request, env: Env, user: User, cors: He
   const b = await readBody(req);
   const refused = await confirmPassword(req, env, user, key(b.key), cors);
   if (refused) return refused;
+  try {
+    // a deleted account must not go on being charged
+    await cancelForDeletion(env, user);
+  } catch (e) {
+    console.error('subscription not cancelled', e);
+    return apiError(502, 'kerf_billing_error', 'Your Kerf Pro subscription could not be cancelled just now, so the account was not deleted. Try again in a moment.', cors);
+  }
   await deleteUser(env.DB, user.id);
   return json({ ok: true }, 200, cors);
 }

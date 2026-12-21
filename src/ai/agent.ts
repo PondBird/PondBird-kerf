@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { SERVER, forgetSession, refresh as refreshAccount, sessionToken, sharedAssistant, sharedModel } from '../account';
+import { ACCOUNTS, SERVER, forgetSession, hasPro, refresh as refreshAccount, sessionToken, sharedModel } from '../account';
 import { SYSTEM_PROMPT } from './prompt';
 import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
@@ -9,6 +9,8 @@ export { AssistantError, type AgentEvents, type Effort };
 export interface AISettings {
   apiKey: string;
   model: string;
+  /** The model for a Kerf Pro account, through Kerf's server. */
+  proModel?: string;
   effort: Effort;
 }
 
@@ -45,16 +47,17 @@ export class DesignAssistant implements AssistantBackend {
   }
 
   /**
-   * True when replies run on the free allowance of a Kerf account, through Kerf's server,
-   * rather than on the person's own API key. Their own key wins when they have one.
+   * True when replies run through Kerf's server on the account's allowance (Kerf Pro, or a
+   * free one), as they always do with Kerf accounts on; otherwise on the person's own key.
    */
   private shared(): boolean {
-    return !this.settings().apiKey && sharedAssistant();
+    return ACCOUNTS;
   }
 
   private getClient(): Anthropic {
     const { apiKey } = this.settings();
     const shared = this.shared();
+    if (shared && !sessionToken()) throw new AssistantError('Sign in to your Kerf account to use the assistant.', 'auth', 'kerf_signin');
     if (!apiKey && !shared) throw new AssistantError('Add your Anthropic API key in Settings to use the assistant.', 'auth');
     const id = shared ? `shared:${sessionToken()}` : apiKey;
     if (!this.client || this.clientKey !== id) {
@@ -71,8 +74,10 @@ export class DesignAssistant implements AssistantBackend {
 
   private params(): Anthropic.Beta.MessageCreateParamsStreaming | any {
     const shared = this.shared();
-    const model = shared ? sharedModel() : this.settings().model;
-    const effort = shared ? 'medium' : this.settings().effort;
+    const pro = shared && hasPro();
+    // Kerf Pro picks its model and effort; the free plan runs on the server's model
+    const model = shared ? (pro ? this.settings().proModel || 'claude-haiku-5-5' : sharedModel()) : this.settings().model;
+    const effort = shared && !pro ? 'medium' : this.settings().effort;
     const isHaiku = model.startsWith('claude-haiku');
     const p: Record<string, unknown> = {
       model,
@@ -85,7 +90,8 @@ export class DesignAssistant implements AssistantBackend {
       output_config: { effort },
       cache_control: { type: 'ephemeral' },
     };
-    if (!isHaiku && !shared) {
+    if (!isHaiku) {
+      // Kerf's server passes these on for Kerf Pro
       p.betas = ['server-side-fallback-2026-07-01', 'thinking-display-updates-2026-08-18'];
       // If a safety classifier declines, the API retries on a recommended fallback model.
       p.fallbacks = 'default';
@@ -206,7 +212,7 @@ function sharedError(err: InstanceType<typeof Anthropic.APIError>): AssistantErr
     forgetSession();
     return new AssistantError('Your Kerf sign-in has ended. Sign in again, then send your message again.', 'auth', type);
   }
-  if (type === 'kerf_user_limit' || type === 'kerf_daily_limit') return new AssistantError(message, 'usage', type);
+  if (type === 'kerf_user_limit' || type === 'kerf_daily_limit' || type === 'kerf_pro_required') return new AssistantError(message, 'usage', type);
   if (type === 'kerf_slow_down') return new AssistantError(message, 'rate', type);
   if (type === 'kerf_blocked' || type === 'kerf_unavailable') return new AssistantError(message, 'unavailable', type);
   if (type === 'request_too_large') return new AssistantError(message, 'other', type);
@@ -214,7 +220,7 @@ function sharedError(err: InstanceType<typeof Anthropic.APIError>): AssistantErr
   if (err instanceof Anthropic.InternalServerError || err.status === 529) {
     return new AssistantError('Claude is overloaded right now. Try again in a moment.', 'overloaded');
   }
-  if (err instanceof Anthropic.RateLimitError) return new AssistantError('The free assistant is busy. Wait a minute and try again.', 'rate');
+  if (err instanceof Anthropic.RateLimitError) return new AssistantError('The assistant is busy. Wait a minute and try again.', 'rate');
   return new AssistantError(message || err.message || 'Something went wrong talking to Claude.', 'other', type);
 }
 

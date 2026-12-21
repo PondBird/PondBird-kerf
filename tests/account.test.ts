@@ -9,7 +9,7 @@ let env: Env;
 let acct: typeof import('../src/account');
 
 beforeAll(async () => {
-  env = { DB: d1(), ANTHROPIC_API_KEY: 'sk-ant-x', SESSION_SECRET: 's', ALLOWED_ORIGINS: 'https://pondbird.github.io', MODEL: 'claude-haiku-5-5' };
+  env = { DB: d1(), ANTHROPIC_API_KEY: 'sk-ant-x', SESSION_SECRET: 's', ALLOWED_ORIGINS: 'https://pondbird.github.io', MODEL: 'claude-haiku-5-5', USER_DAILY_USD: '0.25' };
   vi.stubEnv('VITE_KERF_SERVER', `${SERVER}/`);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     expect(String(url).startsWith(SERVER)).toBe(true);

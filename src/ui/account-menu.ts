@@ -1,28 +1,31 @@
 /** The account button at the right of the top bar, on the website when accounts are on. */
-import { ACCOUNTS, account, onAccountChange, refresh, sharedAssistant, usage } from '../account';
+import { ACCOUNTS, account, currentPlan, onAccountChange, refresh, sharedAssistant, usage } from '../account';
 import { openChangePassword, openDeleteAccount, signOutAndLeave } from './account-screen';
 import { h, openMenuAt, type MenuItem } from './dom';
+import { openPro } from './pro';
 
-/** How much of today's free assistant is used, in words; null when there is nothing to say. */
+/** How much of today's assistant allowance is used, in words; null when there is nothing to say. */
 export function usageText(): string | null {
   const u = usage();
   if (!sharedAssistant() || !u) return null;
+  const which = currentPlan().pro ? 'assistant' : 'free assistant';
   const at = new Date(u.resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  if (u.used >= 1) return `Today's free assistant allowance is used up. It starts again at ${at}.`;
+  if (u.used >= 1) return `Today's ${which} allowance is used up. It starts again at ${at}.`;
   if (u.everyoneFull) return `The free assistant is busy for today. It starts again at ${at}.`;
-  if (u.used <= 0) return 'None of today\'s free assistant allowance used yet.';
+  if (u.used <= 0) return `None of today's ${which} allowance used yet.`;
   const pct = u.used < 0.01 ? 'Under 1%' : `${Math.round(u.used * 100)}%`;
-  return `${pct} of today's free assistant allowance used. It starts again at ${at}.`;
+  return `${pct} of today's ${which} allowance used. It starts again at ${at}.`;
 }
 
-export function createAccountButton(openSettings: () => void): HTMLElement | null {
+export function createAccountButton(openSettings: () => void, more: { openGallery?: () => void } = {}): HTMLElement | null {
   if (!ACCOUNTS) return null;
   const btn = h('button', { class: 'account-btn', type: 'button', 'aria-haspopup': 'menu' });
   const label = () => {
     const a = account();
     const who = a?.name || a?.email || '';
     btn.textContent = (who.trim()[0] ?? '?').toUpperCase();
-    btn.setAttribute('aria-label', a ? `Account: ${a.email}` : 'Account');
+    btn.classList.toggle('pro', currentPlan().pro);
+    btn.setAttribute('aria-label', a ? `Account: ${a.email}${currentPlan().pro ? ', Kerf Pro' : ''}` : 'Account');
     btn.title = a ? a.email : 'Account';
   };
   label();
@@ -35,7 +38,10 @@ export function createAccountButton(openSettings: () => void): HTMLElement | nul
     items.push({ heading: a?.email ?? 'Not signed in' });
     const used = usageText();
     if (used) items.push({ heading: used });
+    const pro = currentPlan().pro;
     items.push('sep',
+      { label: pro ? 'Kerf Pro…' : 'Get Kerf Pro…', hint: pro ? 'your plan' : undefined, action: () => void openPro() },
+      ...(more.openGallery ? [{ label: 'Designs gallery…', action: more.openGallery }] : []),
       { label: 'Assistant settings…', action: openSettings },
       { label: 'Change password…', action: openChangePassword },
       { label: 'Sign out', action: signOutAndLeave },

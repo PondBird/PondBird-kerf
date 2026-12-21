@@ -60,11 +60,18 @@ export async function endSession(db: D1Database, hash: string) {
   await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(hash).run();
 }
 
-/** Deletes the account, its designs, and signs it out everywhere. Usage rows keep only the opaque id, for today's totals. */
+/**
+ * Deletes the account, its designs and what it published, takes back its thumbs up, and
+ * signs it out everywhere. Usage rows keep only the opaque id, for today's totals.
+ */
 export async function deleteUser(db: D1Database, userId: string) {
   await db.batch([
     db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM designs WHERE user_id = ?').bind(userId),
+    db.prepare('UPDATE gallery SET likes = MAX(0, likes - 1) WHERE id IN (SELECT gallery_id FROM gallery_likes WHERE user_id = ?)').bind(userId),
+    db.prepare('DELETE FROM gallery_likes WHERE user_id = ? OR gallery_id IN (SELECT id FROM gallery WHERE user_id = ?)').bind(userId, userId),
+    db.prepare('DELETE FROM gallery_reports WHERE user_id = ? OR gallery_id IN (SELECT id FROM gallery WHERE user_id = ?)').bind(userId, userId),
+    db.prepare('DELETE FROM gallery WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId),
     db.prepare('DELETE FROM users WHERE id = ?').bind(userId),
   ]);
@@ -98,11 +105,18 @@ export async function daySpend(db: D1Database, day = utcDay()): Promise<number> 
   return r?.usd ?? 0;
 }
 
-export async function addUsage(db: D1Database, userId: string, usd: number, input: number, output: number, day = utcDay()) {
-  await db.prepare(`INSERT INTO usage (day, user_id, requests, usd, input_tokens, output_tokens) VALUES (?, ?, 1, ?, ?, ?)
+/** What free accounts used today, together. */
+export async function freeDaySpend(db: D1Database, day = utcDay()): Promise<number> {
+  const r = await db.prepare('SELECT COALESCE(SUM(free_usd), 0) AS usd FROM usage WHERE day = ?').bind(day).first<{ usd: number }>();
+  return r?.usd ?? 0;
+}
+
+export async function addUsage(db: D1Database, userId: string, usd: number, input: number, output: number, free = false, day = utcDay()) {
+  await db.prepare(`INSERT INTO usage (day, user_id, requests, usd, input_tokens, output_tokens, free_usd) VALUES (?, ?, 1, ?, ?, ?, ?)
     ON CONFLICT (day, user_id) DO UPDATE SET requests = requests + 1, usd = usd + excluded.usd,
-      input_tokens = input_tokens + excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens`)
-    .bind(day, userId, usd, input, output).run();
+      input_tokens = input_tokens + excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens,
+      free_usd = free_usd + excluded.free_usd`)
+    .bind(day, userId, usd, input, output, free ? usd : 0).run();
 }
 
 /** Adds one to a rate counter for this window; returns the count so far. */
@@ -125,7 +139,8 @@ export async function clearCounter(db: D1Database, key: string, window: number) 
 export async function tidy(db: D1Database, now = Date.now()) {
   await db.batch([
     // windows are minutes, quarter hours or days since 1970; every key kind is cleared after two days
-    db.prepare("DELETE FROM counters WHERE (key LIKE 'm:%' AND window < ?) OR (key LIKE 'f:%' AND window < ?) OR (key LIKE 's:%' AND window < ?) OR (key LIKE 'r:%' AND window < ?)")
+    db.prepare(`DELETE FROM counters WHERE ((key LIKE 'm:%' OR key LIKE 'b:%') AND window < ?) OR (key LIKE 'f:%' AND window < ?)
+      OR ((key LIKE 's:%' OR key LIKE 'g:%') AND window < ?) OR ((key LIKE 'r:%' OR key LIKE 'p:%') AND window < ?)`)
       .bind(Math.floor(now / 60_000) - 10, Math.floor(now / 900_000) - 4, Math.floor(now / 86_400_000) - 2, Math.floor(now / 3_600_000) - 48),
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now),
     db.prepare('DELETE FROM password_resets WHERE expires_at < ?').bind(now),
