@@ -1,12 +1,13 @@
 /**
  * The Messages API, on this server's key, for signed-in accounts. Kerf Pro accounts choose
- * among the allowed models and get the Pro daily allowance; free accounts run on the free
+ * among the allowed models and get the Pro allowances, a day and a month (from the start of
+ * their billing period); free accounts run on the free
  * model, within the free allowance (none by default) and the cap for all free accounts
  * together. Output length is capped, server tools are refused, and every request is
  * counted against the account's allowance.
  */
-import { isPro } from './billing';
-import { addUsage, bump, freeDaySpend, userSpend } from './db';
+import { allowanceMonth, isPro } from './billing';
+import { addUsage, bump, freeDaySpend, monthSpend, userSpend } from './db';
 import type { Env, ExecutionContext, User } from './types';
 import { apiError, limits, nextUtcMidnight } from './util';
 
@@ -72,6 +73,15 @@ export function allowanceOf(user: User, env: Env): number {
   return user.daily_usd ?? (isPro(user) ? lim.proDaily : lim.userDaily);
 }
 
+/** The account's assistant allowance a month, in US dollars, or 0 for no monthly cap: Kerf Pro accounts only. */
+export function monthlyAllowanceOf(user: User, env: Env): number {
+  if (user.monthly_usd != null) return Math.max(0, user.monthly_usd);
+  return isPro(user) ? limits(env).proMonthly : 0;
+}
+
+/** "January 20", for the day a monthly allowance starts again. */
+const dayText = (ms: number) => new Date(ms).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+
 function readUsage(into: Usage, u: Partial<Usage> | undefined) {
   if (!u) return;
   for (const k of Object.keys(into) as (keyof Usage)[]) {
@@ -88,6 +98,14 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
   const allowance = allowanceOf(user, env);
   if (allowance <= 0) {
     return apiError(402, 'kerf_pro_required', 'The assistant comes with Kerf Pro. Get Kerf Pro from the account menu to use it.', cors);
+  }
+  const monthly = monthlyAllowanceOf(user, env);
+  if (monthly > 0) {
+    const month = allowanceMonth(user);
+    if (await monthSpend(env.DB, user.id, month.from) >= monthly) {
+      return apiError(429, 'kerf_month_limit', `You have used this month's assistant allowance. It starts again on ${dayText(month.to)}.`,
+        { ...cors, 'x-kerf-resets': new Date(month.to).toISOString() });
+    }
   }
   const resets = nextUtcMidnight();
   if (await userSpend(env.DB, user.id) >= allowance) {
@@ -207,13 +225,16 @@ export async function proxyMessages(req: Request, env: Env, ctx: ExecutionContex
 }
 
 /** Today's assistant use for the website: the share of the allowance used, and when it starts again. */
-export function usageInfo(user: User, spent: number, freeEveryone: number, env: Env) {
+export function usageInfo(user: User, spent: number, freeEveryone: number, env: Env, monthSpent = 0) {
   const allowance = allowanceOf(user, env);
+  const monthly = monthlyAllowanceOf(user, env);
   return {
     used: allowance > 0 ? Math.min(1, spent / allowance) : 1,
     /** False when the account has no allowance at all. */
     included: allowance > 0,
     everyoneFull: !isPro(user) && freeEveryone >= limits(env).daily,
     resetsAt: nextUtcMidnight(),
+    /** The monthly allowance, for accounts that have one. */
+    month: monthly > 0 ? { used: Math.min(1, monthSpent / monthly), resetsAt: new Date(allowanceMonth(user).to).toISOString() } : null,
   };
 }

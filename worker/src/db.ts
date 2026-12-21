@@ -105,6 +105,16 @@ export async function daySpend(db: D1Database, day = utcDay()): Promise<number> 
   return r?.usd ?? 0;
 }
 
+/**
+ * What an account used on Kerf Pro since a moment, in US dollars, counted in whole UTC days
+ * (the day it starts on counts in full). Free-allowance use is left out.
+ */
+export async function monthSpend(db: D1Database, userId: string, from: number): Promise<number> {
+  const r = await db.prepare('SELECT COALESCE(SUM(usd - free_usd), 0) AS usd FROM usage WHERE user_id = ? AND day >= ?')
+    .bind(userId, utcDay(from)).first<{ usd: number }>();
+  return Math.max(0, r?.usd ?? 0);
+}
+
 /** What free accounts used today, together. */
 export async function freeDaySpend(db: D1Database, day = utcDay()): Promise<number> {
   const r = await db.prepare('SELECT COALESCE(SUM(free_usd), 0) AS usd FROM usage WHERE day = ?').bind(day).first<{ usd: number }>();

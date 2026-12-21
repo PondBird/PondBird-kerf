@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { d1 } from './d1';
 import worker from '../worker/src/index';
-import { verifySignature } from '../worker/src/billing';
-import type { Env } from '../worker/src/types';
+import { allowanceMonth, verifySignature } from '../worker/src/billing';
+import type { Env, User } from '../worker/src/types';
+import { addMonths } from '../worker/src/util';
 import { COMPONENTS, FREE_COMPONENTS } from '../src/core/components';
 
 const SITE = 'https://kerfcreate.com';
@@ -380,6 +381,75 @@ describe('Kerf Pro: the designs gallery', () => {
     expect((await json('/account/delete', 'POST', { key: adaPw }, ada.token)).status).toBe(200);
     expect(env.DB.raw.prepare('SELECT id, likes FROM gallery').all()).toEqual([{ id: b.id, likes: 0 }]);
     expect(env.DB.raw.prepare('SELECT COUNT(*) AS n FROM gallery_likes').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('Kerf Pro: the monthly allowance', () => {
+  const who = (o: Partial<User>) => o as User;
+  const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const spend = (id: string, ms: number, usd: number, free = 0) => env.DB.raw.prepare(`INSERT INTO usage (day, user_id, requests, usd, free_usd) VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT (day, user_id) DO UPDATE SET usd = usd + excluded.usd, free_usd = free_usd + excluded.free_usd`).run(dayOf(ms), id, usd, free);
+
+  it('counts over the billing period Stripe reports, carried on a month at a time if a renewal is late', () => {
+    const t = Date.UTC(2027, 0, 20, 14);
+    const paid = who({ stripe_subscription: 'sub_1', plan_status: 'active', plan_from: Date.UTC(2027, 0, 5), plan_until: Date.UTC(2027, 1, 5) });
+    expect(allowanceMonth(paid, t)).toEqual({ from: Date.UTC(2027, 0, 5), to: Date.UTC(2027, 1, 5) });
+    expect(allowanceMonth(paid, Date.UTC(2027, 1, 10))).toEqual({ from: Date.UTC(2027, 1, 5), to: Date.UTC(2027, 2, 5) });
+    // no start stored: the month before the end
+    expect(allowanceMonth({ ...paid, plan_from: null }, t)).toEqual({ from: Date.UTC(2027, 0, 5), to: Date.UTC(2027, 1, 5) });
+    // Pro given by hand, or after a subscription ended: the calendar month
+    const month = { from: Date.UTC(2027, 0, 1), to: Date.UTC(2027, 1, 1) };
+    expect(allowanceMonth(who({ pro_grant: 1 }), t)).toEqual(month);
+    expect(allowanceMonth({ ...paid, plan_status: 'canceled', pro_grant: 1 }, t)).toEqual(month);
+    // the 31st becomes the month's last day
+    expect(addMonths(Date.UTC(2027, 0, 31), 1)).toBe(Date.UTC(2027, 1, 28));
+    expect(addMonths(Date.UTC(2027, 2, 31), -1)).toBe(Date.UTC(2027, 1, 28));
+    expect(addMonths(Date.UTC(2027, 11, 15), 1)).toBe(Date.UTC(2028, 0, 15));
+  });
+
+  it('stops Pro at $15 in its billing period, counting only Pro use since the period began', async () => {
+    const { token, id } = await account();
+    const now = Math.floor(Date.now() / 1000);
+    const start = now - 10 * DAY;
+    const end = now + 20 * DAY;
+    stripe.subs.sub_m = sub('sub_m', id, 'active', { items: { data: [{ price: { id: 'price_pro' }, current_period_start: start, current_period_end: end }] } });
+    await hook({ type: 'customer.subscription.created', data: { object: { id: 'sub_m' } } });
+    expect((env.DB.raw.prepare('SELECT plan_from FROM users WHERE id = ?').get(id) as { plan_from: number }).plan_from).toBe(start * 1000);
+    // $2 on each of the last 7 days; before the period, and on a free allowance, does not count
+    const ms = now * 1000;
+    for (let d = 1; d <= 7; d++) spend(id, ms - d * 86_400_000, 2);
+    spend(id, ms - 12 * 86_400_000, 40);
+    spend(id, ms - 2 * 86_400_000, 5, 5);
+    let me = await (await get('/me', token)).json();
+    expect(me.usage.month.used).toBeCloseTo(14 / 15, 5);
+    expect(me.usage.month.resetsAt).toBe(new Date(end * 1000).toISOString());
+    const ok = await ask(token);
+    expect(ok.status).toBe(200);
+    await ok.text();
+    // one more dollar uses up the month, though not today
+    spend(id, ms - 3 * 86_400_000, 1);
+    const r = await ask(token);
+    expect(r.status).toBe(429);
+    expect(r.headers.get('x-kerf-resets')).toBe(new Date(end * 1000).toISOString());
+    const body = await r.json();
+    expect(body.error.type).toBe('kerf_month_limit');
+    expect(body.error.message).toMatch(/^You have used this month's assistant allowance\. It starts again on [A-Z][a-z]+ \d{1,2}\.$/);
+    me = await (await get('/me', token)).json();
+    expect(me.usage.month.used).toBe(1);
+    // set by hand for one account: a bigger allowance, or 0 for none
+    env.DB.raw.prepare('UPDATE users SET monthly_usd = 100 WHERE id = ?').run(id);
+    const more = await ask(token);
+    expect(more.status).toBe(200);
+    await more.text();
+    env.DB.raw.prepare('UPDATE users SET monthly_usd = 0 WHERE id = ?').run(id);
+    me = await (await get('/me', token)).json();
+    expect(me.usage.month).toBeNull();
+  });
+
+  it('leaves free accounts without a monthly figure, and says what Pro includes', async () => {
+    const { token } = await account();
+    expect((await (await get('/me', token)).json()).usage.month).toBeNull();
+    expect(await (await call('/config')).json()).toMatchObject({ proDaily: 2, proMonthly: 15 });
   });
 });
 

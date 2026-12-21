@@ -65,6 +65,8 @@ export interface Env {
   /** Each Kerf Pro account's assistant allowance per UTC day, in US dollars of API use. */
   PRO_DAILY_USD?: string;
   /** Comma-separated models a Kerf Pro account may choose; the first is the default. */
+  /** Kerf Pro's assistant allowance a month per account, in US dollars; 0 for no monthly cap. */
+  PRO_MONTHLY_USD?: string;
   PRO_MODELS?: string;
 }
 
@@ -82,6 +84,8 @@ export interface User {
   stripe_subscription?: string | null;
   plan_status?: string;
   plan_until?: number | null;
+  plan_from?: number | null;
   plan_cancels?: number;
   pro_grant?: number;
+  monthly_usd?: number | null;
 }

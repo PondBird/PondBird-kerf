@@ -3,7 +3,7 @@
 A small Cloudflare Worker with a D1 database. When it is set up, the Kerf website asks
 everyone to create an account (an email and a password) before the app opens. Accounts are
 free; Kerf Pro, $20 a month through Stripe, adds the design assistant (billed to your
-Anthropic API key, up to $2 a day per member), every component and the designs gallery.
+Anthropic API key, up to $2 a day and $15 a month per member), every component and the designs gallery.
 Until the server is set up, the website works as before: open to anyone, assistant on each
 person's own key.
 
@@ -29,10 +29,12 @@ when they created the account.
 - Cloudflare: the free plan covers it (100,000 requests and 5 million database reads a day).
 - Anthropic: what the assistant uses, up to the caps in `wrangler.toml`. Only Kerf Pro
   members can use it (`USER_DAILY_USD = "0"` for free accounts), each up to
-  `PRO_DAILY_USD`, $2 a day. That is well over 100 replies on Claude Haiku 5.5; Sonnet uses
-  it about 20 times faster and Opus about 40 times. Most members use far less, but one who
-  used the whole $2 every day would cost $60 a month against the $20 they pay, so keep a
-  monthly spend limit on the Anthropic key (Claude Console, Limits) as a backstop.
+  `PRO_DAILY_USD`, $2 a day, and `PRO_MONTHLY_USD`, $15 a month. That is well over 100
+  replies a day on Claude Haiku 5.5 and over 1,000 a month; Sonnet uses it about 20 times
+  faster and Opus about 40 times. The month runs from the day each member's subscription
+  renews (the calendar month for Pro given by hand), so no member can cost more than $15 a
+  month against the $20 they pay. Most use far less. Keep a monthly spend limit on the
+  Anthropic key too (Claude Console, Limits), as a backstop for everyone together.
 - Stripe: its card fee (in the US 2.9% + 30¢ a payment, more for cards from abroad), its
   Billing fee for subscriptions (0.7%), and 0.5% more with Stripe Tax: roughly $1.05 of
   each $20. Check stripe.com/pricing for your country.
@@ -151,6 +153,13 @@ npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET dail
 
 ```bash
 npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET blocked = 1 WHERE email = 'someone@example.com'"
+```
+
+Give one account a different monthly allowance, in US dollars (`0` for none, which suits
+your own account; `NULL` goes back to the plan's $15):
+
+```bash
+npx wrangler d1 execute kerf-assistant --remote --command "UPDATE users SET monthly_usd = 0 WHERE email = 'someone@example.com'"
 ```
 
 Give an account Kerf Pro without paying (yourself, a tester), or take it back with `0`:

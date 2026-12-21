@@ -212,7 +212,7 @@ function sharedError(err: InstanceType<typeof Anthropic.APIError>): AssistantErr
     forgetSession();
     return new AssistantError('Your Kerf sign-in has ended. Sign in again, then send your message again.', 'auth', type);
   }
-  if (type === 'kerf_user_limit' || type === 'kerf_daily_limit' || type === 'kerf_pro_required') return new AssistantError(message, 'usage', type);
+  if (type === 'kerf_user_limit' || type === 'kerf_month_limit' || type === 'kerf_daily_limit' || type === 'kerf_pro_required') return new AssistantError(message, 'usage', type);
   if (type === 'kerf_slow_down') return new AssistantError(message, 'rate', type);
   if (type === 'kerf_blocked' || type === 'kerf_unavailable') return new AssistantError(message, 'unavailable', type);
   if (type === 'request_too_large') return new AssistantError(message, 'other', type);

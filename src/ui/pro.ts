@@ -4,7 +4,7 @@
  * wherever a Pro feature is asked for (the assistant, a Pro component, the gallery).
  */
 import {
-  ACCOUNTS, AccountError, currentPlan, hasPro, onAccountChange, openBillingPortal, serverConfig, startCheckout, syncPlan,
+  ACCOUNTS, AccountError, currentPlan, hasPro, onAccountChange, openBillingPortal, serverConfig, startCheckout, syncPlan, usage,
 } from '../account';
 import { ICONS } from './icons';
 import { h, svgIcon, toast } from './dom';
@@ -29,12 +29,14 @@ const REASON: Record<ProReason['kind'], (r: ProReason) => string> = {
 const longDate = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 
 /** The three things Kerf Pro adds, as a list. */
-export function proFeatures(daily = 2): HTMLElement {
+export function proFeatures(daily = 2, monthly = 15): HTMLElement {
+  const usd = (n: number) => `$${n % 1 ? n.toFixed(2) : n}`;
+  const limit = monthly > 0 ? `Up to ${usd(daily)} of use a day and ${usd(monthly)} a month` : `Up to ${usd(daily)} of use a day`;
   const item = (icon: keyof typeof ICONS, title: string, text: string) =>
     h('li', {}, h('span', { class: 'pro-feature-icon' }, svgIcon(ICONS[icon], 18)), h('span', {}, h('strong', {}, title), h('span', {}, text)));
   return h('ul', { class: 'pro-features' },
     item('sparkle', 'The design assistant',
-      `Describe a part and Claude builds it, checks it and runs the stress test. Up to $${daily % 1 ? daily.toFixed(2) : daily} of use a day: well over 100 replies on Claude Haiku 5.5, fewer on Sonnet or Opus.`),
+      `Describe a part and Claude builds it, checks it and runs the stress test. ${limit}: well over 100 replies a day on Claude Haiku 5.5${monthly >= 10 ? ', and over 1,000 a month' : ''}; fewer on Sonnet or Opus.`),
     item('motor', 'Every component',
       'Gear motors, servos and steppers, Arduino and Raspberry Pi boards, sensors, couplings, T-slot frame and the conveyor belt. Free accounts have the basics: a small motor, bearings, screws, nuts, washers, standoffs, a battery, an LED and a button.'),
     item('designs', 'The designs gallery',
@@ -95,10 +97,16 @@ export async function openPro(reason?: ProReason): Promise<void> {
       else if (plan.until) status = `You have Kerf Pro. It renews on ${longDate(plan.until)}, at ${PRO_PRICE}.`;
       else status = 'You have Kerf Pro.';
       parts.push(h('p', { class: `pro-status${plan.status === 'past_due' ? ' warn' : ''}`, role: 'status' }, svgIcon(ICONS[plan.status === 'past_due' ? 'alert' : 'check'], 16), status));
+      const month = usage()?.month;
+      if (month) {
+        const on = new Date(month.resetsAt).toLocaleDateString(undefined, { day: 'numeric', month: 'long' });
+        const share = month.used >= 1 ? 'All' : month.used < 0.01 ? 'Under 1%' : `${Math.round(month.used * 100)}%`;
+        parts.push(h('p', { class: 'muted small pro-month' }, `${share} of this month's assistant allowance used. It starts again on ${on}.`));
+      }
     } else {
       parts.push(h('p', { class: 'pro-price' }, h('strong', {}, PRO_PRICE.split(' ')[0]), ` ${PRO_PRICE.split(' ').slice(1).join(' ')}. Cancel at any time.`));
     }
-    parts.push(proFeatures(cfg?.proDaily ?? 2));
+    parts.push(proFeatures(cfg?.proDaily ?? 2, cfg?.proMonthly ?? 15));
     const actions = h('div', { class: 'dialog-actions' });
     if (plan.pro) {
       if (plan.manage) {

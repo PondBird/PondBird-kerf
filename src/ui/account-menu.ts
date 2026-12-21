@@ -10,11 +10,18 @@ export function usageText(): string | null {
   if (!sharedAssistant() || !u) return null;
   const which = currentPlan().pro ? 'assistant' : 'free assistant';
   const at = new Date(u.resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const pct = (f: number) => (f < 0.01 ? 'Under 1%' : `${Math.round(f * 100)}%`);
+  const m = u.month;
+  if (m && m.used >= 1) {
+    const on = new Date(m.resetsAt).toLocaleDateString([], { month: 'long', day: 'numeric' });
+    return `This month's ${which} allowance is used up. It starts again on ${on}.`;
+  }
   if (u.used >= 1) return `Today's ${which} allowance is used up. It starts again at ${at}.`;
   if (u.everyoneFull) return `The free assistant is busy for today. It starts again at ${at}.`;
-  if (u.used <= 0) return `None of today's ${which} allowance used yet.`;
-  const pct = u.used < 0.01 ? 'Under 1%' : `${Math.round(u.used * 100)}%`;
-  return `${pct} of today's ${which} allowance used. It starts again at ${at}.`;
+  // the month's share matters once it is half gone
+  const month = m && m.used >= 0.5 ? ` ${pct(m.used)} of this month's allowance used.` : '';
+  if (u.used <= 0) return `None of today's ${which} allowance used yet.${month}`;
+  return `${pct(u.used)} of today's ${which} allowance used. It starts again at ${at}.${month}`;
 }
 
 export function createAccountButton(openSettings: () => void, more: { openGallery?: () => void } = {}): HTMLElement | null {

@@ -42,6 +42,17 @@ export function utcDay(now = Date.now()): string {
   return new Date(now).toISOString().slice(0, 10);
 }
 
+/** The same moment n months later (or earlier), in UTC; the 31st becomes the month's last day. */
+export function addMonths(ms: number, n: number): number {
+  const d = new Date(ms);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + n);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return d.getTime();
+}
+
 export function nextUtcMidnight(now = Date.now()): string {
   const d = new Date(now);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)).toISOString();
@@ -100,6 +111,8 @@ export function limits(env: Env) {
     daily: num(env.DAILY_USD, 3),
     /** Each Kerf Pro account a day. */
     proDaily: num(env.PRO_DAILY_USD, 2),
+    /** A Kerf Pro account a month (its billing period); 0 for no monthly cap. */
+    proMonthly: num(env.PRO_MONTHLY_USD, 15),
     proModels: proModels.length ? proModels : PRO_MODELS,
     perMinute: num(env.PER_MINUTE, 40),
     maxTokens: num(env.MAX_TOKENS, 32000),

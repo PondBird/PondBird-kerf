@@ -17,6 +17,9 @@ migrations_dir = "migrations"
 ALLOWED_ORIGINS = "https://kerfcreate.com,https://www.kerfcreate.com,https://pondbird.github.io,http://localhost:5173,http://localhost:4173"
 # Kerf Pro: each account's assistant allowance per UTC day, in US dollars of API use
 PRO_DAILY_USD = "2"
+# Kerf Pro: the most each account can use in a month (its billing period, from the day it
+# pays), in US dollars; "0" for no monthly cap. Keeps every member below the $20 they pay.
+PRO_MONTHLY_USD = "15"
 # the models a Kerf Pro account can choose in Settings; the first is the default
 PRO_MODELS = "claude-haiku-5-5,claude-sonnet-5-5,claude-opus-5-5"
 # Free accounts: the assistant is for Kerf Pro, so they get none. Set an allowance here

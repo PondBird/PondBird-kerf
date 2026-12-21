@@ -87,7 +87,7 @@ describe('account server: website only', () => {
     const r = await call('/config');
     expect(await r.json()).toEqual({
       model: 'claude-haiku-5-5', assistant: true, email: false,
-      pro: false, proDaily: 2, proModels: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'], freeDaily: 0.25,
+      pro: false, proDaily: 2, proMonthly: 15, proModels: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'], freeDaily: 0.25,
     });
   });
 });

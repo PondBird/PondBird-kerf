@@ -6,7 +6,7 @@
  * take them. The Stripe customer portal is where people change their card or cancel.
  */
 import type { Env, User } from './types';
-import { allowedOrigins, apiError, hex, json, sameString } from './util';
+import { addMonths, allowedOrigins, apiError, hex, json, sameString } from './util';
 
 type Headers = Record<string, string>;
 
@@ -21,7 +21,7 @@ export function isPro(user: Pick<User, 'plan_status' | 'pro_grant'>): boolean {
 }
 
 /** True when the account pays for Kerf Pro through Stripe. */
-const paying = (user: Pick<User, 'plan_status'>) => ON.has(user.plan_status ?? '');
+export const paying = (user: Pick<User, 'plan_status'>) => ON.has(user.plan_status ?? '');
 
 /** What the website shows about the account's plan. */
 export function planInfo(user: User) {
@@ -70,9 +70,10 @@ interface Subscription {
   status: string;
   cancel_at_period_end?: boolean;
   cancel_at?: number | null;
+  current_period_start?: number;
   current_period_end?: number;
   metadata?: Record<string, string>;
-  items?: { data?: { current_period_end?: number; price?: { id?: string } }[] };
+  items?: { data?: { current_period_start?: number; current_period_end?: number; price?: { id?: string } }[] };
 }
 
 /**
@@ -95,8 +96,9 @@ export async function syncSubscription(env: Env, subscriptionId: string, userHin
   // news of an old, ended subscription does not replace a live one
   if (user.stripe_subscription && user.stripe_subscription !== sub.id && paying(user) && !ON.has(sub.status)) return user.id;
   const end = sub.current_period_end ?? sub.items?.data?.[0]?.current_period_end ?? null;
-  await env.DB.prepare('UPDATE users SET stripe_customer = ?, stripe_subscription = ?, plan_status = ?, plan_until = ?, plan_cancels = ? WHERE id = ?')
-    .bind(customer || user.stripe_customer || null, sub.id, sub.status, end ? end * 1000 : null, sub.cancel_at_period_end || sub.cancel_at ? 1 : 0, user.id).run();
+  const start = sub.current_period_start ?? sub.items?.data?.[0]?.current_period_start ?? null;
+  await env.DB.prepare('UPDATE users SET stripe_customer = ?, stripe_subscription = ?, plan_status = ?, plan_from = ?, plan_until = ?, plan_cancels = ? WHERE id = ?')
+    .bind(customer || user.stripe_customer || null, sub.id, sub.status, start ? start * 1000 : null, end ? end * 1000 : null, sub.cancel_at_period_end || sub.cancel_at ? 1 : 0, user.id).run();
   return user.id;
 }
 
@@ -248,6 +250,25 @@ export async function syncPlan(req: Request, env: Env, user: User, cors: Headers
 }
 
 /** True when the stored period has ended, so Stripe may know of a renewal or an end that was missed. */
+/**
+ * The month a Kerf Pro account's monthly allowance counts over: for a subscription, the
+ * period Stripe last reported, carried on a month at a time if news of a renewal is late;
+ * for Pro given by hand, the calendar month in UTC.
+ */
+export function allowanceMonth(user: User, now = Date.now()): { from: number; to: number } {
+  if (user.stripe_subscription && user.plan_until && paying(user)) {
+    let to = user.plan_until;
+    let from = user.plan_from && user.plan_from < to ? user.plan_from : addMonths(to, -1);
+    for (let i = 0; to <= now && i < 36; i++) {
+      from = to;
+      to = addMonths(to, 1);
+    }
+    if (from <= now && now < to) return { from, to };
+  }
+  const d = new Date(now);
+  return { from: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), to: Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) };
+}
+
 export const planStale = (user: User, now = Date.now()) => !!(user.stripe_subscription && user.plan_until && user.plan_until < now && paying(user));
 
 /** Ends the account's subscription at once, when the account is deleted. */

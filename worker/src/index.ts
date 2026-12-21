@@ -6,12 +6,12 @@
  * Setup: worker/README.md.
  */
 import { changePassword, checkReset, deleteAccount, forgotPassword, publicUser, recover, resetPassword, signIn, signUp } from './account';
-import { billingOn, openPortal, planInfo, planStale, refreshPlan, startCheckout, stripeWebhook, syncPlan } from './billing';
+import { allowanceMonth, billingOn, openPortal, planInfo, planStale, refreshPlan, startCheckout, stripeWebhook, syncPlan } from './billing';
 import { deleteDesign, getDesign, listDesigns, putDesign, validDesignId } from './designs';
 import { emailOn } from './email';
-import { bump, endSession, freeDaySpend, sessionUser, tidy, touchUser, userSpend } from './db';
+import { bump, endSession, freeDaySpend, monthSpend, sessionUser, tidy, touchUser, userSpend } from './db';
 import { getListing, getPublishedDesign, getThumb, like, listGallery, publish, report, unpublish, validGalleryId } from './gallery';
-import { proxyMessages, usageInfo } from './proxy';
+import { monthlyAllowanceOf, proxyMessages, usageInfo } from './proxy';
 import type { Env, ExecutionContext } from './types';
 import { apiError, corsHeaders, json, limits, originAllowed } from './util';
 
@@ -46,7 +46,7 @@ export default {
       return json({
         model: lim.model, assistant: !!env.ANTHROPIC_API_KEY, email: emailOn(env),
         // Kerf Pro: on sale, its daily assistant allowance, and the models it may choose
-        pro: billingOn(env), proDaily: lim.proDaily, proModels: lim.proModels, freeDaily: lim.userDaily,
+        pro: billingOn(env), proDaily: lim.proDaily, proMonthly: lim.proMonthly, proModels: lim.proModels, freeDaily: lim.userDaily,
       }, 200, cors);
     }
     if (req.method === 'POST' && path === '/auth/signup') return signUp(req, env, cors);
@@ -69,10 +69,11 @@ export default {
       if (planStale(user) && await bump(env.DB, `p:${user.id}`, Math.floor(Date.now() / 3_600_000)) === 1) {
         user = await refreshPlan(env, user).catch(() => user);
       }
-      const [spent, everyone] = await Promise.all([userSpend(env.DB, user.id), freeDaySpend(env.DB)]);
+      const [spent, everyone, month] = await Promise.all([userSpend(env.DB, user.id), freeDaySpend(env.DB),
+        monthlyAllowanceOf(user, env) > 0 ? monthSpend(env.DB, user.id, allowanceMonth(user).from) : 0]);
       return json({
         user: publicUser(user),
-        usage: usageInfo(user, spent, everyone, env),
+        usage: usageInfo(user, spent, everyone, env, month),
         model: limits(env).model,
         plan: planInfo(user),
       }, 200, { ...cors, 'cache-control': 'no-store' });

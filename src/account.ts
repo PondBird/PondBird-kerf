@@ -24,7 +24,11 @@ const PLAN_KEY = 'kerf.plan';
 
 export interface Account { name: string; email: string }
 /** The assistant today: the share of the allowance used (0 to 1), and when it starts again. `included` is false with no allowance at all. */
-export interface Usage { used: number; included?: boolean; everyoneFull: boolean; resetsAt: string }
+export interface Usage {
+  used: number; included?: boolean; everyoneFull: boolean; resetsAt: string;
+  /** Kerf Pro's monthly allowance: the share used, and when it starts again. */
+  month?: { used: number; resetsAt: string } | null;
+}
 /** The account's plan, as the server knows it. */
 export interface Plan {
   pro: boolean;
@@ -171,6 +175,8 @@ interface Config {
   pro?: boolean;
   /** Kerf Pro's assistant allowance a day, in US dollars. */
   proDaily?: number;
+  /** Kerf Pro's assistant allowance a month, in US dollars; 0 for no monthly cap. */
+  proMonthly?: number;
   /** The models a Kerf Pro account may choose; the first is the default. */
   proModels?: string[];
   /** A free account's assistant allowance a day, in US dollars; 0 for none. */
