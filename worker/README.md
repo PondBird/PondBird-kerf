@@ -29,11 +29,13 @@ when they created the account.
 - Cloudflare: the free plan covers it (100,000 requests and 5 million database reads a day).
 - Anthropic: what the assistant uses, up to the caps in `wrangler.toml`. Only Kerf Pro
   members can use it (`USER_DAILY_USD = "0"` for free accounts), each up to
-  `PRO_DAILY_USD`, $2 a day, and `PRO_MONTHLY_USD`, $15 a month. That is well over 100
-  replies a day on Claude Haiku 5.5 and over 1,000 a month; Sonnet uses it about 20 times
-  faster and Opus about 40 times. The month runs from the day each member's subscription
-  renews (the calendar month for Pro given by hand), so no member can cost more than $15 a
-  month against the $20 they pay. Most use far less. Keep a monthly spend limit on the
+  `PRO_DAILY_USD`, $2 a day, and `PRO_MONTHLY_USD`, $15 a month. Pro runs on Claude Sonnet
+  5.5 by default (the first of `PRO_MODELS`), at about 20 to 40 cents a reply: 5 to 10
+  replies a day and 40 to 75 a month. Haiku 5.5 costs about a twentieth as much (well over
+  1,000 replies a month) and Opus 5.5 about twice as much. The month runs from the day
+  each member's subscription renews (the calendar month for Pro given by hand), so no
+  member can cost more than $15 a month against the $20 they pay. On Sonnet, a member who
+  uses the assistant most days will reach the $15. Keep a monthly spend limit on the
   Anthropic key too (Claude Console, Limits), as a backstop for everyone together.
 - Stripe: its card fee (in the US 2.9% + 30¢ a payment, more for cards from abroad), its
   Billing fee for subscriptions (0.7%), and 0.5% more with Stripe Tax: roughly $1.05 of

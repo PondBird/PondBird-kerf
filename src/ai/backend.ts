@@ -28,15 +28,15 @@ export function createBackend(ctx: ToolContext, settings: () => Settings): Assis
   return new DesignAssistant(ctx, settings);
 }
 
-/** What a Kerf Pro account can choose, and how fast each uses the daily allowance. */
+/** What a Kerf Pro account can choose, and how fast each uses the allowance. */
 const PRO_MODEL_NOTES: Record<string, string> = {
-  'claude-haiku-5-5': 'the most replies a day (default)',
-  'claude-sonnet-5-5': 'more careful; uses the daily allowance about 20 times faster',
-  'claude-opus-5-5': 'the most capable; uses the daily allowance about 40 times faster',
+  'claude-haiku-5-5': 'fastest; about 20 times as many replies, for small edits and questions',
+  'claude-sonnet-5-5': 'careful and capable (default)',
+  'claude-opus-5-5': 'the most capable; uses the allowance about twice as fast',
 };
 
 /** The model a Kerf Pro account's replies run on. */
-export const proModelOf = (s: Settings) => (s.proModel in PRO_MODEL_NOTES ? s.proModel : 'claude-haiku-5-5');
+export const proModelOf = (s: Settings) => (s.proModel in PRO_MODEL_NOTES ? s.proModel : 'claude-sonnet-5-5');
 
 export const BACKEND = {
   settingsTitle: ACCOUNTS ? 'Settings' : 'Settings and API key',

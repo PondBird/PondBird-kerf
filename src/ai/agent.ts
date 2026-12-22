@@ -76,7 +76,7 @@ export class DesignAssistant implements AssistantBackend {
     const shared = this.shared();
     const pro = shared && hasPro();
     // Kerf Pro picks its model and effort; the free plan runs on the server's model
-    const model = shared ? (pro ? this.settings().proModel || 'claude-haiku-5-5' : sharedModel()) : this.settings().model;
+    const model = shared ? (pro ? this.settings().proModel || 'claude-sonnet-5-5' : sharedModel()) : this.settings().model;
     const effort = shared && !pro ? 'medium' : this.settings().effort;
     const isHaiku = model.startsWith('claude-haiku');
     const p: Record<string, unknown> = {

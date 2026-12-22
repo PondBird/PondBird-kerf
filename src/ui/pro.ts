@@ -28,15 +28,23 @@ const REASON: Record<ProReason['kind'], (r: ProReason) => string> = {
 
 const longDate = (ms: number) => new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 
+/** Typical replies an allowance buys on Sonnet 5.5, at about 20 to 40 cents a reply, e.g. "40 to 75". */
+export function sonnetReplies(usd: number): string {
+  const nice = (n: number) => (n < 20 ? Math.max(1, Math.round(n)) : Math.round(n / 5) * 5);
+  return `${nice(usd / 0.4)} to ${nice(usd / 0.2)}`;
+}
+
 /** The three things Kerf Pro adds, as a list. */
 export function proFeatures(daily = 2, monthly = 15): HTMLElement {
   const usd = (n: number) => `$${n % 1 ? n.toFixed(2) : n}`;
-  const limit = monthly > 0 ? `Up to ${usd(daily)} of use a day and ${usd(monthly)} a month` : `Up to ${usd(daily)} of use a day`;
+  const limit = monthly > 0
+    ? `Up to ${usd(daily)} of use a day and ${usd(monthly)} a month: about ${sonnetReplies(monthly)} replies a month on Claude Sonnet 5.5, at most ${sonnetReplies(daily)} in a day`
+    : `Up to ${usd(daily)} of use a day: about ${sonnetReplies(daily)} replies a day on Claude Sonnet 5.5`;
   const item = (icon: keyof typeof ICONS, title: string, text: string) =>
     h('li', {}, h('span', { class: 'pro-feature-icon' }, svgIcon(ICONS[icon], 18)), h('span', {}, h('strong', {}, title), h('span', {}, text)));
   return h('ul', { class: 'pro-features' },
     item('sparkle', 'The design assistant',
-      `Describe a part and Claude builds it, checks it and runs the stress test. ${limit}: well over 100 replies a day on Claude Haiku 5.5${monthly >= 10 ? ', and over 1,000 a month' : ''}; fewer on Sonnet or Opus.`),
+      `Describe a part and Claude builds it, checks it and runs the stress test. ${limit}. Haiku 5.5 gives about 20 times as many, for small edits and questions; Opus 5.5 about half as many.`),
     item('motor', 'Every component',
       'Gear motors, servos and steppers, Arduino and Raspberry Pi boards, sensors, couplings, T-slot frame and the conveyor belt. Free accounts have the basics: a small motor, bearings, screws, nuts, washers, standoffs, a battery, an LED and a button.'),
     item('designs', 'The designs gallery',

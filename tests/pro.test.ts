@@ -249,8 +249,11 @@ describe('Kerf Pro: the assistant', () => {
     expect(sonnet.status).toBe(200);
     await sonnet.text();
     expect(anthropic.at(-1)!.body.model).toBe('claude-sonnet-5-5');
-    await (await ask(token, { model: 'claude-mystery-9' })).text();
+    await (await ask(token, { model: 'claude-haiku-5-5' })).text();
     expect(anthropic.at(-1)!.body.model).toBe('claude-haiku-5-5');
+    // a model Pro cannot choose runs on the default, Sonnet 5.5
+    await (await ask(token, { model: 'claude-mystery-9' })).text();
+    expect(anthropic.at(-1)!.body.model).toBe('claude-sonnet-5-5');
     // free accounts used up their cap for everyone; Pro carries on
     const day = new Date().toISOString().slice(0, 10);
     env.DB.raw.prepare('INSERT INTO usage (day, user_id, requests, usd, free_usd) VALUES (?, ?, 1, 50, 50)').run(day, 'free-crowd');

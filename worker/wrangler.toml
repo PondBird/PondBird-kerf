@@ -21,7 +21,7 @@ PRO_DAILY_USD = "2"
 # pays), in US dollars; "0" for no monthly cap. Keeps every member below the $20 they pay.
 PRO_MONTHLY_USD = "15"
 # the models a Kerf Pro account can choose in Settings; the first is the default
-PRO_MODELS = "claude-haiku-5-5,claude-sonnet-5-5,claude-opus-5-5"
+PRO_MODELS = "claude-sonnet-5-5,claude-haiku-5-5,claude-opus-5-5"
 # Free accounts: the assistant is for Kerf Pro, so they get none. Set an allowance here
 # (for example "0.05", a few replies a day) to let free accounts try it.
 MODEL = "claude-haiku-5-5"

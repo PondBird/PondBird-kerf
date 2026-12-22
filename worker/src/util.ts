@@ -98,7 +98,7 @@ export function num(v: string | undefined, fallback: number): number {
   return v !== undefined && v !== '' && Number.isFinite(n) ? n : fallback;
 }
 
-const PRO_MODELS = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'];
+const PRO_MODELS = ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'];
 
 export function limits(env: Env) {
   const proModels = (env.PRO_MODELS ?? '').split(',').map((s) => s.trim()).filter(Boolean);

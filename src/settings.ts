@@ -13,6 +13,8 @@ export interface Settings {
   snapAngle: number;
   /** Snap gears into mesh and bores onto shafts when a part is dropped close. */
   autoConnect: boolean;
+  /** Which defaults the saved settings were made with; see loadSettings. */
+  version: number;
 }
 
 const KEY = 'kerf.settings';
@@ -20,18 +22,25 @@ const KEY = 'kerf.settings';
 export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
   model: 'claude-opus-5-5',
-  proModel: 'claude-haiku-5-5',
+  proModel: 'claude-sonnet-5-5',
   effort: 'medium',
   tier: 'default',
   snapMove: 1,
   snapAngle: 15,
   autoConnect: true,
+  version: 2,
 };
 
 export function loadSettings(): Settings {
   try {
     const raw = storage.get(KEY);
-    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (raw) {
+      const saved = JSON.parse(raw);
+      // Version 2 made Sonnet 5.5 Kerf Pro's default. Older saved settings hold Haiku 5.5 only
+      // because it was the default then (Kerf Pro was not on sale), so it is not kept.
+      if (!(saved.version >= 2)) delete saved.proModel;
+      return { ...DEFAULT_SETTINGS, ...saved, version: DEFAULT_SETTINGS.version };
+    }
   } catch {
     /* ignore corrupt settings */
   }
