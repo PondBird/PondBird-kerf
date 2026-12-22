@@ -18,7 +18,7 @@ const DIRECT_OPS = new Set([
   'select_parts', 'get_properties', 'check_fit', 'run_mechanism', 'mount_component', 'change_component',
   'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'attach_parts', 'align_bodies',
   'add_meshing_gear', 'prepare_print', 'add_belt', 'set_physics', 'slice_parts', 'revolve', 'loft', 'sweep', 'pipe',
-  'trace_image', 'compare_with_image', 'carve_with_image',
+  'trace_image', 'compare_with_image', 'carve_with_image', 'fit_to_image',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */

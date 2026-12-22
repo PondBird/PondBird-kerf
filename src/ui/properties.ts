@@ -33,7 +33,7 @@ const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
 const SHAPE_PARAM_LABEL: Partial<Record<string, Partial<Record<keyof ShapeParams, string>>>> = {
   box: { corner_radius: 'Round corners', edge_radius: 'Round edges' },
   cylinder: { edge_radius: 'Round ends' },
-  extrude: { corner_radius: 'Round corners', height: 'Height' },
+  extrude: { corner_radius: 'Round corners', height: 'Height', edge_radius: 'Round face edges', chamfer: 'Bevel face edges' },
   polygon: { corner_radius: 'Round corners', diameter: 'Across corners' },
   star: { sides: 'Points', outer_diameter: 'Tip diameter', inner_diameter: 'Inner diameter', height: 'Thickness' },
   text: { height: 'Raised by' },

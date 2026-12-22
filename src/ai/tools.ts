@@ -10,7 +10,7 @@ import {
 import { cleanOutline, pathLength } from '../core/curves';
 import { drawComparison, drawParts, drawTrace, type PictureRef } from './picture';
 import { splitParts, type PicturePart } from './parts';
-import { compareSilhouettes, cropPixels, findSubject, maskBox, sideProfile, silhouette, simplifyTo, traceOutline, transpose, viewBasis, type Subject } from './vision';
+import { compareSilhouettes, cropPixels, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, stretchPixels, traceOutline, transpose, turnedView, viewBasis, type FittedMask, type Pixels, type Subject } from './vision';
 import { cleanFitted, fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
 import { profileOutline, type ProfileSpec } from '../core/profile';
 import { MATERIALS } from '../core/materials';
@@ -43,7 +43,8 @@ export interface ToolContext {
   store: Store;
   engine: GeometryEngine;
   /** Returns a JPEG data URL of the scene from the given view. */
-  capture(view: string, ids?: string[]): string;
+  /** A render of the design from a named view, or from a direction [x, y, z] toward the camera. */
+  capture(view: string | Vec3, ids?: string[]): string;
   /** Selects and frames parts so the user can see them. */
   focus(ids: string[]): void;
   /** Runs the document's simulation setup and shows the result in the viewport. */
@@ -88,7 +89,7 @@ const ParamsSchema = z.strictObject({
   depth: num('box, wedge, pyramid: size along Y; hole: length of the hole along its axis').optional(),
   height: num('box, cylinder, tube, cone, slot, extrude, wedge, pyramid, polygon, star: size along Z; text: how far the letters stand up; section: outline height').optional(),
   corner_radius: num('box: radius of the 4 vertical edges (plate corners); extrude, polygon: rounds every corner of the outline; section: inside corner radius. 0 for sharp').optional(),
-  edge_radius: num('box: radius applied to all 12 edges. 0 for sharp').optional(),
+  edge_radius: num('box: radius applied to all 12 edges; extrude: rounds the edges round its two flat faces (the front and back of an outline stood up), less than half its height. 0 for sharp').optional(),
   diameter: num('cylinder, sphere; polygon: across the corners; hole: the diameter when size is CUSTOM; pipe: outside diameter').optional(),
   outer_diameter: num('tube; star: across the tips').optional(),
   inner_diameter: num('tube; star: across the notches').optional(),
@@ -118,7 +119,7 @@ const ParamsSchema = z.strictObject({
   text: z.string().describe('text: the words, set in capitals (A-Z, 0-9 and common punctuation)').optional(),
   letter_height: num('text: height of the capital letters').optional(),
   section: z.enum(['angle', 'channel', 'box', 'tee', 'ibeam']).describe('section: L angle, U channel, box (square tube), T or I beam. Its outline is width (Y) × height (Z), run along X for length').optional(),
-  chamfer: num('box: bevel on all 12 edges; cylinder: bevel on both end edges. 0 for none').optional(),
+  chamfer: num('box: bevel on all 12 edges; cylinder: bevel on both end edges; extrude: bevel round its two flat faces. 0 for none').optional(),
   wall: num('box, cylinder, polygon, extrude, loft: make it hollow with walls this thick; pipe: wall thickness. 0 for solid').optional(),
   open_top: z.boolean().describe('with wall > 0: leave the +Z end open, like a tray, cup or enclosure').optional(),
 });
@@ -364,11 +365,14 @@ export const schemas = {
     axis: z.enum(['vertical', 'horizontal']).describe('revolve: the object\'s axis in the picture (default vertical, standing up)').optional(),
     sides: z.number().int().min(0).max(64).describe('revolve: flat sides round it instead of round, e.g. 6 for a hexagonal bar or 8 for an octagonal barrel (bands of even shading with sharp lines between them show flat sides). A flat faces the viewer').optional(),
     join: z.array(z.array(z.number().int().min(1)).min(2)).describe('parts: join parts by number into one before measuring and building, e.g. [[2, 6, 8]] when the split cut one thing into pieces (the faces of an octagonal barrel, split by their shading). The joined part keeps the first number; the others keep theirs').optional(),
+    turned: z.array(z.number()).length(2).describe('When the picture is not square on but turned: [degrees turned round from square on, degrees seen from above], e.g. [35, 15] when the object is turned to show one end and a little of its top. The picture is stretched back by that much before measuring, so lengths and heights come out as from square on. Follow with fit_to_image with the same turn to set the depths').optional(),
     create: z.object({
       thickness: num('outline: how thick to make the part (its extrude height)').optional(),
       depth: num('parts: how deep the main flat part is, front to back. Default: about a third of its height. Other flat parts are made no deeper, in proportion to their size').optional(),
       depths: z.record(z.string(), z.number()).describe('parts: depths in mm for particular parts by number, e.g. {"3": 25}').optional(),
       grooves: z.boolean().describe('parts: cut the grooves, slots and ribs seen on the parts into them, shallow, front and back (default true)').optional(),
+      round_edges: z.record(z.string(), z.number()).describe('parts: round the edges of flat parts\' front and back faces, radius in mm by part number, e.g. {"1": 3, "5": 1.5}, or {"all": 2} for every flat part. Made things are rarely sharp-edged: moulded plastic about 1–3 mm, machined metal about 0.5–1 mm').optional(),
+      bevel_edges: z.record(z.string(), z.number()).describe('parts: bevel (chamfer) the edges of flat parts\' front and back faces instead, in mm by part number, or "all"').optional(),
       sides: z.record(z.string(), z.number()).describe('parts: flat sides round a round part by number, e.g. {"2": 8} for an octagonal barrel or {"2": 6} for a hexagonal one, {"2": 0} to make it plain round. Found from the shading when not given.').optional(),
       as: z.enum(['auto', 'outline']).describe('auto (default): when shape_fit finds a simple shape that matches (a circle, rectangle, regular polygon; a cylinder or cone for revolve), make that exact shape; otherwise the traced outline. outline: always the traced outline or profile').optional(),
       smooth: z.boolean().describe('revolve: a curve through the profile points (default false: the traced profile already follows its curves, and keeps sharp steps sharp)').optional(),
@@ -386,6 +390,15 @@ export const schemas = {
     region: z.array(z.number()).length(4).describe('Look only inside this part of the picture: [left, top, right, bottom] as fractions 0–1').optional(),
     background: z.enum(['auto', 'light', 'dark']).describe('As for trace_image (default auto)').optional(),
     show: z.boolean().describe('Also return the picture with the differences coloured and numbered over it, beside a render of the design (default true)').optional(),
+  }),
+  fit_to_image: z.object({
+    image: z.number().int().min(1).describe('Which picture in this conversation, counting from 1 (default: the latest)').optional(),
+    turn: z.array(z.number()).length(2).describe('Where to start looking: [degrees turned round from the front toward the right end (negative: toward the left end), degrees seen from above], as you judge it from the picture. Default: it searches all the way round').optional(),
+    ids: z.array(z.string()).describe('Fit only these bodies (default: every visible body)').optional(),
+    depths: z.boolean().describe('Also change how deep each flat part is (an extrude stood up, or a box) until the design\'s outline from that angle matches the picture (default true). false: only find the angle and report the overlap').optional(),
+    region: z.array(z.number()).length(4).describe('Look only inside this part of the picture: [left, top, right, bottom] as fractions 0–1').optional(),
+    background: z.enum(['auto', 'light', 'dark']).describe('As for trace_image (default auto)').optional(),
+    show: z.boolean().describe('Also return the picture with the design\'s outline from that angle over it, beside a render from the same angle (default true)').optional(),
   }),
   carve_with_image: z.object({
     image: z.number().int().min(1).describe('Which picture in this conversation, counting from 1 (default: the latest)').optional(),
@@ -471,6 +484,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
   trace_image: 'Measures a shape from a picture the user attached, exactly, so you do not have to estimate coordinates or guess a shape by eye: finds the subject against its background and returns its outline as [x, y] points in mm (centred, y up, with openings through it), or with mode "revolve" the [radius, height] side profile of a round object standing upright (a vase, bottle, knob, chess piece), scaled to the size you give. The outline keeps sharp corners sharp and follows curves smoothly. shape_fit says whether a simple shape really matches (for example "a rectangle 120 × 60 mm with r 8 mm rounded corners matches within 0.4 mm") or that none does, with how far the closest is off: use a box, cylinder or other simple shape only when it fits. features lists the sharp corners and the curves with their radii; hole_shapes says which openings are round holes or slots. Works best on a plain background and a picture taken square on (a silhouette, a drawing, a part on paper, a product shot); use region to pick one thing out of a busy picture. With create it makes the part at once: the matching simple shape when one fits, otherwise an extrude or revolve of the trace. Mode "parts" is for an object with depth seen from the side (a tool, gun, toy, vehicle, appliance), which one traced outline would make a flat cut-out of: it splits the subject into the parts it is made of, by colour and where it narrows, and says which look round (shaded across their width, like a barrel or a handle: a revolve), which are thin bars (struts, rails, handles: a rod along the centre line) and which are flat (an extrude with a depth of its own), with each part\'s size, position, colour and the numbers to build it. With create it builds every part at once, each its own body in the colour it has in the picture. Notes say when the result may be unreliable (the subject cut off by the edge, a weak background, one side sticking out such as a handle). Free to run: it reads the picture in the page.',
+  fit_to_image: 'Measures depth from a picture taken at an angle (turned to show an end, or from above as well as the side). Finds the angle the picture was taken from by turning the design until its outline matches the picture\'s, then changes how deep each flat part is (an extrude stood up, or a box) until the outlines match from that angle too, and reports the angle, the overlap before and after, and each depth it changed. Grooves cut in a part\'s faces move with them. Build from a square-on side picture first (or trace the turned picture with trace_image\'s turned option), then fit. A picture almost square on to the side shows no depth, and it says so. Parts hidden from that angle keep their depth. Photos in strong perspective (close up, wide angle) fit less well.',
   carve_with_image: 'Carves the design with a second picture of the same object from another side (a top view, an end view), for the depth one side view cannot show: traces that picture\'s outline, scales it to the design by the size they share (the length for a top view, the height for an end view), pushes it straight through the design and keeps only what lies inside it, body by body. It sets how deep each part really is from above and gives end-on shapes (an octagonal barrel, a rounded or tapered top) from an end view. Openings in the picture are cut through. With fill (the default for top, bottom and end views) flat parts are first made as deep as the picture allows, so their depth comes from the picture. A body the picture does not cover is left alone and said so. Use it when the user has, or can give, a picture from above or from one end; then compare_with_image with that view.',
   compare_with_image: 'Checks the design against a picture the user attached: draws the design\'s silhouette from the view that matches best (or the one you give), scales it to the height of the subject in the picture and reports how much they overlap, whether it passes (98% overlap and no real difference left), and each place they differ, numbered and in words: a corner rounded in the picture and square in the design (with the radius), a side sticking out further over a stretch (by how many mm), an opening one has and the other does not. With show (default) it also returns the picture with the differences coloured over it (red: material the picture has and the design lacks; blue: the other way) and numbered, beside a render of the design. Use it after building from a picture and fix the numbered differences until it passes. A picture has no scale and some perspective, so a percent or two is normal.',
   revolve: 'Makes a round part by spinning a side view about an axis, as on a lathe: vases, bottles, cups, knobs, wheels, chess pieces, lamp bases, turned handles. Give the outline of one side as [radius, height] points from the bottom up; the ends are joined to the axis unless to_axis is false. smooth runs a curve through the points, so a few points make an organic shape. For a replica of something round in a photo, trace_image with mode "revolve" measures this profile for you. Returns the id, bounding box, height and largest diameter.',
@@ -636,6 +650,17 @@ function buildFromParts(found: PicturePart[], s: number, ab: { x0: number; y0: n
   const base = (create?.depth as number | undefined) ?? Math.max(1, r(0.35 * main.short * s, 1));
   const asked = (create?.depths ?? {}) as Record<string, number>;
   const depthOf = (p: PicturePart) => asked[String(p.n)] ?? (p === main ? base : r(Math.max(1, Math.min(base, 0.6 * p.short * s, 1.2 * p.thick * s)), 1));
+  // rounded or bevelled edges round a flat part's front and back faces, as asked
+  const roundAsk = (create?.round_edges ?? {}) as Record<string, number>, bevelAsk = (create?.bevel_edges ?? {}) as Record<string, number>;
+  const edgesOf = (p: PicturePart, depth: number): { edge_radius?: number; chamfer?: number } => {
+    const round = roundAsk[String(p.n)] ?? roundAsk.all, bevel = bevelAsk[String(p.n)] ?? bevelAsk.all;
+    const size = round > 0 ? round : bevel > 0 ? bevel : 0;
+    if (!size) return {};
+    // less than half the depth, and no more than a quarter of how thick the part is in the picture
+    const most = r(Math.min(0.45 * depth, Math.max(0.3, 0.25 * p.thick * s)), 2);
+    const v = Math.min(size, most);
+    return round > 0 ? { edge_radius: v } : { chamfer: v };
+  };
   const prefix = (create?.name as string | undefined) ?? 'Traced part';
   const report: Record<string, unknown>[] = [];
   const specs: Array<{ n: number; as: string; spec: Parameters<typeof addPart>[1]; cuts?: Array<Parameters<typeof addPart>[1]> }> = [];
@@ -652,7 +677,8 @@ function buildFromParts(found: PicturePart[], s: number, ab: { x0: number; y0: n
       const pts = cleanOutline(p.edge.points.map(mmPt).map(([x, y]) => [r(x - centre[0], 2), r(y - centre[1], 2)] as Vec2), true);
       const holes = p.holes.map((h) => cleanOutline(h.points.map(mmPt).map(([x, y]) => [r(x - centre[0], 2), r(y - centre[1], 2)] as Vec2), false)).filter((h) => h.length >= 3);
       const depth = depthOf(p);
-      return { pts, holes, depth, params: normalizeParams('extrude', { points: pts, holes, height: depth }) };
+      const edges = edgesOf(p, depth);
+      return { pts, holes, depth, edges, params: normalizeParams('extrude', { points: pts, holes, height: depth, ...edges }) };
     };
     let spec: Parameters<typeof addPart>[1] | undefined;
     let as = '';
@@ -701,12 +727,18 @@ function buildFromParts(found: PicturePart[], s: number, ab: { x0: number; y0: n
       if (p.look === 'flat') {
         Object.assign(info, {
           build: 'extrude of its outline, stood up ([90, 0, 0])', depth_mm: f.depth,
+          ...(f.edges.edge_radius ? { front_back_edges_rounded_mm: f.edges.edge_radius } : f.edges.chamfer ? { front_back_edges_bevelled_mm: f.edges.chamfer } : {}),
           ...(create ? {} : { points: f.pts, holes: f.holes }),
         });
       } else if (create) notes.push(`Part ${p.n} would not build as a ${p.look === 'round' ? 'revolve' : 'rod'}, so it is a flat part ${f.depth} mm deep.`);
+      if ((f.edges.edge_radius || f.edges.chamfer) && !builds('extrude', f.params)) {
+        notes.push(`Part ${p.n}'s face edges could not be ${f.edges.edge_radius ? 'rounded' : 'bevelled'}, so they are square.`);
+        f.params = normalizeParams('extrude', { points: f.pts, holes: f.holes, height: f.depth });
+        f.edges = {};
+      }
       if (builds('extrude', f.params)) {
         spec = { shape: 'extrude', params: f.params, name, position: world(centre), rotation: [90, 0, 0], ...common };
-        as = `an extrude of its outline, ${f.depth} mm deep`;
+        as = `an extrude of its outline, ${f.depth} mm deep${f.edges.edge_radius ? `, its front and back edges rounded ${f.edges.edge_radius} mm` : f.edges.chamfer ? `, its front and back edges bevelled ${f.edges.chamfer} mm` : ''}`;
       } else if (create) notes.push(`Part ${p.n} could not be made: its outline is too thin or tangled. Trace it alone with a region, or draw it.`);
     }
     // grooves, slots and ribs seen on it, cut in shallow
@@ -806,6 +838,213 @@ function grooveCuts(
     slot(g, at[1] + ys - (cut - 1) / 2, cut + 1, 2 * k + 2);
   });
   return out;
+}
+
+/** Each body's mesh in world space, as silhouette() takes them. */
+function meshesOf(engine: GeometryEngine, doc: Doc, ids: string[]) {
+  return ids.flatMap((id) => {
+    const m = engine.worldSolid(doc, id);
+    if (!m) return [];
+    try {
+      const mesh = m.getMesh();
+      const n = mesh.numProp, P = mesh.vertProperties;
+      const positions = new Float32Array((P.length / n) * 3);
+      for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
+      return [{ positions, indices: mesh.triVerts }];
+    } finally {
+      m.delete();
+    }
+  });
+}
+
+/** How deep a part is front to back, for the kinds whose depth one number sets: an extrude stood up, or a box. */
+function depthParam(doc: Doc, id: string): 'height' | 'depth' | null {
+  const n = doc.nodes[id];
+  if (!n || n.kind !== 'part') return null;
+  // only when nothing it sits in is turned, so its depth runs front to back
+  for (let p = n.parent; p; p = doc.nodes[p].parent) if (doc.nodes[p].rotation.some((a) => Math.abs(a) > 0.5)) return null;
+  const [rx, ry, rz] = n.rotation;
+  if (n.shape === 'extrude' && Math.abs(Math.abs(rx) - 90) < 1 && Math.abs(ry) < 1 && Math.abs(rz) < 1) return 'height';
+  if (n.shape === 'box' && n.rotation.every((a) => Math.abs(a) < 1)) return 'depth';
+  return null;
+}
+
+/**
+ * Sets a flat part's depth, keeping it centred. Grooves cut in its faces (box
+ * cutters in the cut it is the target of) move out or in with the faces, and
+ * rounded or bevelled face edges stay less than half the depth.
+ */
+function setPartDepth(doc: Doc, id: string, depth: number) {
+  const n = doc.nodes[id] as PartNode;
+  const key = depthParam(doc, id);
+  if (!key) return;
+  const was = n.params[key] as number;
+  const params: ShapeParams = { ...n.params, [key]: depth };
+  if (key === 'height') {
+    if ((params.edge_radius ?? 0) * 2 >= depth) params.edge_radius = r(0.45 * depth, 2);
+    if ((params.chamfer ?? 0) * 2 >= depth) params.chamfer = r(0.45 * depth, 2);
+  }
+  n.params = params;
+  const parent = n.parent ? doc.nodes[n.parent] : null;
+  if (parent?.kind === 'combine' && parent.op === 'subtract' && parent.children[0] === id) {
+    for (const t of parent.children.slice(1)) {
+      const tool = doc.nodes[t];
+      if (tool.kind !== 'part' || tool.shape !== 'box' || !/groove/.test(tool.name)) continue;
+      const dy = tool.position[1] - n.position[1];
+      if (Math.abs(dy) > 1e-6) tool.position = [tool.position[0], tool.position[1] + (Math.sign(dy) * (depth - was)) / 2, tool.position[2]];
+    }
+  }
+}
+
+/**
+ * Finds the angle a picture of the design was taken from, and the depths of
+ * its flat parts, by turning the design and changing the depths until its
+ * outline overlaps the picture's subject the most. Turning further and making
+ * parts shallower look much alike in outline, so the search also moves along
+ * that valley (the angle and every depth together), and starts from the best
+ * few angles of a coarse search. Grooves are left out while fitting: they
+ * hardly change an outline.
+ */
+function fitTurned(
+  engine: GeometryEngine, doc: Doc, ids: string[], photo: FittedMask,
+  opts: { turn?: [number, number]; depths: boolean },
+) {
+  const notes: string[] = [];
+  // what is drawn: each body, or for a body with cuts in it, the part that is cut
+  const units: string[] = [];
+  const expand = (id: string) => {
+    const n = doc.nodes[id];
+    if (n?.kind === 'combine' && n.op === 'subtract') expand(n.children[0]);
+    else if (n) units.push(id);
+  };
+  ids.forEach(expand);
+  // the flat parts whose depth can change, biggest first
+  const parts: Array<{ id: string; name: string; from: number; most: number; unit: string }> = [];
+  const walk = (id: string, unit: string) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    const key = depthParam(doc, id);
+    if (key) {
+      const p = (n as PartNode).params;
+      const size = key === 'height' ? Math.max(...(p.points ?? [[0, 0]]).flatMap((q) => q.map(Math.abs))) * 2 : Math.max(p.width ?? 0, p.height ?? 0);
+      // a part traced flat is no deeper than it is across
+      parts.push({ id, name: n.name, from: p[key] as number, most: Math.max(10, 1.2 * size), unit });
+    }
+    if ('children' in n) for (const c of n.children) walk(c, unit);
+  };
+  for (const u of units) walk(u, u);
+  parts.sort((a, b) => b.most - a.most);
+  const fitting = parts.slice(0, 10);
+  // near: how big the design is (half across) over the camera's distance, 0 for no perspective
+  type State = { turn: number; above: number; near: number; depth: number[] };
+  // meshes by unit and the depths of the parts in it
+  const cache = new Map<string, ReturnType<typeof meshesOf>>();
+  const meshFor = (unit: string, st: State) => {
+    const mine = fitting.map((p, k) => (p.unit === unit ? k : -1)).filter((k) => k >= 0);
+    const key = `${unit}|${mine.map((k) => st.depth[k].toFixed(2)).join(',')}`;
+    let m = cache.get(key);
+    if (!m) {
+      let d = doc;
+      if (mine.some((k) => Math.abs(st.depth[k] - fitting[k].from) > 1e-6)) {
+        d = structuredClone(doc) as Doc;
+        for (const k of mine) setPartDepth(d, fitting[k].id, st.depth[k]);
+      }
+      m = meshesOf(engine, d, [unit]);
+      if (cache.size > 600) cache.clear();
+      cache.set(key, m);
+    }
+    return m;
+  };
+  const scored = new Map<string, number>();
+  const score = (st: State) => {
+    const key = `${st.turn},${st.above},${st.near.toFixed(3)},${st.depth.map((v) => v.toFixed(2)).join(',')}`;
+    const known = scored.get(key);
+    if (known !== undefined) return known;
+    const meshes = units.flatMap((u) => meshFor(u, st));
+    const v = meshes.length ? quickOverlap(photo, silhouette(meshes, turnedView(st.turn, st.above), 110, st.near).mask) : 0;
+    scored.set(key, v);
+    return v;
+  };
+  const clampDepth = (k: number, v: number) => Math.max(1, Math.min(fitting[k].most, v));
+  const start: number[] = fitting.map((p) => p.from);
+  // a coarse search for the angle
+  const turns = opts.turn ? Array.from({ length: 9 }, (_, k) => opts.turn![0] - 24 + 6 * k) : Array.from({ length: 36 }, (_, k) => -180 + 10 * k);
+  const aboves = opts.turn ? Array.from({ length: 7 }, (_, k) => opts.turn![1] - 18 + 6 * k).filter((a) => a >= -60 && a <= 80) : [-10, 0, 10, 20, 30, 45, 60];
+  const grid: Array<State & { s: number }> = [];
+  for (const t of turns) for (const a of aboves) { const st = { turn: t, above: a, near: 0, depth: start }; grid.push({ ...st, s: score(st) }); }
+  grid.sort((a, b) => b.s - a.s);
+  const starts: State[] = [];
+  for (const g of grid) {
+    if (starts.length >= (opts.depths && fitting.length ? 3 : 1)) break;
+    const far = starts.every((q) => { const dt = Math.abs((((g.turn - q.turn) % 360) + 540) % 360 - 180); return dt >= 20 || Math.abs(g.above - q.above) >= 15; });
+    if (far) starts.push(g);
+  }
+  const climb = (from: State, withDepths: boolean): State & { s: number } => {
+    let cur = { ...from, s: score(from) };
+    const sinOf = (t: number) => Math.max(0.05, Math.abs(Math.sin((t * Math.PI) / 180)));
+    for (const [step, f, dn] of [[6, 0.35, 0.1], [3, 0.18, 0.05], [1, 0.07, 0.025]] as Array<[number, number, number]>) {
+      for (let guard = 0; guard < 25; guard++) {
+        const cands: State[] = [];
+        for (const [dt, da] of [[step, 0], [-step, 0], [0, step], [0, -step]]) {
+          const t = cur.turn + dt, a = Math.max(-60, Math.min(80, cur.above + da));
+          cands.push({ ...cur, turn: t, above: a });
+          // along the valley: turned further, every part shallower in step
+          if (withDepths && dt) { const k = sinOf(cur.turn) / sinOf(t); cands.push({ ...cur, turn: t, above: a, depth: cur.depth.map((v, i) => clampDepth(i, v * k)) }); }
+        }
+        // more or less perspective
+        for (const n of [cur.near - dn, cur.near + dn]) if (n >= 0 && n <= 0.6) cands.push({ ...cur, near: r(n, 3) });
+        if (withDepths) {
+          for (const g of [1 - f, 1 + f]) {
+            cands.push({ ...cur, depth: cur.depth.map((v, i) => clampDepth(i, v * g)) });
+            cur.depth.forEach((v, i) => cands.push({ ...cur, depth: cur.depth.map((w, j) => (j === i ? clampDepth(j, v * g) : w)) }));
+          }
+        }
+        let best = cur;
+        for (const c of cands) { const s = score(c); if (s > best.s + 1e-4) best = { ...c, s }; }
+        if (best === cur) break;
+        cur = best;
+      }
+    }
+    return cur;
+  };
+  const first = starts[0] ?? { turn: 0, above: 0, near: 0, depth: start };
+  const before = score(first);
+  // the angle alone first: a picture square on shows no depth to fit
+  const angleOnly = climb(first, false);
+  const sideOn = Math.abs(Math.sin((angleOnly.turn * Math.PI) / 180)) < 0.14 && Math.abs(angleOnly.above) < 8;
+  let best = angleOnly;
+  if (opts.depths && fitting.length && !sideOn) {
+    for (const st of starts) {
+      const got = climb(st, true);
+      if (got.s > best.s) best = got;
+    }
+  }
+  // a depth that does not change the outline (a part hidden from that angle) goes back to what it was
+  if (best.depth.some((v, k) => v !== start[k])) {
+    for (let k = 0; k < best.depth.length; k++) {
+      if (best.depth[k] === start[k]) continue;
+      const back = { ...best, depth: best.depth.map((v, j) => (j === k ? start[k] : v)) };
+      const s = score(back);
+      if (s >= best.s - 0.002) best = { ...back, s: Math.max(s, best.s) };
+    }
+  }
+  // a design the same front and back looks the same from (turn, above) and (-turn, -above): say the one from above
+  if (best.above < 0) {
+    const flipped = { ...best, turn: -best.turn, above: -best.above };
+    const s = score(flipped);
+    if (s >= best.s - 0.005) best = { ...flipped, s };
+  }
+  best.turn = ((((best.turn + 180) % 360) + 360) % 360) - 180;
+  if (best.near > 0.05) notes.push(`The picture is in perspective, as from a camera about ${r(1 / (2 * best.near), 1)} times the object's size away; the fit allows for it.`);
+  if (sideOn) notes.push(`The picture is almost square on to the ${Math.abs(best.turn) > 90 ? 'back' : 'front'} (${best.turn}° round, ${best.above}° above), so it shows next to nothing of the depth. A picture turned 30–45° to show one end, and a little from above, measures it.`);
+  if (!parts.length) notes.push('No part here has one depth to change (flat parts stood up, or boxes), so only the angle was found.');
+  if (parts.length > fitting.length) notes.push(`Only the ${fitting.length} largest flat parts were fitted.`);
+  notes.push('The fit uses outlines only: a part hidden behind others from that angle keeps its depth, and parts are kept centred front to back.');
+  return {
+    turn: best.turn, above: best.above, near: best.near, before, after: best.s,
+    depths: fitting.map((p, k) => ({ id: p.id, name: p.name, from: p.from, to: r(best.depth[k], 1) })),
+    notes,
+  };
 }
 
 function checkBuilds(shape: ShapeType, params: ShapeParams) {
@@ -1268,7 +1507,11 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
 
       case 'trace_image': {
         const pic = pickPicture(ctx, input.image);
-        const full = await pic.pixels(512);
+        // a turned picture is stretched back to how it would look square on
+        const turned = input.turned as [number, number] | undefined;
+        const unturn = turned ? [1 / Math.cos((Math.min(70, Math.abs(turned[0])) * Math.PI) / 180), 1 / Math.cos((Math.min(60, Math.abs(turned[1])) * Math.PI) / 180)] : [1, 1];
+        const raw = await pic.pixels(512);
+        const full: Pixels = turned ? stretchPixels(raw, unturn[0], unturn[1]) : raw;
         const { px, x: ox, y: oy } = cropPixels(full, input.region);
         const mode = input.mode ?? 'outline';
         const subject = findSubject(px, { background: input.background ?? 'auto', holes: mode !== 'revolve' && input.holes !== false });
@@ -1276,6 +1519,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
         if (bw < 8 || bh < 8) throw new Error('The subject found is only a few pixels across. Give a region round it, or background "light" or "dark".');
         const notes = subjectNotes(subject);
+        if (turned) notes.push(`The picture was stretched ${r(unturn[0], 2)} times across and ${r(unturn[1], 2)} times up and down to undo the turn. Its width still takes in some of the end it shows, so lengths may come out a little long; fit_to_image with turn [${turned[0]}, ${turned[1]}] then sets the depths from the same picture.`);
         if (Math.max(bw, bh) < 120) notes.push(`The subject is only ${Math.max(bw, bh)} pixels across here, so small details and radii are approximate; a picture where it fills more of the frame, or a region round it, measures closer.`);
         const detail = (input.detail ?? 'medium') as 'low' | 'medium' | 'high';
         const tol = { low: 0.8, medium: 0.35, high: 0.2 }[detail];
@@ -1467,6 +1711,60 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         if (input.show && ctx.images !== false && canDraw()) {
           const url = await drawTrace(full, shown, line);
           return withImage(summary, data, url, 'The picture with the trace in blue' + (line ? ' and the axis in red' : '') + '.');
+        }
+        return ok(summary, data);
+      }
+
+      case 'fit_to_image': {
+        const pic = pickPicture(ctx, input.image);
+        const full = await pic.pixels(512);
+        const { px, x: ox, y: oy } = cropPixels(full, input.region);
+        const subject = findSubject(px, { background: input.background ?? 'auto', holes: true });
+        const photo = fitForOverlap(subject.mask, 120);
+        const doc = store.doc;
+        const ids: string[] = (input.ids as string[] | undefined) ?? doc.order.filter((id) => {
+          const n = doc.nodes[id];
+          return n.visible && !(n.kind === 'part' && n.shape === 'hole');
+        });
+        if (!ids.length) throw new Error('There is nothing in the design to fit yet: build it first (trace_image mode parts), then fit it to the turned picture.');
+        const fitted = fitTurned(engine, doc, ids, photo, {
+          turn: input.turn as [number, number] | undefined,
+          depths: input.depths !== false,
+        });
+        const angle = { turned_deg: fitted.turn, from_above_deg: fitted.above };
+        const changed = fitted.depths.filter((d) => Math.abs(d.to - d.from) > 0.05);
+        if (changed.length) {
+          store.apply(`Fit depths to ${pic.name}`, (d) => { for (const c of changed) setPartDepth(d, c.id, c.to); });
+        }
+        const pct = (v: number) => Math.round(v * 1000) / 10;
+        const notes = [...subjectNotes(subject), ...fitted.notes];
+        const data: Record<string, unknown> = {
+          picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name },
+          angle,
+          overlap_percent_before: pct(fitted.before), overlap_percent_after: pct(fitted.after),
+          depths: fitted.depths.map((d) => ({ id: d.id, name: d.name, from_mm: r(d.from, 1), to_mm: r(d.to, 1), ...(Math.abs(d.to - d.from) <= 0.05 ? { unchanged: true } : {}) })),
+          notes,
+          next: changed.length
+            ? 'Look at the design from that angle and from above. Then compare_with_image with view front against the side picture, if there is one, to check the outline is unchanged.'
+            : 'Nothing changed: check the angle, or set depths by hand with update_part.',
+        };
+        const summary = `Fitted the design to ${pic.name} seen ${Math.abs(fitted.turn)}° round${fitted.above ? ` and ${fitted.above}° from above` : ''}: ${pct(fitted.before)}% → ${pct(fitted.after)}% overlap${changed.length ? `, ${changed.length} depth${changed.length === 1 ? '' : 's'} changed` : ''}`;
+        if (input.show !== false && ctx.images !== false && canDraw()) {
+          // the design's outline from that angle over the picture, beside a render from the same angle
+          const dir = turnedView(fitted.turn, fitted.above);
+          const sil = silhouette(meshesOf(engine, store.doc, ids), dir, 512, fitted.near);
+          const mb = maskBox(sil.mask), pb = subject.box;
+          const k = (pb.y1 - pb.y0) / Math.max(1, mb.y1 - mb.y0);
+          const mcx = (mb.x0 + mb.x1) / 2, pcx = (pb.x0 + pb.x1) / 2;
+          const ring = simplifyTo(traceOutline(sil.mask), 0.8, 400).map(([x, y]) => [ox + pcx + (x - mcx) * k, oy + pb.y1 + (y - mb.y1) * k] as [number, number]);
+          const xs = [ox + pb.x0, ox + pb.x1, ...ring.map((q) => q[0])], ys = [oy + pb.y0, oy + pb.y1, ...ring.map((q) => q[1])];
+          const pad = Math.round(0.06 * Math.max(pb.x1 - pb.x0, pb.y1 - pb.y0));
+          const crop = {
+            x0: Math.max(0, Math.floor(Math.min(...xs)) - pad), y0: Math.max(0, Math.floor(Math.min(...ys)) - pad),
+            x1: Math.min(full.width, Math.ceil(Math.max(...xs)) + pad), y1: Math.min(full.height, Math.ceil(Math.max(...ys)) + pad),
+          };
+          const url = await drawComparison(full, crop, [ring], ctx.capture(dir, input.ids), `turned ${fitted.turn}°, ${fitted.above}° from above`);
+          return withImage(summary, data, url, 'Left: the picture with the design\'s outline from the angle found, in dark blue. Right: the design rendered from that angle.');
         }
         return ok(summary, data);
       }

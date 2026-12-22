@@ -1810,7 +1810,7 @@ export class Viewport {
   // ---------------------------------------------------------------- capture for the assistant
 
   /** Renders a view to a JPEG data URL without disturbing the user's camera. */
-  capture(opts: { view?: ViewName | 'current'; ids?: string[]; width?: number } = {}): string {
+  capture(opts: { view?: ViewName | 'current' | [number, number, number]; ids?: string[]; width?: number } = {}): string {
     const width = opts.width ?? 1024;
     const el = this.renderer.domElement;
     const aspect = el.width / Math.max(1, el.height);
@@ -1823,7 +1823,7 @@ export class Viewport {
     try {
       if (opts.view && opts.view !== 'current') {
         const box = opts.ids?.length ? this.sceneBounds(opts.ids) : this.sceneBounds();
-        const f = this.framing(opts.view, box);
+        const f = this.framing(Array.isArray(opts.view) ? new Vector3(...opts.view) : opts.view, box);
         if (this.isOrtho) {
           const dir = f.position.clone().sub(f.target).normalize();
           this.camera.position.copy(f.target).addScaledVector(dir, Math.max(2000, f.dist * 4));

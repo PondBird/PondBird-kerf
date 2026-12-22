@@ -664,8 +664,8 @@ export const VIEW_DIRS: Record<string, Vec3> = {
 };
 
 /** The screen's right and up directions for a view. */
-export function viewBasis(view: string): { right: Vec3; up: Vec3 } {
-  const d = VIEW_DIRS[view] ?? VIEW_DIRS.front;
+export function viewBasis(view: string | Vec3): { right: Vec3; up: Vec3 } {
+  const d = Array.isArray(view) ? view : VIEW_DIRS[view] ?? VIEW_DIRS.front;
   const l = Math.hypot(d[0], d[1], d[2]);
   const dir: Vec3 = [d[0] / l, d[1] / l, d[2] / l];
   const worldUp: Vec3 = Math.abs(dir[2]) > 0.99 ? [0, 1, 0] : [0, 0, 1];
@@ -686,12 +686,25 @@ export interface Silhouette {
  * The design as seen from a view (straight on, without perspective) as a mask
  * of `size` pixels on its longer side: every triangle projected and filled.
  */
-export function silhouette(meshes: Array<{ positions: ArrayLike<number>; indices: ArrayLike<number> }>, view: string, size = 256): Silhouette {
+export function silhouette(meshes: Array<{ positions: ArrayLike<number>; indices: ArrayLike<number> }>, view: string | Vec3, size = 256, near = 0): Silhouette {
   const { right, up } = viewBasis(view);
+  // in perspective (near > 0: how big the design is, half across, over the camera's distance), what is nearer looks bigger
+  let c = [0, 0, 0], dist = Infinity;
+  const toward = Array.isArray(view) ? view : VIEW_DIRS[view] ?? VIEW_DIRS.front;
+  const tl = Math.hypot(toward[0], toward[1], toward[2]) || 1;
+  const dir = [toward[0] / tl, toward[1] / tl, toward[2] / tl];
+  if (near > 1e-6) {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const { positions: P } of meshes) for (let i = 0; i < P.length; i += 3) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], P[i + k]); hi[k] = Math.max(hi[k], P[i + k]); }
+    c = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+    dist = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2 / near;
+  }
   const flat: number[][] = meshes.map(({ positions: P }) => {
     const out: number[] = [];
     for (let i = 0; i < P.length; i += 3) {
-      out.push(P[i] * right[0] + P[i + 1] * right[1] + P[i + 2] * right[2], P[i] * up[0] + P[i + 1] * up[1] + P[i + 2] * up[2]);
+      const x = P[i] - c[0], y = P[i + 1] - c[1], z = P[i + 2] - c[2];
+      const k = Number.isFinite(dist) ? dist / Math.max(1e-6, dist - (x * dir[0] + y * dir[1] + z * dir[2])) : 1;
+      out.push(k * (x * right[0] + y * right[1] + z * right[2]), k * (x * up[0] + y * up[1] + z * up[2]));
     }
     return out;
   });
@@ -750,6 +763,65 @@ function fitHeight(m: Mask, b: Box, H: number): Mask {
     }
   }
   return { data, width: W, height: H };
+}
+
+/**
+ * The direction a camera looks from, turned `turn` degrees round from the
+ * front toward the object's right end and raised `above` degrees.
+ */
+export function turnedView(turn: number, above: number): Vec3 {
+  const t = (turn * Math.PI) / 180, a = (above * Math.PI) / 180;
+  return [Math.sin(t) * Math.cos(a), -Math.cos(t) * Math.cos(a), Math.sin(a)];
+}
+
+/** A picture's subject scaled to a height, ready for many quick overlaps. */
+export interface FittedMask { mask: Mask; H: number }
+
+export function fitForOverlap(m: Mask, H = 120): FittedMask {
+  const b = maskBox(m);
+  if (b.x1 <= b.x0 || b.y1 <= b.y0) throw new Error('The picture has no subject to fit.');
+  return { mask: fitHeight(m, b, H), H };
+}
+
+/**
+ * How much a silhouette and a picture's subject overlap (shared over either),
+ * both scaled to the same height and centred: quick, for searching.
+ */
+export function quickOverlap(photo: FittedMask, model: Mask): number {
+  const mb = maskBox(model);
+  if (mb.x1 <= mb.x0 || mb.y1 <= mb.y0) return 0;
+  const M = fitHeight(model, mb, photo.H), P = photo.mask;
+  const W = Math.max(P.width, M.width);
+  const offP = Math.floor((W - P.width) / 2), offM = Math.floor((W - M.width) / 2);
+  let both = 0, either = 0;
+  for (let y = 0; y < photo.H; y++) {
+    for (let x = 0; x < W; x++) {
+      const xp = x - offP, xm = x - offM;
+      const a = xp >= 0 && xp < P.width ? P.data[y * P.width + xp] : 0;
+      const b = xm >= 0 && xm < M.width ? M.data[y * M.width + xm] : 0;
+      if (a && b) both++;
+      if (a || b) either++;
+    }
+  }
+  return either ? both / either : 0;
+}
+
+/**
+ * A picture stretched by sx across and sy down (nearest pixel): undoes the
+ * squeeze of an object turned away from the camera.
+ */
+export function stretchPixels(px: Pixels, sx: number, sy: number): Pixels {
+  const w = Math.max(1, Math.round(px.width * sx)), h = Math.max(1, Math.round(px.height * sy));
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const yy = Math.min(px.height - 1, Math.floor((y + 0.5) / sy));
+    for (let x = 0; x < w; x++) {
+      const xx = Math.min(px.width - 1, Math.floor((x + 0.5) / sx));
+      const i = (y * w + x) * 4, j = (yy * px.width + xx) * 4;
+      data[i] = px.data[j]; data[i + 1] = px.data[j + 1]; data[i + 2] = px.data[j + 2]; data[i + 3] = px.data[j + 3];
+    }
+  }
+  return { data, width: w, height: h };
 }
 
 export interface Band {

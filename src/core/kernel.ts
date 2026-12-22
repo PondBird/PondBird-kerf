@@ -106,6 +106,80 @@ function extrudeHollow(cs: CrossSection, h: number, wall: number, openTop: boole
   return outer.subtract(inner);
 }
 
+/**
+ * An extrusion with the edges round its two flat faces rounded or bevelled:
+ * layers of the outline (and its openings) drawn in a little more toward
+ * each face, joined into one solid. Each corner moves in along its bisector;
+ * near a sharp point, where moving in the full amount would turn an edge
+ * over, it moves in less, so the rounding eases off there. Where the part is
+ * too narrow for the size the whole rounding is made smaller until no layer
+ * crosses itself.
+ */
+export function edgedExtrude(cs: CrossSection, h: number, kind: 'round' | 'bevel', size: number): Manifold {
+  const { CrossSection: CS } = kernel();
+  const rings = (cs.toPolygons() as unknown as Vec2[][]).filter((q) => q.length >= 3);
+  // anticlockwise outlines and clockwise openings: a ring's left is always into the material
+  const miters = rings.map((ring) => ring.map((q, i) => {
+    const a = ring[(i - 1 + ring.length) % ring.length], b = ring[(i + 1) % ring.length];
+    const n1 = leftNormal(a, q), n2 = leftNormal(q, b);
+    const k = 1 + n1[0] * n2[0] + n1[1] * n2[1];
+    let m: Vec2 = k > 1e-6 ? [(n1[0] + n2[0]) / k, (n1[1] + n2[1]) / k] : [n1[0], n1[1]];
+    // no further than four times the inset at a needle-sharp point
+    const len = Math.hypot(m[0], m[1]);
+    if (len > 4) m = [(m[0] * 4) / len, (m[1] * 4) / len];
+    return m;
+  }));
+  // how far each corner may move in before an edge beside it turns over (shared by the edge's two ends)
+  const limits = rings.map((ring, r) => ring.map((q, i) => {
+    let lim = Infinity;
+    for (const [a, b, me, sign] of [[ring[(i - 1 + ring.length) % ring.length], q, miters[r][i], 1], [q, ring[(i + 1) % ring.length], miters[r][i], -1]] as Array<[Vec2, Vec2, Vec2, number]>) {
+      const e: Vec2 = [b[0] - a[0], b[1] - a[1]];
+      // the end at b shortens the edge when its move points back along it, the end at a when it points forward
+      const s = sign > 0 ? -(me[0] * e[0] + me[1] * e[1]) : me[0] * e[0] + me[1] * e[1];
+      if (s > 1e-9) lim = Math.min(lim, (0.45 * (e[0] * e[0] + e[1] * e[1])) / s);
+    }
+    return lim;
+  }));
+  const steps = kind === 'bevel' ? 1 : Math.max(3, Math.min(8, Math.ceil(size / 0.5)));
+  const inset = (d: number): Vec2[][] => rings.map((ring, r) => ring.map((q, i) => {
+    const t = Math.min(d, limits[r][i]);
+    return [q[0] + miters[r][i][0] * t, q[1] + miters[r][i][1] * t] as Vec2;
+  }));
+  const shoelace = (q: Vec2[]) => { let s = 0; for (let i = 0; i < q.length; i++) { const a = q[i], b = q[(i + 1) % q.length]; s += a[0] * b[1] - b[0] * a[1]; } return s / 2; };
+  // the deepest layer must not cross itself: the area it encloses then matches its outline's
+  const crosses = (layer: Vec2[][]) => {
+    const want = layer.reduce((s, q) => s + shoelace(q), 0);
+    const c = new CS(layer as MVec2[][], 'Positive');
+    const got = c.area();
+    c.delete();
+    return want <= 0 || Math.abs(got - want) > 0.005 * Math.abs(want) + 1e-6;
+  };
+  let s = Math.min(size, 0.49 * h);
+  for (let tries = 0; tries < 8 && crosses(inset(s)); tries++) s *= 0.7;
+  if (crosses(inset(s))) return cs.extrude(h, 0, 0, [1, 1], true);
+  // from the front face (z = -h/2) in to full size, then out again to the back face
+  const prof: Array<[number, number]> = [];
+  for (let k = 0; k <= steps; k++) {
+    const a = (Math.PI / 2) * (k / steps);
+    prof.push(kind === 'bevel' ? [s * (1 - k / steps), s * (k / steps)] : [s * (1 - Math.sin(a)), s * (1 - Math.cos(a))]);
+  }
+  const stations: Vec3[][][] = [];
+  const at = (d: number, z: number) => stations.push(inset(d).map((ring) => ring.map(([x, y]) => [x, y, z] as Vec3)));
+  for (const [d, t] of prof) at(d, -h / 2 + t);
+  for (const [d, t] of [...prof].reverse()) {
+    const z = h / 2 - t;
+    if (z - stations[stations.length - 1][0][0][2] > 1e-6) at(d, z);
+  }
+  const ends = (st: Vec3[][]) => ({ outline: st.map((ring) => ring.map(([x, y]) => [x, y] as Vec2)) });
+  return ringsToSolid(stations, [ends(stations[0]), ends(stations[stations.length - 1])]);
+}
+
+/** Unit normal to the left of the edge a → b. */
+function leftNormal(a: Vec2, b: Vec2): Vec2 {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1;
+  return [-dy / l, dx / l];
+}
+
 /** A box's outer shape: square edges, rounded upright corners, every edge rounded, or every edge bevelled. */
 function boxSolid(w: number, d: number, h: number, cr: number, er: number, ch: number, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
   const { Manifold: M, CrossSection: CS } = kernel();
@@ -285,6 +359,8 @@ export function buildPart(node: PartNode): Manifold {
         let cs = keep(new CS(contours, 'EvenOdd'));
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Check that points trace a closed outline without crossing itself.');
         cs = roundCorners(cs, p.corner_radius ?? 0, keep);
+        const er = p.edge_radius ?? 0, ch = p.chamfer ?? 0;
+        if ((er > 0 || ch > 0) && !(wall > 0)) return edgedExtrude(cs, p.height!, er > 0 ? 'round' : 'bevel', er > 0 ? er : ch);
         return extrudeHollow(cs, p.height!, wall, openTop, keep);
       }
       case 'revolve': {

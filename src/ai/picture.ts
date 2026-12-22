@@ -271,6 +271,6 @@ export async function drawComparison(px: Pixels, crop: { x0: number; y0: number;
   g.fillStyle = '#1b2a44';
   g.font = '14px sans-serif';
   g.fillText(overlay ? 'Picture: red only here, blue only in model' : 'Picture, model outline in blue', 4, 18, leftW - 8);
-  if (bmp) g.fillText(`Model, ${viewName} view`, leftW + gap + 4, 18, W - leftW - gap - 8);
+  if (bmp) g.fillText(`Model, ${/^[a-z]+$/.test(viewName) ? `${viewName} view` : viewName}`, leftW + gap + 4, 18, W - leftW - gap - 8);
   return toDataUrl(el);
 }

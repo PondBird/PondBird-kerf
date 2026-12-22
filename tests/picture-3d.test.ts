@@ -223,3 +223,108 @@ describe('the revolve command with flat sides', () => {
     engine.dispose();
   });
 });
+
+describe('rounded and bevelled face edges', () => {
+  it('rounds a traced flat part\'s front and back edges when asked', async () => {
+    const px = painted(240, 120, (x, y) => (x > 40 && x < 200 && y > 30 && y < 90 ? [90, 95, 110] : null));
+    const sq = setup([ref(px, 'plate.png')]);
+    const d1 = JSON.parse((await executeTool(sq.ctx, 'trace_image', { mode: 'parts', width_mm: 160, create: { depth: 20 } })).content as string);
+    const rd = setup([ref(px, 'plate.png')]);
+    const d2 = JSON.parse((await executeTool(rd.ctx, 'trace_image', { mode: 'parts', width_mm: 160, create: { depth: 20, round_edges: { all: 4 } } })).content as string);
+    expect(d2.made[0].made_as).toContain('rounded 4 mm');
+    const v1 = volumeOf(sq.store, sq.engine, d1.made[0].id), v2 = volumeOf(rd.store, rd.engine, d2.made[0].id);
+    // a 4 mm round off each of the eight long edges takes (4 − π) × 4² / 4... about 3.4 mm² of section per mm of edge, both faces
+    const outline = 2 * (160 + 60);
+    expect(v1 - v2).toBeGreaterThan(0.8 * 2 * outline * (16 - 4 * Math.PI));
+    expect(v1 - v2).toBeLessThan(1.25 * 2 * outline * (16 - 4 * Math.PI));
+    sq.engine.dispose(); rd.engine.dispose();
+  });
+
+  it('bevels exactly, and keeps openings', () => {
+    const one = (params: Record<string, unknown>) => {
+      const { store, engine } = setup([]);
+      const id = store.apply('Add', (d) => addPart(d, { shape: 'extrude', params: normalizeParams('extrude', params) }));
+      const v = volumeOf(store, engine, id);
+      engine.dispose();
+      return v;
+    };
+    const sq: [number, number][] = [[-20, -10], [20, -10], [20, 10], [-20, 10]];
+    // a slab 40 × 20 × 10 with every face edge bevelled 2 mm: 800 × 6 + 2 × ∫₀² (40 − 2u)(20 − 2u) du
+    expect(one({ points: sq, height: 10, chamfer: 2 })).toBeCloseTo(4800 + 2 * (1600 - 240 + 32 / 3), 0);
+    const holed = one({ points: sq, holes: [[[-5, -3], [-5, 3], [5, 3], [5, -3]]], height: 10, edge_radius: 2 });
+    expect(holed).toBeLessThan(7400);
+    expect(holed).toBeGreaterThan(7000);
+    expect(() => normalizeParams('extrude', { points: sq, height: 10, edge_radius: 5 })).toThrow(/less than half/);
+  });
+});
+
+describe('fitting to a picture taken at an angle', () => {
+  /** An L-shaped bracket stood up facing the front, 30 deep, and a box on top 50 deep. */
+  const build = (store: Store, bracketDepth: number, boxDepth: number) => store.apply('Add', (d) => [
+    addPart(d, { shape: 'extrude', name: 'Bracket', params: normalizeParams('extrude', { points: [[-60, -30], [60, -30], [60, -10], [-30, -10], [-30, 30], [-60, 30]], height: bracketDepth }), position: [0, 0, 30], rotation: [90, 0, 0] }),
+    addPart(d, { shape: 'box', name: 'Block', params: { width: 40, depth: boxDepth, height: 20 }, position: [30, 0, 30] }),
+  ]);
+  /** The design as a picture from an angle: dark on white. */
+  const photoOf = async (store: Store, engine: GeometryEngine, turn: number, above: number): Promise<Pixels> => {
+    const { silhouette, turnedView } = await import('../src/ai/vision');
+    const meshes = store.doc.order.map((id) => {
+      const m = engine.worldSolid(store.doc, id)!;
+      const mesh = m.getMesh(); m.delete();
+      const P = mesh.vertProperties, n = mesh.numProp, positions = new Float32Array((P.length / n) * 3);
+      for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
+      return { positions, indices: mesh.triVerts };
+    });
+    const sil = silhouette(meshes, turnedView(turn, above), 300);
+    const w = sil.mask.width + 40, h = sil.mask.height + 40;
+    return painted(w, h, (x, y) => {
+      const xx = Math.floor(x) - 20, yy = Math.floor(y) - 20;
+      return xx >= 0 && yy >= 0 && xx < sil.mask.width && yy < sil.mask.height && sil.mask.data[yy * sil.mask.width + xx] ? [50, 60, 80] : null;
+    });
+  };
+
+  it('finds the angle and the depths', async () => {
+    const truth = setup([]);
+    build(truth.store, 30, 50);
+    const px = await photoOf(truth.store, truth.engine, 35, 20);
+    truth.engine.dispose();
+    const { store, engine, ctx } = setup([ref(px, 'angled.png')]);
+    build(store, 10, 90);
+    const res = await executeTool(ctx, 'fit_to_image', {});
+    expect(res.isError, String(res.content)).toBe(false);
+    const d = JSON.parse(res.content as string);
+    expect(Math.abs(d.angle.turned_deg - 35)).toBeLessThanOrEqual(4);
+    expect(Math.abs(d.angle.from_above_deg - 20)).toBeLessThanOrEqual(4);
+    expect(d.overlap_percent_after).toBeGreaterThan(d.overlap_percent_before);
+    expect(d.overlap_percent_after).toBeGreaterThan(95);
+    const depth = (name: string) => d.depths.find((x: { name: string }) => x.name === name).to_mm;
+    expect(Math.abs(depth('Bracket') - 30)).toBeLessThan(5);
+    expect(Math.abs(depth('Block') - 50)).toBeLessThan(8);
+    // and the design took them
+    const bracket = Object.values(store.doc.nodes).find((n) => n.name === 'Bracket') as { params: { height: number } };
+    expect(bracket.params.height).toBeCloseTo(depth('Bracket'), 1);
+    engine.dispose();
+  });
+
+  it('says a square-on picture shows no depth, and changes nothing', async () => {
+    const truth = setup([]);
+    build(truth.store, 30, 50);
+    const px = await photoOf(truth.store, truth.engine, 0, 0);
+    truth.engine.dispose();
+    const { store, engine, ctx } = setup([ref(px, 'side.png')]);
+    build(store, 10, 90);
+    const d = JSON.parse((await executeTool(ctx, 'fit_to_image', { turn: [0, 0] })).content as string);
+    expect(d.notes.join(' ')).toMatch(/shows next to nothing of the depth/);
+    expect(d.depths.every((x: { unchanged?: boolean }) => x.unchanged)).toBe(true);
+    engine.dispose();
+  });
+
+  it('stretches a turned picture back before tracing it', async () => {
+    const px = painted(240, 160, (x, y) => (x > 70 && x < 170 && y > 40 && y < 120 ? [90, 95, 110] : null));
+    const { ctx, engine } = setup([ref(px, 'turned.png')]);
+    const plain = JSON.parse((await executeTool(ctx, 'trace_image', { height_mm: 80 })).content as string);
+    const turned = JSON.parse((await executeTool(ctx, 'trace_image', { height_mm: 80, turned: [60, 0] })).content as string);
+    expect(turned.size_mm[0] / plain.size_mm[0]).toBeCloseTo(2, 1);
+    expect(turned.notes.join(' ')).toMatch(/stretched 2 times across/);
+    engine.dispose();
+  });
+});

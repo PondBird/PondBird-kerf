@@ -75,7 +75,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   slot: ['length', 'width', 'height'],
   hole: ['size', 'diameter', 'fit', 'head', 'depth'],
   gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
-  extrude: ['points', 'holes', 'height', 'corner_radius', 'wall', 'open_top'],
+  extrude: ['points', 'holes', 'height', 'corner_radius', 'edge_radius', 'chamfer', 'wall', 'open_top'],
   revolve: ['points', 'angle', 'smooth', 'sides', 'sides_turn'],
   sweep: ['diameter', 'path'],
   wedge: ['width', 'depth', 'height'],
@@ -283,8 +283,14 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.holes = (Array.isArray(p.holes) ? p.holes : []).map((h, i) => polygon(`holes[${i}]`, h));
       out.height = pos('height', p.height);
       out.corner_radius = nonNeg('corner_radius', p.corner_radius);
+      // the edges round its two flat faces
+      if (p.edge_radius !== undefined) out.edge_radius = nonNeg('edge_radius', p.edge_radius);
+      if (p.chamfer !== undefined) out.chamfer = nonNeg('chamfer', p.chamfer);
+      if ((out.edge_radius ?? 0) > 0 && (out.chamfer ?? 0) > 0) throw new Error('Use edge_radius or chamfer, not both: set one of them to 0');
+      if (Math.max(out.edge_radius ?? 0, out.chamfer ?? 0) * 2 >= out.height) throw new Error(`edge_radius and chamfer must be less than half the height (${out.height / 2} mm)`);
       const xs = out.points.map((q) => q[0]), ys = out.points.map((q) => q[1]);
       hollow(out, p, Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)), out.height);
+      if (out.wall! > 0 && Math.max(out.edge_radius ?? 0, out.chamfer ?? 0) > 0) throw new Error('A hollow extrusion cannot have rounded or bevelled face edges: set wall to 0, or edge_radius and chamfer to 0');
       break;
     }
     case 'revolve': {
