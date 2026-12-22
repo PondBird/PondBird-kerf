@@ -5,6 +5,7 @@ import { executeTool, modelState, toolDefinitions, type ToolContext } from './to
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
 import { imageNote } from './images';
 import { pictureRef } from './picture';
+import { PictureCheck } from './picture-check';
 
 export { AssistantError, type AgentEvents, type Effort };
 
@@ -123,6 +124,9 @@ export class DesignAssistant implements AssistantBackend {
     });
 
     store.beginBatch('Assistant changes');
+    // a reply built from a picture is compared with it before it ends
+    const check = new PictureCheck(store.doc, images.length > 0);
+    const hasBodies = () => store.doc.order.some((id) => store.doc.nodes[id]?.visible);
     try {
       let retries = 0;
       for (let step = 0; step < MAX_STEPS; step++) {
@@ -175,7 +179,13 @@ export class DesignAssistant implements AssistantBackend {
         if (message.stop_reason === 'pause_turn') continue;
 
         const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
-        if (toolUses.length === 0) return;
+        if (toolUses.length === 0) {
+          const remind = message.stop_reason === 'end_turn' && !signal.aborted ? check.reminder(store.doc, hasBodies(), false) : null;
+          if (!remind) return;
+          events.onText('\n\n');
+          this.messages.push({ role: 'user', content: [{ type: 'text', text: remind }] });
+          continue;
+        }
 
         if (message.stop_reason === 'max_tokens') {
           // A tool input cut off by the output limit may parse as a valid but truncated object.
@@ -198,6 +208,7 @@ export class DesignAssistant implements AssistantBackend {
           }
           const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures.map(pictureRef) }, t.name, t.input, signal);
           events.onToolDone(t.id, t.name, outcome);
+          check.ran(t.name, t.input, outcome, store.doc);
           results.push({ type: 'tool_result', tool_use_id: t.id, content: outcome.content, ...(outcome.isError ? { is_error: true } : {}) });
         }
         this.messages.push({ role: 'user', content: results });

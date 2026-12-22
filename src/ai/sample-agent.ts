@@ -8,7 +8,8 @@ import { getSample, type SampleError, type SampleFn, type SampleTool, type Turn 
 import { buildPrompt } from './prompt';
 import { describeDesign, describeNode, executeTool, modelState, type ToolContext, type ToolOutcome } from './tools';
 import { imageNote } from './images';
-import { pictureRef } from './picture';
+import { dataUrlBlob, pictureRef } from './picture';
+import { PictureCheck } from './picture-check';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -129,6 +130,8 @@ export class SampleAssistant implements AssistantBackend {
 
   /** Pictures attached in this conversation, for the image steps. */
   private pictures: ChatImage[] = [];
+  /** The picture check for the reply in progress. */
+  private check: PictureCheck | null = null;
 
   reset() {
     this.turns = [];
@@ -165,6 +168,9 @@ export class SampleAssistant implements AssistantBackend {
     events.onStep();
 
     store.beginBatch('Assistant changes');
+    // a reply built from a picture is compared with it before it ends
+    const check = new PictureCheck(store.doc, images.length > 0);
+    this.check = check;
     try {
       let reply: string;
       let applied: ModelTier | undefined;
@@ -180,6 +186,7 @@ export class SampleAssistant implements AssistantBackend {
         reply = result.text;
         applied = result.modelTierApplied;
         if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
+        else if (!signal.aborted) reply += await this.followUp(sample, latest, reply, log, call, events, signal, tier, limits.tools.maxCount, limits.images?.maxCount ?? 0);
       } else {
         reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
       }
@@ -199,7 +206,67 @@ export class SampleAssistant implements AssistantBackend {
       if (err.kind === 'unavailable') SampleAssistant.blocked = err;
       throw err;
     } finally {
+      this.check = null;
       store.endBatch();
+    }
+  }
+
+  /**
+   * When the reply built or changed the design from a picture, compares the two
+   * here (free: it runs in the page). If the reply left that out, or the comparison
+   * does not pass, Claude gets one more call with the comparison picture (the
+   * differences coloured and numbered) to fix them. Returns what it adds to the reply.
+   */
+  private async followUp(
+    sample: SampleFn, latest: string, reply: string, log: string[], call: number, events: AgentEvents,
+    signal: AbortSignal, tier: ModelTier, maxTools: number, maxImages: number,
+  ): Promise<string> {
+    const check = this.check;
+    const { store } = this.ctx;
+    if (!check?.active) return '';
+    const hasBodies = store.doc.order.some((id) => store.doc.nodes[id]?.visible);
+    const unchecked = check.unchecked(store.doc, hasBodies);
+    if (!unchecked && !check.failedEarly(store.doc)) return '';
+    // the comparison again, here, with its picture
+    const rowId = `${call}.check`;
+    events.onToolStart(rowId, 'compare_with_image');
+    const asked = check.last?.input ?? {};
+    const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures.map(pictureRef) }, 'compare_with_image', {
+      ...('image' in asked ? { image: asked.image } : {}),
+      ...('focus_ids' in asked ? { focus_ids: asked.focus_ids } : {}),
+      ...('region' in asked ? { region: asked.region } : {}),
+      ...('background' in asked ? { background: asked.background } : {}),
+      view: (asked.view as string | undefined) ?? 'auto', show: true,
+    }, signal);
+    events.onToolDone(rowId, 'compare_with_image', outcome);
+    if (outcome.isError) return '';
+    log.push(outcome.summary);
+    check.ran('compare_with_image', asked, outcome, store.doc);
+    if (!check.last || check.last.pass || signal.aborted) return '';
+    const withPicture = !!outcome.image && maxImages > 0;
+    const ask = [
+      `[Kerf check] Kerf compared your design with the picture: ${check.last.overlap}% overlap, so it does not pass yet (98% and no numbered differences).`,
+      withPicture ? 'The comparison is attached. Left: the user\'s picture, red where it has material your design lacks, blue where your design has material it does not, numbered as below, with your design\'s outline in dark blue. Right: your design from the same view.' : '',
+      `Differences:\n${check.last.differences.join('\n')}`,
+      'Fix them with run_steps, largest first, and end with a compare_with_image step. If one cannot be fixed (perspective in the photo, a hidden side), leave it and say why. The user has already read your last reply: reply in a sentence or two with what you changed.',
+      modelState(store.doc, this.ctx.engine, store.selection),
+    ].filter(Boolean).join('\n\n');
+    const input = [...this.input(latest), { role: 'assistant' as const, content: reply + (log.length ? `\n\n[Kerf: steps run during this reply: ${log.join('; ')}]` : '') }, { role: 'user' as const, content: ask }];
+    events.onText('\n\n');
+    try {
+      const more = await sample(input, {
+        tools: this.tools(call + 0.5, events, log, maxTools),
+        modelTier: tier,
+        cache: false,
+        signal,
+        ...(withPicture ? { images: [dataUrlBlob(outcome.image!)] } : {}),
+        onText: ({ delta }) => events.onText(delta),
+      });
+      return `\n\n${more.text}`;
+    } catch (e) {
+      // the first reply stands; only a Stop ends the turn here
+      if (isSampleError(e) && e.code === 'cancelled') throw e;
+      return '';
     }
   }
 
@@ -295,6 +362,7 @@ export class SampleAssistant implements AssistantBackend {
         ? await this.stressTest(input, signal)
         : await executeTool(this.toolCtx(), op, input, signal);
       events.onToolDone(rowId, op, outcome);
+      this.check?.ran(op, input, outcome, this.ctx.store.doc);
       log.push(outcome.summary);
       if (outcome.isError) return failAt(`${op}: ${contentText(outcome)}`);
       const data = parseData(outcome);

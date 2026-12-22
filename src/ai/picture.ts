@@ -111,12 +111,34 @@ async function loadImage(url: string): Promise<ImageBitmap> {
   return createImageBitmap(blob);
 }
 
+/** A JPEG data URL as a Blob, without a request (decoded here). */
+export function dataUrlBlob(url: string): Blob {
+  const [head, body] = url.split(',', 2);
+  const type = /data:([^;,]+)/.exec(head)?.[1] ?? 'image/jpeg';
+  const bin = atob(body ?? '');
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
+/** What to draw over the picture: each compared pixel's difference, placed over the picture, and numbered spots. */
+export interface DiffOverlay {
+  /** 0 the same, 1 only in the picture, 2 only in the design. */
+  data: Uint8Array;
+  width: number;
+  height: number;
+  /** Where its frame lies on the picture, in the picture's pixels. */
+  x0: number; y0: number; x1: number; y1: number;
+  labels: Array<{ n: number; x: number; y: number }>;
+}
+
 /**
- * Side by side: the picture cut round its subject with the design's outline drawn
- * over it (scaled to the subject's height and centred on it), and a render of the
- * design from the same view.
+ * Side by side: the picture cut round its subject with the differences coloured
+ * over it (red where the picture has material the design does not, blue the other
+ * way) and numbered, the design's outline in dark blue, and a render of the design
+ * from the same view.
  */
-export async function drawComparison(px: Pixels, crop: { x0: number; y0: number; x1: number; y1: number }, outline: Vec2[][], render: string, viewName: string): Promise<string> {
+export async function drawComparison(px: Pixels, crop: { x0: number; y0: number; x1: number; y1: number }, outline: Vec2[][], render: string, viewName: string, overlay?: DiffOverlay): Promise<string> {
   const H = 440, gap = 16, head = 26;
   const cw = crop.x1 - crop.x0, ch = crop.y1 - crop.y0;
   // a tall, narrow subject is drawn smaller rather than stretched sideways
@@ -132,15 +154,72 @@ export async function drawComparison(px: Pixels, crop: { x0: number; y0: number;
   g.fillRect(0, 0, W, H + head);
   const ox = Math.round((leftW - picW) / 2), oy = head + Math.round((H - picH) / 2);
   g.drawImage(put(px) as CanvasImageSource, crop.x0, crop.y0, cw, ch, ox, oy, picW, picH);
-  const moved = outline.map((ring) => ring.map(([x, y]) => [ox + (x - crop.x0) * s, oy + (y - crop.y0) * s] as Vec2));
-  strokeRings(g, moved, '#1f6fff', 2.5);
+  if (overlay) {
+    // the picture faded, so the coloured differences stand out on any colour of subject
+    g.fillStyle = 'rgba(255,255,255,0.55)';
+    g.fillRect(ox, oy, picW, picH);
+  }
+  const at = (x: number, y: number): Vec2 => [ox + (x - crop.x0) * s, oy + (y - crop.y0) * s];
+  g.save();
+  g.beginPath();
+  g.rect(ox, oy, picW, picH);
+  g.clip();
+  if (overlay) {
+    const { el: ov, g: og } = canvas(overlay.width, overlay.height);
+    const img = og.createImageData(overlay.width, overlay.height);
+    for (let i = 0; i < overlay.data.length; i++) {
+      const v = overlay.data[i];
+      if (!v) continue;
+      const k = i * 4;
+      if (v === 1) { img.data[k] = 225; img.data[k + 1] = 20; img.data[k + 2] = 30; img.data[k + 3] = 225; }
+      else { img.data[k] = 0; img.data[k + 1] = 95; img.data[k + 2] = 255; img.data[k + 3] = 225; }
+    }
+    og.putImageData(img, 0, 0);
+    const [ax, ay] = at(overlay.x0, overlay.y0), [bx, by] = at(overlay.x1, overlay.y1);
+    g.imageSmoothingEnabled = false;
+    g.drawImage(ov as CanvasImageSource, ax, ay, bx - ax, by - ay);
+    g.imageSmoothingEnabled = true;
+  }
+  strokeRings(g, outline.map((ring) => ring.map(([x, y]) => at(x, y))), overlay ? '#0b2a6b' : '#1f6fff', overlay ? 1.5 : 2.5);
+  g.restore();
+  if (overlay) {
+    g.font = 'bold 13px sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    // each number just outside its spot, away from the middle, with a short line to it
+    const [mx, my] = [ox + picW / 2, oy + picH / 2];
+    for (const l of overlay.labels) {
+      const [x, y] = at(l.x, l.y);
+      const d = Math.hypot(x - mx, y - my) || 1;
+      const lx = Math.min(Math.max(x + ((x - mx) / d) * 20, ox + 10), ox + picW - 10);
+      const ly = Math.min(Math.max(y + ((y - my) / d) * 20, oy + 10), oy + picH - 10);
+      g.strokeStyle = '#1b2a44';
+      g.lineWidth = 1.2;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(lx, ly);
+      g.stroke();
+      const cx = lx, cy = ly;
+      g.fillStyle = '#ffffff';
+      g.strokeStyle = '#1b2a44';
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.arc(cx, cy, 9, 0, 2 * Math.PI);
+      g.fill();
+      g.stroke();
+      g.fillStyle = '#1b2a44';
+      g.fillText(String(l.n), cx, cy + 0.5);
+    }
+    g.textAlign = 'left';
+    g.textBaseline = 'alphabetic';
+  }
   if (bmp) {
     g.drawImage(bmp, leftW + gap, head, rightW, H);
     bmp.close();
   }
   g.fillStyle = '#1b2a44';
   g.font = '14px sans-serif';
-  g.fillText('Picture, model outline in blue', 4, 18, leftW - 8);
+  g.fillText(overlay ? 'Picture: red only here, blue only in model' : 'Picture, model outline in blue', 4, 18, leftW - 8);
   if (bmp) g.fillText(`Model, ${viewName} view`, leftW + gap + 4, 18, W - leftW - gap - 8);
   return toDataUrl(el);
 }

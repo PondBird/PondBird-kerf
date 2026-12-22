@@ -430,6 +430,20 @@ export interface Band {
   model_mm: number;
 }
 
+/** One place where the picture and the design differ. */
+export interface Spot {
+  n: number;
+  /** picture: the picture has material the design does not; model: the other way. */
+  kind: 'picture' | 'model';
+  /** In the compared frame (pixels, y down). */
+  cx: number;
+  cy: number;
+  /** Area in mm² and how far it reaches across, mm, at the design's scale. */
+  area_mm2: number;
+  depth_mm: number;
+  text: string;
+}
+
 export interface Comparison {
   /** Overlap of the two silhouettes, scaled to the same height and centred: 1 is a perfect match. */
   overlap: number;
@@ -437,8 +451,149 @@ export interface Comparison {
   model_aspect: number;
   rows: Band[];
   columns: Band[];
-  /** The largest differences, in words. */
+  /** The largest differences, in words; the numbered spots first. */
   differences: string[];
+  spots: Spot[];
+  /** True at 98% overlap with no difference over 1.5% of the height. */
+  pass: boolean;
+  /** Each compared pixel: 0 the same, 1 only in the picture, 2 only in the design. */
+  diff: Mask;
+  /** Where the photo's subject sits in the compared frame: its left edge and width there. */
+  frame: { photoLeft: number; photoWidth: number };
+}
+
+const SIDES = ['left', 'right', 'top', 'bottom'] as const;
+
+/**
+ * Finds the places where two same-sized masks differ, as numbered spots in words:
+ * a rounded or square corner (with the radius it suggests), an opening one has and
+ * the other fills in, or a side sticking out (how far, over which stretch).
+ */
+function findSpots(p: (x: number, y: number) => number, m: (x: number, y: number) => number, W: number, H: number, mm: number): { spots: Spot[]; diff: Uint8Array; worst: number } {
+  const diff = new Uint8Array(W * H);
+  let x0 = W, y0 = H, x1 = 0, y1 = 0, union = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const a = p(x, y), b = m(x, y);
+    if (a || b) { union++; x0 = Math.min(x0, x); x1 = Math.max(x1, x + 1); y0 = Math.min(y0, y); y1 = Math.max(y1, y + 1); }
+    if (a && !b) diff[y * W + x] = 1; else if (b && !a) diff[y * W + x] = 2;
+  }
+  const inUnion = (x: number, y: number) => x >= 0 && y >= 0 && x < W && y < H && (p(x, y) || m(x, y));
+  // hairlines along an edge (a pixel of anti-aliasing) are not differences, and must
+  // not join two real ones: keep what survives an opening, then grow each piece
+  // back over its own pixels by up to two steps
+  const raw = diff.slice();
+  const same = (i: number, k: number) => i >= 0 && i < raw.length && raw[i] === k;
+  const core = new Uint8Array(W * H);
+  for (let i = 0; i < raw.length; i++) {
+    const k = raw[i];
+    if (!k) continue;
+    const x = i % W;
+    if (x > 0 && x < W - 1 && same(i - 1, k) && same(i + 1, k) && same(i - W, k) && same(i + W, k)) core[i] = k;
+  }
+  diff.fill(0);
+  let front: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!core[i]) continue;
+    const x = i % W;
+    for (const j of [i, i - W, i + W, ...(x > 0 ? [i - 1] : []), ...(x < W - 1 ? [i + 1] : [])]) {
+      if (same(j, raw[i]) && !diff[j]) { diff[j] = raw[i]; front.push(j); }
+    }
+  }
+  for (let step = 0; step < 2; step++) {
+    const next: number[] = [];
+    for (const i of front) {
+      const x = i % W;
+      for (const j of [i - W, i + W, ...(x > 0 ? [i - 1] : []), ...(x < W - 1 ? [i + 1] : [])]) {
+        if (same(j, diff[i]) && !diff[j]) { diff[j] = diff[i]; next.push(j); }
+      }
+    }
+    front = next;
+  }
+  const seen = new Uint8Array(W * H);
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
+  const found: Array<Omit<Spot, 'n'> & { thick: number }> = [];
+  let worst = 0;
+  for (let start = 0; start < diff.length; start++) {
+    if (!diff[start] || seen[start]) continue;
+    const kind = diff[start];
+    const stack = [start];
+    seen[start] = 1;
+    const cells: number[] = [];
+    let open = false;
+    while (stack.length) {
+      const i = stack.pop()!;
+      cells.push(i);
+      const x = i % W, y = (i / W) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const xx = x + dx, yy = y + dy;
+        if (!inUnion(xx, yy)) { open = true; continue; }
+        const j = yy * W + xx;
+        if (diff[j] === kind && !seen[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+    // how far it reaches: the longest run across it each way
+    const rowRun = new Map<number, number>(), colRun = new Map<number, number>();
+    let sx = 0, sy = 0, rx0 = W, rx1 = 0, ry0 = H, ry1 = 0;
+    for (const i of cells) {
+      const x = i % W, y = (i / W) | 0;
+      rowRun.set(y, (rowRun.get(y) ?? 0) + 1);
+      colRun.set(x, (colRun.get(x) ?? 0) + 1);
+      sx += x + 0.5; sy += y + 0.5;
+      rx0 = Math.min(rx0, x); rx1 = Math.max(rx1, x + 1); ry0 = Math.min(ry0, y); ry1 = Math.max(ry1, y + 1);
+    }
+    const across = Math.max(...rowRun.values()), down = Math.max(...colRun.values());
+    const thick = Math.min(across, down);
+    if (thick < 2 || cells.length < 6) continue;
+    worst = Math.max(worst, thick);
+    const cx = sx / cells.length, cy = sy / cells.length;
+    const area = cells.length * mm * mm;
+    // where, in the design's mm: across from its left, up from its bottom
+    const xmm = (v: number) => r1((v - x0) * mm), zmm = (v: number) => r1((y1 - v) * mm);
+    const fx = (cx - x0) / bw, fy = (cy - y0) / bh;
+    const horiz = fx < 1 / 3 ? 'left' : fx > 2 / 3 ? 'right' : '';
+    const vert = fy < 1 / 3 ? 'top' : fy > 2 / 3 ? 'bottom' : '';
+    const place = vert && horiz ? `${vert}-${horiz}` : vert || horiz || 'middle';
+    const inPic = kind === 1;
+    let text: string;
+    let depth = thick * mm;
+    // a corner difference reaches both sides that meet there; a notch reaches only one
+    const reach = 3;
+    const inCorner = (rx0 - x0 <= reach || x1 - rx1 <= reach) && (ry0 - y0 <= reach || y1 - ry1 <= reach)
+      && (rx1 - rx0) < 0.45 * bw && (ry1 - ry0) < 0.45 * bh && !!horiz && !!vert;
+    if (!open) {
+      const size = `${r1((rx1 - rx0) * mm)} × ${r1((ry1 - ry0) * mm)} mm`;
+      text = inPic
+        ? `The design has an opening about ${size} at the ${place} (around ${xmm(cx)} mm from the left, ${zmm(cy)} mm up) where the picture is solid.`
+        : `The picture has an opening about ${size} at the ${place} (around ${xmm(cx)} mm from the left, ${zmm(cy)} mm up) that the design fills in.`;
+      depth = Math.max(rx1 - rx0, ry1 - ry0) * mm;
+    } else if (inCorner) {
+      const radius = r1(Math.sqrt(area / (1 - Math.PI / 4)));
+      text = inPic
+        ? `At the ${place} corner the picture is square or sharper and the design is rounded or cut off (by about r ${radius} mm).`
+        : `At the ${place} corner the picture is rounded or cut off (about r ${radius} mm if round) and the design is squarer.`;
+    } else {
+      // the side it is on: the one its middle is nearest
+      const dist = { left: cx - x0, right: x1 - cx, top: cy - y0, bottom: y1 - cy };
+      const side = SIDES.reduce((a, b) => (dist[b] < dist[a] ? b : a));
+      const upright = side === 'left' || side === 'right';
+      depth = (upright ? across : down) * mm;
+      const stretch = upright
+        ? `from ${Math.round((100 * (y1 - ry1)) / bh)}% to ${Math.round((100 * (y1 - ry0)) / bh)}% of the height (${zmm(ry1)}–${zmm(ry0)} mm up)`
+        : `from ${Math.round((100 * (rx0 - x0)) / bw)}% to ${Math.round((100 * (rx1 - x0)) / bw)}% of the width (${xmm(rx0)}–${xmm(rx1)} mm from the left)`;
+      const span = upright ? (ry1 - ry0) / bh : (rx1 - rx0) / bw;
+      text = span >= 0.8
+        ? `Along the ${side} side, ${stretch}, the ${inPic ? 'picture' : 'design'} reaches up to ${r1(depth)} mm further out than the ${inPic ? 'design' : 'picture'}.`
+        : inPic
+          ? `On the ${side} side, ${stretch}, the picture has a part sticking out up to ${r1(depth)} mm (a tab, boss or bump) that the design lacks.`
+          : `On the ${side} side, ${stretch}, the picture is cut in up to ${r1(depth)} mm deep (a notch or step) where the design is solid.`;
+    }
+    found.push({ kind: inPic ? 'picture' : 'model', cx, cy, area_mm2: r1(area), depth_mm: r1(depth), text, thick });
+  }
+  void union;
+  found.sort((a, b) => b.area_mm2 * Math.sqrt(b.thick) - a.area_mm2 * Math.sqrt(a.thick));
+  const spots = found.slice(0, 6).map(({ thick: _t, ...f }, i) => ({ n: i + 1, ...f }));
+  return { spots, diff, worst };
 }
 
 /**
@@ -478,33 +633,23 @@ export function compareSilhouettes(photo: Mask, model: Silhouette, bands = 10): 
     columns.push({ from: (100 * k) / bands, to: (100 * (k + 1)) / bands, photo_mm: r1((sp / n) * mm), model_mm: r1((sm / n) * mm) });
   }
   const photoAspect = (pb.x1 - pb.x0) / (pb.y1 - pb.y0), modelAspect = (mb.x1 - mb.x0) / (mb.y1 - mb.y0);
-  const found: Array<{ size: number; text: string }> = [];
-  const pct = (a: number, b: number) => Math.round((100 * (a - b)) / Math.max(b, 1e-6));
-  const heightMm = (mb.y1 - mb.y0) * model.mm, widthMm = W * mm;
-  // wrong proportions overall come first: they explain the bands
-  if (Math.abs(photoAspect / modelAspect - 1) > 0.05) {
-    found.push({ size: Infinity, text: `Overall, the photo's subject is ${photoAspect > modelAspect ? 'wider' : 'narrower'} for its height: width ÷ height ${r1(photoAspect * 100) / 100} in the photo, ${r1(modelAspect * 100) / 100} in the model (at this height it would be ${r1(heightMm * photoAspect)} mm wide, not ${r1(heightMm * modelAspect)} mm).` });
+  const heightMm = (mb.y1 - mb.y0) * model.mm;
+  const overall: string[] = [];
+  // wrong proportions overall come first: they explain the rest
+  if (Math.abs(photoAspect / modelAspect - 1) > 0.03) {
+    overall.push(`Overall, the photo's subject is ${photoAspect > modelAspect ? 'wider' : 'narrower'} for its height: width ÷ height ${r1(photoAspect * 100) / 100} in the photo, ${r1(modelAspect * 100) / 100} in the model (at this height it would be ${r1(heightMm * photoAspect)} mm wide, not ${r1(heightMm * modelAspect)} mm).`);
   }
-  for (const b of rows) {
-    const d = b.photo_mm - b.model_mm;
-    if (Math.abs(d) < Math.max(0.6, 0.04 * widthMm)) continue;
-    const z0 = r1((b.from / 100) * heightMm), z1 = r1((b.to / 100) * heightMm);
-    const what = b.model_mm < 0.05 ? 'there is subject in the photo but no model' : b.photo_mm < 0.05 ? 'the model has material the photo does not' : `the photo is ${Math.abs(pct(b.photo_mm, b.model_mm))}% ${d > 0 ? 'wider' : 'narrower'}`;
-    found.push({ size: Math.abs(d) / Math.max(1e-6, widthMm), text: `From ${b.from}% to ${b.to}% of the height (about ${z0}–${z1} mm up the model), ${what}: ${b.photo_mm} mm across against ${b.model_mm} mm.` });
-  }
-  for (const b of columns) {
-    const d = b.photo_mm - b.model_mm;
-    if (Math.abs(d) < Math.max(0.6, 0.04 * heightMm)) continue;
-    const x0 = r1((b.from / 100) * widthMm), x1 = r1((b.to / 100) * widthMm);
-    const what = b.model_mm < 0.05 ? 'there is subject in the photo but no model' : b.photo_mm < 0.05 ? 'the model has material the photo does not' : `the photo is ${Math.abs(pct(b.photo_mm, b.model_mm))}% ${d > 0 ? 'taller' : 'shorter'}`;
-    found.push({ size: Math.abs(d) / Math.max(1e-6, heightMm), text: `From ${b.from}% to ${b.to}% of the width from the left (about ${x0}–${x1} mm across), ${what}: ${b.photo_mm} mm tall against ${b.model_mm} mm.` });
-  }
-  found.sort((a, b) => b.size - a.size);
+  const { spots, diff, worst } = findSpots(p, m, W, H, mm);
+  const overlap = either ? both / either : 0;
   return {
-    overlap: either ? both / either : 0,
+    overlap,
     photo_aspect: Math.round(photoAspect * 1000) / 1000,
     model_aspect: Math.round(modelAspect * 1000) / 1000,
     rows, columns,
-    differences: found.slice(0, 5).map((f) => f.text),
+    differences: [...overall, ...spots.map((s) => `${s.n}. ${s.text}`)],
+    spots,
+    pass: overlap >= 0.98 && worst < Math.max(3, 0.015 * H) && !overall.length,
+    diff: { data: diff, width: W, height: H },
+    frame: { photoLeft: offP, photoWidth: P.width },
   };
 }

@@ -10,6 +10,7 @@ import {
 import { cleanOutline, pathLength } from '../core/curves';
 import { drawComparison, drawTrace, type PictureRef } from './picture';
 import { compareSilhouettes, cropPixels, findSubject, maskBox, sideProfile, silhouette, simplifyTo, traceOutline, transpose, type Subject } from './vision';
+import { fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
 import { profileOutline, type ProfileSpec } from '../core/profile';
 import { MATERIALS } from '../core/materials';
 import { combineBodies, type CombineResult } from '../core/join';
@@ -362,7 +363,8 @@ export const schemas = {
     axis: z.enum(['vertical', 'horizontal']).describe('revolve: the object\'s axis in the picture (default vertical, standing up)').optional(),
     create: z.object({
       thickness: num('outline: how thick to make the part (its extrude height)').optional(),
-      smooth: z.boolean().describe('revolve: a smooth curve through the profile (default true)').optional(),
+      as: z.enum(['auto', 'outline']).describe('auto (default): when shape_fit finds a simple shape that matches (a circle, rectangle, regular polygon; a cylinder or cone for revolve), make that exact shape; otherwise the traced outline. outline: always the traced outline or profile').optional(),
+      smooth: z.boolean().describe('revolve: a curve through the profile points (default false: the traced profile already follows its curves, and keeps sharp steps sharp)').optional(),
       position: vec3('World position of the new part (outline: its centre; revolve: the bottom of its axis)').optional(),
       rotation: vec3('Rotation in degrees, e.g. [90, 0, 0] to stand a traced outline up facing the front').optional(),
       name: z.string().optional(),
@@ -372,11 +374,11 @@ export const schemas = {
   }),
   compare_with_image: z.object({
     image: z.number().int().min(1).describe('Which picture in this conversation, counting from 1 (default: the latest)').optional(),
-    view: z.enum(['front', 'back', 'left', 'right', 'top', 'bottom', 'iso']).describe('The view of the design that matches the picture\'s angle (default front)').optional(),
+    view: z.enum(['auto', 'front', 'back', 'left', 'right', 'top', 'bottom', 'iso']).describe('The view of the design that matches the picture\'s angle. auto (default): tries each and uses the one that matches best').optional(),
     focus_ids: z.array(z.string()).describe('Compare only these bodies (default: every visible body)').optional(),
     region: z.array(z.number()).length(4).describe('Look only inside this part of the picture: [left, top, right, bottom] as fractions 0–1').optional(),
     background: z.enum(['auto', 'light', 'dark']).describe('As for trace_image (default auto)').optional(),
-    show: z.boolean().describe('Also return the picture with the design\'s outline drawn over it, beside a render of the design (default true)').optional(),
+    show: z.boolean().describe('Also return the picture with the differences coloured and numbered over it, beside a render of the design (default true)').optional(),
   }),
   revolve: z.object({
     profile: z.array(vec2).min(2).describe('The side view to spin, as [radius, height] points from the bottom up: radius out from the axis (≥ 0), height along it. Trace the outside of the object, e.g. a vase [[0,0],[30,0],[34,20],[22,70],[26,110]]'),
@@ -451,8 +453,8 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   align_bodies: 'Lines bodies up with a reference body by their bounding boxes: centred inside it (x and y centre), flush on a side, stacked on top (z after, with x and y centre), or put beside it. Use it to centre one object within another or line parts up before joining them.',
   add_meshing_gear: 'Adds a spur gear that meshes with a gear in the design: the same module and face width, the given number of teeth, at the right centre distance and turned so the teeth mesh. Returns its id and the ratio.',
   run_mechanism: 'Runs the design\'s motors, servos and fans: works out which bodies turn with which shaft (bodies touching a motor shaft, gears meshing with those, parts centred on a turning axle), which batteries form packs (batteries that touch are wired in series), and the speed, torque and current of everything from the power and loads. Optionally changes the wiring, stepper speeds, servo angles and loads first. Returns per motor: status (running, stalled, off, low-voltage, jammed), rpm, torque, current and the voltage at the motor; per turning body: rpm and the most load it can turn; per battery pack: voltage under load, current and how long it lasts; and notes about gears that nearly mesh or are too close. Use it to answer how fast or how strong a drive is, or to check a gear train after building it.',
-  trace_image: 'Measures a shape from a picture the user attached, exactly, so you do not have to estimate coordinates by eye: finds the subject against its background and returns its outline as [x, y] points in mm (centred, y up, with openings through it), or with mode "revolve" the [radius, height] side profile of a round object standing upright (a vase, bottle, knob, chess piece), scaled to the size you give. Works best on a plain background and a picture taken square on (a silhouette, a drawing, a part on paper, a product shot); use region to pick one thing out of a busy picture. With create it makes the part at once (an extrude or a revolve). Returns the points or the new part, the size, and notes when the result may be unreliable (the subject cut off by the edge, a weak background, one side sticking out such as a handle). Free to run: it reads the picture in the page.',
-  compare_with_image: 'Compares the design with a picture the user attached: draws the design\'s silhouette from a view, scales it to the height of the subject in the picture and reports how much they overlap, their width-to-height proportions, and where they differ most, band by band in mm (for example "from 30% to 40% of the height the picture is 18% wider: 34 mm across against 29 mm"). With show it also returns the picture with the design\'s outline drawn over it beside a render of the design, so you can see both. Use it after building a replica, with the view that matches the picture\'s angle, and fix the largest differences. A picture has no scale and some perspective, so a few percent is normal.',
+  trace_image: 'Measures a shape from a picture the user attached, exactly, so you do not have to estimate coordinates or guess a shape by eye: finds the subject against its background and returns its outline as [x, y] points in mm (centred, y up, with openings through it), or with mode "revolve" the [radius, height] side profile of a round object standing upright (a vase, bottle, knob, chess piece), scaled to the size you give. The outline keeps sharp corners sharp and follows curves smoothly. shape_fit says whether a simple shape really matches (for example "a rectangle 120 × 60 mm with r 8 mm rounded corners matches within 0.4 mm") or that none does, with how far the closest is off: use a box, cylinder or other simple shape only when it fits. features lists the sharp corners and the curves with their radii; hole_shapes says which openings are round holes or slots. Works best on a plain background and a picture taken square on (a silhouette, a drawing, a part on paper, a product shot); use region to pick one thing out of a busy picture. With create it makes the part at once: the matching simple shape when one fits, otherwise an extrude or revolve of the trace. Notes say when the result may be unreliable (the subject cut off by the edge, a weak background, one side sticking out such as a handle). Free to run: it reads the picture in the page.',
+  compare_with_image: 'Checks the design against a picture the user attached: draws the design\'s silhouette from the view that matches best (or the one you give), scales it to the height of the subject in the picture and reports how much they overlap, whether it passes (98% overlap and no real difference left), and each place they differ, numbered and in words: a corner rounded in the picture and square in the design (with the radius), a side sticking out further over a stretch (by how many mm), an opening one has and the other does not. With show (default) it also returns the picture with the differences coloured over it (red: material the picture has and the design lacks; blue: the other way) and numbered, beside a render of the design. Use it after building from a picture and fix the numbered differences until it passes. A picture has no scale and some perspective, so a percent or two is normal.',
   revolve: 'Makes a round part by spinning a side view about an axis, as on a lathe: vases, bottles, cups, knobs, wheels, chess pieces, lamp bases, turned handles. Give the outline of one side as [radius, height] points from the bottom up; the ends are joined to the axis unless to_axis is false. smooth runs a curve through the points, so a few points make an organic shape. For a replica of something round in a photo, trace_image with mode "revolve" measures this profile for you. Returns the id, bounding box, height and largest diameter.',
   loft: 'Makes a solid that blends through cross-sections stacked up its height: a square base to a round top, a bottle or a vase with a changing section, a funnel, a duct transition, a tapered handle, the body of a mouse or a boat hull standing up. Each section is a circle, ellipse, rectangle (with rounded corners), regular polygon or any outline, at its own height and offset. smooth (default) curves through them. Optionally hollow with an open top. Rotate it to lay it along another axis. Returns the id, bounding box and volume.',
   sweep: 'Carries a cross-section along a route: a picture frame moulding, a handrail with a flat or shaped section, a gasket, a curved bracket, a C-channel bent round a corner, a rim. The section is drawn looking along the route where it starts (x to the right, y up) and does not twist along the way. The route is world points; corners can be smooth, bent to a radius or mitred. Fails with a reason if the route bends tighter than the section reaches. Returns the id, bounding box and route length.',
@@ -619,6 +621,72 @@ function subjectNotes(s: Subject): string[] {
   if (s.touchesEdge) out.push('The subject reaches the edge of the picture (or region), so part of it may be cut off.');
   if (s.separation < 0.55) out.push('The subject does not stand out clearly from the background: check the trace with show, or give a region or background.');
   return out;
+}
+
+/** Sharp corners and curves along a traced edge, in mm, for the assistant. */
+function features(edge: FittedLine, s: number, mmPt: (p: Vec2) => Vec2) {
+  return {
+    sharp_corners: edge.corners.length,
+    straight_sided: edge.straight,
+    curves: edge.curves.slice(0, 8).map((c) => ({ at_mm: mmPt(c.at), radius_mm: r(c.radius * s, 1), turn_deg: c.turn })),
+  };
+}
+
+const ARTICLE = (w: string) => (/^[aeiou]/.test(w) ? 'an' : 'a');
+
+/** A fitted simple shape in words and mm. */
+function fitWords(f: ShapeFit, s: number): string {
+  const mm = (v: number) => r(v * s, 1);
+  const turned = f.angle !== undefined && Math.abs(f.angle) >= 0.5 && f.shape !== 'circle' && f.shape !== 'regular polygon' ? `, turned ${r(-f.angle, 1)}°` : '';
+  switch (f.shape) {
+    case 'circle': return `a circle Ø${mm(2 * f.r!)} mm`;
+    case 'rectangle': return `a rectangle ${mm(f.w!)} × ${mm(f.h!)} mm${turned}`;
+    case 'rounded rectangle': return `a rectangle ${mm(f.w!)} × ${mm(f.h!)} mm with r ${mm(f.r!)} mm rounded corners${turned}`;
+    case 'slot': return `a slot ${mm(f.w!)} × ${mm(f.h!)} mm with round ends${turned}`;
+    case 'ellipse': return `an ellipse ${mm(2 * f.a!)} × ${mm(2 * f.b!)} mm${turned}`;
+    case 'regular polygon': return `a regular ${f.sides}-sided polygon ${mm(2 * f.r!)} mm across its corners`;
+    default: return `${ARTICLE(String(f.sides))} ${f.sides}-sided outline with straight sides`;
+  }
+}
+
+function outlineFitReport(fit: { all: ShapeFit[]; best: ShapeFit | null }, s: number, mmPt: (p: Vec2) => Vec2) {
+  const b = fit.best, top = fit.all[0];
+  return {
+    matches: b ? fitWords(b, s) : null,
+    fits: !!b,
+    ...(b ? { centre_mm: mmPt([b.cx, b.cy]) } : {}),
+    advice: b
+      ? `${fitWords(b, s)} matches the outline within ${r(b.off * s, 1)} mm (${r(b.fit * 100, 1)}% overlap), so it can be used for it.`
+      : top
+        ? `No simple shape matches: the closest, ${fitWords(top, s)}, is off by up to ${r(top.off * s, 1)} mm (${r(top.fit * 100, 1)}% overlap). Build from the traced points, not a box or cylinder.`
+        : 'Build from the traced points.',
+    candidates: fit.all.slice(0, 4).map((f) => ({ shape: f.shape, fit_percent: r(f.fit * 100, 1), max_off_mm: r(f.off * s, 1), fits: f.fits })),
+  };
+}
+
+function holeReport(fit: { all: ShapeFit[]; best: ShapeFit | null }, edge: FittedLine, s: number, mmPt: (p: Vec2) => Vec2) {
+  const b = fit.best;
+  if (b) return { shape: b.shape, is: fitWords(b, s), centre_mm: mmPt([b.cx, b.cy]), ...(b.shape === 'circle' ? { diameter_mm: r(2 * b.r! * s, 2) } : {}) };
+  let x = 0, y = 0;
+  for (const p of edge.points) { x += p[0]; y += p[1]; }
+  return { shape: 'outline', is: 'an irregular opening (traced)', centre_mm: mmPt([x / edge.points.length, y / edge.points.length]) };
+}
+
+function profileFitReport(fit: { all: ProfileFit[]; best: ProfileFit | null }, s: number, height: number) {
+  const words = (f: ProfileFit) => (f.shape === 'cylinder'
+    ? `a cylinder Ø${r(2 * f.bottom * s, 1)} × ${r(height, 1)} mm`
+    : `a cone from Ø${r(2 * f.bottom * s, 1)} at the bottom to Ø${r(2 * f.top * s, 1)} at the top, ${r(height, 1)} mm tall`);
+  const b = fit.best, top = fit.all[0];
+  return {
+    matches: b ? words(b) : null,
+    fits: !!b,
+    advice: b
+      ? `${words(b)} matches the profile within ${r(b.off * s, 1)} mm, so it can be used for it.`
+      : top
+        ? `No straight-sided shape matches: the closest, ${words(top)}, is off by up to ${r(top.off * s, 1)} mm. Build from the traced profile (a revolve), not a cylinder or cone.`
+        : 'Build from the traced profile.',
+    candidates: fit.all.map((f) => ({ shape: f.shape, fit_percent: r(f.fit * 100, 1), max_off_mm: r(f.off * s, 1), fits: f.fits })),
+  };
 }
 
 const canDraw = () => typeof document !== 'undefined' && typeof createImageBitmap === 'function';
@@ -996,8 +1064,11 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
         if (bw < 8 || bh < 8) throw new Error('The subject found is only a few pixels across. Give a region round it, or background "light" or "dark".');
         const notes = subjectNotes(subject);
+        if (Math.max(bw, bh) < 120) notes.push(`The subject is only ${Math.max(bw, bh)} pixels across here, so small details and radii are approximate; a picture where it fills more of the frame, or a region round it, measures closer.`);
         const detail = (input.detail ?? 'medium') as 'low' | 'medium' | 'high';
-        const eps = { low: 2.2, medium: 1.2, high: 0.7 }[detail];
+        const tol = { low: 0.8, medium: 0.35, high: 0.2 }[detail];
+        const most = { low: 120, medium: 300, high: 400 }[detail];
+        const as = input.create?.as ?? 'auto';
         const picture = { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name };
         let shown: Array<[number, number]>[] = [];
         let line: Array<[number, number]> | undefined;
@@ -1009,53 +1080,114 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           const tall = prof.points[prof.points.length - 1][1];
           const widest = 2 * Math.max(...prof.points.map((p) => p[0]));
           const s = input.height_mm ? input.height_mm / tall : input.width_mm ? input.width_mm / widest : 100 / tall;
-          const simple = simplifyTo(prof.points, eps, { low: 16, medium: 32, high: 64 }[detail], false);
-          const profile = simple.map(([rad, z]) => [r(rad * s, 2), r(z * s, 2)] as Vec2);
+          // sharp steps kept sharp, curves followed closely
+          const edge = fitEdge(prof.points, { closed: false, tol, most: most >> 1 });
+          const profile = edge.points.map(([rad, z]) => [r(Math.max(0, rad) * s, 2), r(z * s, 2)] as Vec2);
+          const pf = fitProfile(prof.points);
           if (prof.lopsided > 0.12) notes.push(`One side reaches out further than the other over ${Math.round(prof.lopsided * 100)}% of the height (a handle or spout, or the picture is not square on). The profile follows the nearer side, so add the handle separately: a pipe suits a mug's handle.`);
+          const shapeFit = profileFitReport(pf, s, tall * s);
           // the axis and the profile, drawn back on the picture
           if (!flip) {
             const bottom = b.y1;
             line = [[ox + prof.axis, oy + b.y0], [ox + prof.axis, oy + b.y1]];
-            shown = [[...simple.map(([rad, z]) => [ox + prof.axis + rad, oy + bottom - z] as [number, number]), ...[...simple].reverse().map(([rad, z]) => [ox + prof.axis - rad, oy + bottom - z] as [number, number])]];
+            shown = [[...edge.points.map(([rad, z]) => [ox + prof.axis + rad, oy + bottom - z] as [number, number]), ...[...edge.points].reverse().map(([rad, z]) => [ox + prof.axis - rad, oy + bottom - z] as [number, number])]];
           }
-          data = { picture, mode, profile, height_mm: r(tall * s, 1), largest_diameter_mm: r(widest * s, 1), points: profile.length, notes };
+          data = {
+            picture, mode, height_mm: r(tall * s, 1), largest_diameter_mm: r(widest * s, 1),
+            shape_fit: shapeFit,
+            profile, points: profile.length,
+            features: features(edge, s, (p) => [r(p[0] * s, 1), r(p[1] * s, 1)]),
+            notes,
+          };
           summary = `Traced the side profile in ${pic.name}`;
           if (input.create) {
-            const made = await executeTool({ ...ctx, pictures: undefined }, 'revolve', {
-              profile, smooth: input.create.smooth ?? true, position: input.create.position, name: input.create.name ?? 'Traced turned part',
-              material: input.create.material, axis: 'z',
-            }, signal);
-            if (made.isError) return made;
-            const madeData = JSON.parse(made.content as string);
-            data = { id: madeData.id, ...data, profile: `${profile.length} points (now in the part)`, made: madeData };
-            summary = `Traced ${pic.name} and made ${(data.made as { name: string }).name}`;
+            const name = input.create.name ?? 'Traced turned part';
+            const base = (input.create.position as Vec3 | undefined) ?? [0, 0, 0];
+            let made: Record<string, unknown>;
+            if (as === 'auto' && pf.best) {
+              const h = tall * s;
+              const shape: ShapeType = pf.best.shape === 'cylinder' ? 'cylinder' : 'cone';
+              const params = normalizeParams(shape, pf.best.shape === 'cylinder'
+                ? { diameter: r(2 * pf.best.bottom * s, 2), height: r(h, 2) }
+                : { bottom_diameter: r(2 * pf.best.bottom * s, 2), top_diameter: r(2 * pf.best.top * s, 2), height: r(h, 2) });
+              checkBuilds(shape, params);
+              // centred on its position: raised by half its height so its bottom is where the profile's is
+              const id = store.apply(`Add ${name}`, (d) => addPart(d, {
+                shape, params, name, position: [base[0], base[1], base[2] + h / 2], material: input.create.material,
+              }));
+              made = { ...madeInfo(id), made_as: `a ${shape}, because it matches the picture` };
+            } else {
+              const res = await executeTool({ ...ctx, pictures: undefined }, 'revolve', {
+                profile, smooth: input.create.smooth ?? false, position: base, name, material: input.create.material, axis: 'z',
+              }, signal);
+              if (res.isError) return res;
+              made = { ...JSON.parse(res.content as string), made_as: 'a revolve of the traced profile' };
+            }
+            data = { id: made.id, ...data, profile: `${profile.length} points (now in the part)`, made };
+            summary = `Traced ${pic.name} and made ${made.name as string}`;
           }
         } else {
           const s = input.width_mm ? input.width_mm / bw : input.height_mm ? input.height_mm / bh : 100 / bh;
           if (input.width_mm && input.height_mm && Math.abs((input.height_mm / bh) / s - 1) > 0.03) {
             notes.push(`The picture's proportions give a height of ${r(bh * s, 1)} mm at that width, not ${input.height_mm} mm; scaled by the width.`);
           }
-          const most = { low: 40, medium: 90, high: 180 }[detail];
-          const outer = simplifyTo(traceOutline(subject.mask), eps, most);
-          const holes = subject.holes.map((hm) => simplifyTo(traceOutline(hm), eps, Math.max(12, most >> 1)));
+          const outerEdge = fitEdge(traceOutline(subject.mask), { closed: true, tol, most });
+          // the subject with its openings filled in, to fit a shape to its outline
+          const filled = { ...subject.mask, data: Uint8Array.from(subject.mask.data) };
+          for (const hm of subject.holes) for (let i = 0; i < hm.data.length; i++) if (hm.data[i]) filled.data[i] = 1;
+          const fit = fitShapes(filled, outerEdge);
+          const holeEdges = subject.holes.map((hm) => fitEdge(traceOutline(hm), { closed: true, tol, most: Math.max(24, most >> 1) }));
+          const holeFits = subject.holes.map((hm, i) => fitShapes(hm, holeEdges[i]));
           const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
-          const toMm = (ring: Vec2[], ccw: boolean) => cleanOutline(ring.map(([x, y]) => [r((x - cx) * s, 2), r((cy - y) * s, 2)] as Vec2), ccw);
-          const points = toMm(outer, true);
-          const openings = holes.map((h) => toMm(h, false)).filter((h) => h.length >= 3);
-          shown = [outer, ...holes].map((ring) => ring.map(([x, y]) => [ox + x, oy + y] as [number, number]));
-          data = { picture, mode, size_mm: [r(bw * s, 1), r(bh * s, 1)], points, holes: openings, point_count: points.length, notes,
-            next: 'An extrude with params.points = points and params.holes = holes is centred on its position, with this outline in its XY plane; rotate it [90, 0, 0] to stand it up facing the front.' };
+          const mmPt = ([x, y]: Vec2): Vec2 => [r((x - cx) * s, 2), r((cy - y) * s, 2)];
+          const toMm = (ring: Vec2[], ccw: boolean) => cleanOutline(ring.map(mmPt), ccw);
+          const exact = as === 'auto' && !!fit.best;
+          const outerPx = exact ? fit.best!.outline : outerEdge.points;
+          const holesPx = holeFits.map((hf, i) => (hf.best ? hf.best.outline : holeEdges[i].points));
+          const points = toMm(outerPx, true);
+          const openings = holesPx.map((h) => toMm(h, false)).filter((h) => h.length >= 3);
+          shown = [outerPx, ...holesPx].map((ring) => ring.map(([x, y]) => [ox + x, oy + y] as [number, number]));
+          data = {
+            picture, mode, size_mm: [r(bw * s, 1), r(bh * s, 1)],
+            shape_fit: outlineFitReport(fit, s, mmPt),
+            points, points_are: exact ? `the exact ${fit.best!.shape} that matches` : 'the traced outline',
+            holes: openings,
+            hole_shapes: holeFits.map((hf, i) => holeReport(hf, holeEdges[i], s, mmPt)),
+            features: features(outerEdge, s, mmPt),
+            point_count: points.length, notes,
+            next: 'An extrude with params.points = points and params.holes = holes is centred on its position, with this outline in its XY plane; rotate it [90, 0, 0] to stand it up facing the front.',
+          };
           summary = `Traced the outline in ${pic.name}`;
           if (input.create) {
             const thickness = input.create.thickness;
             if (!(thickness > 0)) throw new Error('create needs thickness: how thick to make the traced part');
-            const params = normalizeParams('extrude', { points, holes: openings, height: thickness });
-            checkBuilds('extrude', params);
+            let shape: ShapeType = 'extrude';
+            let params: ShapeParams = { points, holes: openings, height: thickness };
+            const f = fit.best;
+            if (exact && f && !openings.length) {
+              // a plain shape stays a plain, editable part when it sits on the centre
+              const [dx, dy] = mmPt([f.cx, f.cy]);
+              const centred = Math.hypot(dx, dy) <= 0.005 * Math.max(bw, bh) * s;
+              const turned = (step: number) => { const a = (((-(f.angle ?? 0)) % step) + step) % step; return Math.min(a, step - a); };
+              if (centred && f.shape === 'circle') { shape = 'cylinder'; params = { diameter: r(2 * f.r! * s, 2), height: thickness }; }
+              else if (centred && f.shape === 'rectangle' && turned(180) < 0.5) { shape = 'box'; params = { width: r(f.w! * s, 2), depth: r(f.h! * s, 2), height: thickness }; }
+              else if (centred && f.shape === 'regular polygon' && turned(360 / f.sides!) < 0.5) { shape = 'polygon'; params = { sides: f.sides, diameter: r(2 * f.r! * s, 2), height: thickness }; }
+              else if (centred && f.shape === 'rounded rectangle' && turned(180) < 0.5 && 2 * f.r! < Math.min(f.w!, f.h!) - 0.02 / s) {
+                shape = 'box'; params = { width: r(f.w! * s, 2), depth: r(f.h! * s, 2), height: thickness, corner_radius: r(f.r! * s, 2) };
+              } else if (centred && f.shape === 'slot' && turned(180) < 0.5 && f.w! > f.h! * 1.02) {
+                shape = 'slot'; params = { length: r(f.w! * s, 2), width: r(f.h! * s, 2), height: thickness };
+              }
+            }
+            params = normalizeParams(shape, params);
+            checkBuilds(shape, params);
             const id = store.apply(`Add ${input.create.name ?? 'traced part'}`, (d) => addPart(d, {
-              shape: 'extrude', params, name: input.create.name ?? 'Traced part', position: input.create.position as Vec3,
+              shape, params, name: input.create.name ?? 'Traced part', position: input.create.position as Vec3,
               rotation: input.create.rotation as Vec3, material: input.create.material,
             }));
-            data = { id, ...data, points: `${points.length} points (now in the part)`, holes: `${openings.length} openings`, next: undefined, made: madeInfo(id) };
+            data = {
+              id, ...data, points: `${points.length} points (now in the part)`, holes: `${openings.length} openings`, next: undefined,
+              made: { ...madeInfo(id), made_as: shape === 'extrude' ? (exact ? `an extrude of the exact ${f!.shape}` : 'an extrude of the traced outline') : `a ${shape}, because it matches the picture` },
+            };
             summary = `Traced ${pic.name} and made ${store.doc.nodes[id].name}`;
           }
         }
@@ -1070,8 +1202,8 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const pic = pickPicture(ctx, input.image);
         const full = await pic.pixels(512);
         const { px, x: ox, y: oy } = cropPixels(full, input.region);
-        const subject = findSubject(px, { background: input.background ?? 'auto', holes: false });
-        const view = input.view ?? 'front';
+        // openings through the subject count: a missing hole is a difference
+        const subject = findSubject(px, { background: input.background ?? 'auto', holes: true });
         const doc = store.doc;
         const ids: string[] = (input.focus_ids as string[] | undefined) ?? doc.order.filter((id) => {
           const n = doc.nodes[id];
@@ -1091,36 +1223,58 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             m.delete();
           }
         });
-        const sil = silhouette(meshes, view);
-        const cmp = compareSilhouettes(subject.mask, sil);
+        // with no view given, the one that matches the picture best
+        const asked = input.view ?? 'auto';
+        const views = asked === 'auto' ? ['front', 'back', 'left', 'right', 'top', 'bottom', 'iso'] : [asked];
+        const tried = views.map((v) => {
+          const sil = silhouette(meshes, v);
+          return { view: v, sil, cmp: compareSilhouettes(subject.mask, sil) };
+        });
+        const best = tried.reduce((a, c) => (c.cmp.overlap > a.cmp.overlap + 1e-9 ? c : a));
+        const { view, sil, cmp } = best;
         const mb = maskBox(sil.mask);
-        const overlap = Math.round(cmp.overlap * 100);
+        const overlap = Math.round(cmp.overlap * 1000) / 10;
+        const size = Math.max(mb.x1 - mb.x0, mb.y1 - mb.y0) * sil.mm;
+        const differs = (bands: typeof cmp.rows) => bands.filter((x) => Math.abs(x.photo_mm - x.model_mm) > Math.max(0.6, 0.03 * size));
         const data = {
           picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name }, view,
+          ...(asked === 'auto' ? { views_tried: tried.map((t) => ({ view: t.view, overlap_percent: Math.round(t.cmp.overlap * 1000) / 10 })) } : {}),
           overlap_percent: overlap,
-          verdict: overlap >= 90 ? 'a close match' : overlap >= 75 ? 'similar, with the differences below' : 'quite different: check that the view matches the picture\'s angle, then the differences below',
+          pass: cmp.pass,
+          verdict: cmp.pass ? 'a close match' : overlap >= 90 ? 'close, but fix the numbered differences' : overlap >= 75 ? 'similar, with the differences below' : 'quite different: check that the view matches the picture\'s angle, then the differences below',
+          differences: cmp.differences,
           photo_aspect: cmp.photo_aspect, model_aspect: cmp.model_aspect,
           model_size_mm: [r((mb.x1 - mb.x0) * sil.mm, 1), r((mb.y1 - mb.y0) * sil.mm, 1)],
-          differences: cmp.differences,
-          widths_by_height: cmp.rows,
-          heights_by_width: cmp.columns,
+          widths_that_differ: differs(cmp.rows),
+          heights_that_differ: differs(cmp.columns),
           notes: subjectNotes(subject),
-          note: 'Both silhouettes are scaled to the same height, so this compares shape and proportion, not size. The design is drawn without perspective; allow a few percent for the camera.',
+          next: cmp.pass
+            ? 'It matches from this view. Compare from another view if the user gave another picture.'
+            : 'Fix each numbered difference, largest first, then compare again. Red in the picture is material the picture has and the design lacks; blue is material the design has and the picture does not.',
+          note: 'Both silhouettes are scaled to the same height, so this compares shape and proportion, not size. The design is drawn without perspective; a close photo of a deep object can differ by a few percent for that alone.',
         };
-        const summary = `Compared the design with ${pic.name}: ${overlap}% overlap`;
+        const summary = `Compared the design with ${pic.name}: ${overlap}% overlap${cmp.pass ? ', a close match' : `, ${cmp.spots.length} difference${cmp.spots.length === 1 ? '' : 's'}`}`;
         if (input.show !== false && ctx.images !== false && canDraw()) {
-          // the design's outline, scaled and placed over the subject in the picture
+          // the compared frame placed back over the picture: the subject's box matches its place there
           const pb = subject.box;
+          const kx = (pb.x1 - pb.x0) / cmp.frame.photoWidth, ky = (pb.y1 - pb.y0) / cmp.diff.height;
+          const fx = (x: number) => ox + pb.x0 + (x - cmp.frame.photoLeft) * kx, fy = (y: number) => oy + pb.y0 + y * ky;
           const k = (pb.y1 - pb.y0) / (mb.y1 - mb.y0);
           const mcx = (mb.x0 + mb.x1) / 2, pcx = (pb.x0 + pb.x1) / 2;
           const ring = simplifyTo(traceOutline(sil.mask), 0.8, 400).map(([x, y]) => [ox + pcx + (x - mcx) * k, oy + pb.y1 + (y - mb.y1) * k] as [number, number]);
+          const xs = [ox + pb.x0, ox + pb.x1, ...ring.map((q) => q[0])], ys = [oy + pb.y0, oy + pb.y1, ...ring.map((q) => q[1])];
           const pad = Math.round(0.06 * Math.max(pb.x1 - pb.x0, pb.y1 - pb.y0));
           const crop = {
-            x0: Math.max(0, ox + pb.x0 - pad), y0: Math.max(0, oy + pb.y0 - pad),
-            x1: Math.min(full.width, ox + pb.x1 + pad), y1: Math.min(full.height, oy + pb.y1 + pad),
+            x0: Math.max(0, Math.floor(Math.min(...xs)) - pad), y0: Math.max(0, Math.floor(Math.min(...ys)) - pad),
+            x1: Math.min(full.width, Math.ceil(Math.max(...xs)) + pad), y1: Math.min(full.height, Math.ceil(Math.max(...ys)) + pad),
           };
-          const url = await drawComparison(full, crop, [ring], ctx.capture(view, input.focus_ids), view);
-          return withImage(summary, data, url, 'Left: the picture with the design\'s outline in blue. Right: the design rendered from the same view.');
+          const overlay = {
+            data: cmp.diff.data, width: cmp.diff.width, height: cmp.diff.height,
+            x0: fx(0), y0: fy(0), x1: fx(cmp.diff.width), y1: fy(cmp.diff.height),
+            labels: cmp.spots.map((sp) => ({ n: sp.n, x: fx(sp.cx), y: fy(sp.cy) })),
+          };
+          const url = await drawComparison(full, crop, [ring], ctx.capture(view, input.focus_ids), view, overlay);
+          return withImage(summary, data, url, 'Left: the picture, red where it has material the design lacks, blue where the design has material it does not, numbered as in the differences, with the design\'s outline in dark blue. Right: the design rendered from the same view.');
         }
         return ok(summary, data);
       }
