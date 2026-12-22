@@ -35,7 +35,7 @@ export const PRINT_VOLUME = 256;
 
 export type Severity = 'error' | 'warning' | 'info';
 export type DfmRule =
-  | 'thin-wall' | 'thick-wall' | 'deep-hole' | 'small-hole' | 'sharp-corner' | 'unreachable' | 'setups'
+  | 'thin-wall' | 'thick-wall' | 'deep-hole' | 'small-hole' | 'sharp-corner' | 'unreachable' | 'setups' | 'tube-stock'
   | 'overhang' | 'too-big' | 'undercut' | 'no-draft';
 
 export interface DfmFix {
@@ -197,7 +197,8 @@ export function checkBody(doc: Doc, engine: GeometryEngine, id: string, opts: { 
   const ctx: Ctx = { doc, engine, id, bvh, S, process, up, material: n.material, issues: report.issues, places: placements(doc, id), report };
 
   const steps: [string, (c: Ctx) => void][] = [['walls', walls], ['holes', holes]];
-  if (process === 'cnc') steps.push(['corners', corners], ['reach', reach]);
+  // a pipe on its own is bent from tube or rod, not cut from a block
+  if (process === 'cnc') steps.push(['corners', corners], n.kind === 'part' && n.shape === 'pipe' ? ['tube', tubeStock] : ['reach', reach]);
   else if (process === 'print') steps.push(['overhangs', overhangs], ['size', printSize]);
   else if (process === 'mould') steps.push(['undercuts', undercuts], ['draft', draft]);
   for (const [name, step] of steps) {
@@ -590,6 +591,25 @@ function roundProfile(contours: Vec2[][], r: number, cut: boolean): { points: Ve
     a.delete();
     b.delete();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pipes: bent from stock
+// ---------------------------------------------------------------------------
+
+function tubeStock(c: Ctx) {
+  const n = c.doc.nodes[c.id];
+  if (n.kind !== 'part') return;
+  const p = n.params;
+  const d = p.diameter ?? 10, w = p.wall ?? 0;
+  const stock = w > 0 && w * 2 < d ? `Ø${fmt(d, 1)} × ${fmt(w, 1)} mm wall tube` : `Ø${fmt(d, 1)} mm rod`;
+  const turns = (p.path?.length ?? 2) > 2;
+  const bend = p.corners === 'bend' ? `bend it to ${fmt(p.bend_radius ?? d * 1.5, 0)} mm radius at each corner` : p.corners === 'sharp' ? 'cut the straight lengths at the corner angles and weld them' : 'bend it along the curve';
+  c.issues.push({
+    id: 'tube-stock', rule: 'tube-stock', severity: 'info',
+    title: `Made from ${stock}`,
+    detail: `Buy ${stock}${turns ? ` and ${bend}` : ', cut to length'}. A bend radius of at least ${fmt(d * 1.5, 0)} mm (1.5 × the diameter) keeps tube from kinking; tighter needs a mandrel bender.`,
+  });
 }
 
 // ---------------------------------------------------------------------------

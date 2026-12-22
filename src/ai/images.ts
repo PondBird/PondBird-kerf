@@ -55,9 +55,13 @@ export async function prepareImage(file: Blob, name = 'picture'): Promise<ChatIm
   return { blob, mediaType: 'image/jpeg', base64: await blobToBase64(blob), url: URL.createObjectURL(blob), name, width: w, height: h };
 }
 
-/** How the picture is named in the conversation Claude keeps reading later. */
-export function imageNote(images: ChatImage[]): string {
+/**
+ * How the pictures are named in the conversation Claude keeps reading later, with
+ * their numbers in it (the image tools take the number). `first` is the number of
+ * the first of them.
+ */
+export function imageNote(images: ChatImage[], first = 1): string {
   if (!images.length) return '';
-  const names = images.map((i) => i.name).join(', ');
-  return `[The user attached ${images.length === 1 ? 'a picture' : `${images.length} pictures`} with this message: ${names}.]`;
+  const names = images.map((i, k) => `picture ${first + k} (${i.name}, ${i.width}×${i.height} px)`).join(', ');
+  return `[The user attached ${images.length === 1 ? 'a picture' : `${images.length} pictures`} with this message: ${names}. trace_image and compare_with_image take the picture's number.]`;
 }

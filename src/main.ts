@@ -170,7 +170,7 @@ async function start() {
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
   // the settings of the building tool in use (round edges, drill, draw, connect)
-  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', connect: 'connect', combine: 'union' } as const;
+  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', pipe: 'pipe', connect: 'connect', combine: 'union' } as const;
   let shownLabel = '';
   const toolHost = h('div', { class: 'tool-bar-slot' });
   const toolTitle = h('strong', {});
@@ -275,7 +275,8 @@ async function start() {
       routeInfo.textContent = `bends to ${c.bend} mm${c.amps ? `, ${c.amps} A` : c.bar ? `, ${c.bar} bar` : ''}`;
     }
     const sel = app.store.selection;
-    emptyCard.hidden = isSim || isRun || isPhys || doc.order.length > 0;
+    // a building tool needs the whole view to click in
+    emptyCard.hidden = isSim || isRun || isPhys || doc.order.length > 0 || !!app.tool;
     status.textContent = app.status || app.tool?.hint() || (isSim ? simHint() : isRun ? runHint() : isPhys ? physicsHint() : designHint(sel.length, doc.order.length));
     const problems = app.dfmProblems();
     dfmBtn.hidden = !problems.length || isSim || isRun || isPhys;

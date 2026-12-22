@@ -35,6 +35,7 @@ import type { BuildTool, ToolKind } from './tools/tool';
 import { createEdgesTool } from './tools/edges-tool';
 import { createDrillTool } from './tools/drill-tool';
 import { createDrawTool } from './tools/draw-tool';
+import { createPipeTool } from './tools/pipe-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
 import { alignBodies, connect, roundFeatures, type AlignHow, type Box as AlignBox, type ConnectResult, type Fit } from './core/features';
@@ -42,7 +43,7 @@ import { addMeshingGear, attachAll, autoConnect, buildBelt, nearSnap, placeOffTi
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
-  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, connect: createConnectTool, combine: createCombineTool,
+  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool,
 };
 
 export type Mode = 'design' | 'run' | 'simulate' | 'physics';

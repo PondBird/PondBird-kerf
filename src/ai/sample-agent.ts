@@ -8,6 +8,7 @@ import { getSample, type SampleError, type SampleFn, type SampleTool, type Turn 
 import { buildPrompt } from './prompt';
 import { describeDesign, describeNode, executeTool, modelState, type ToolContext, type ToolOutcome } from './tools';
 import { imageNote } from './images';
+import { pictureRef } from './picture';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -15,11 +16,12 @@ const DIRECT_OPS = new Set([
   'create_part', 'add_component', 'update_part', 'combine', 'create_pattern', 'duplicate_part', 'delete_parts', 'ungroup',
   'select_parts', 'get_properties', 'check_fit', 'run_mechanism', 'mount_component', 'change_component',
   'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'attach_parts', 'align_bodies',
-  'add_meshing_gear', 'prepare_print', 'add_belt', 'set_physics', 'slice_parts',
+  'add_meshing_gear', 'prepare_print', 'add_belt', 'set_physics', 'slice_parts', 'revolve', 'loft', 'sweep', 'pipe',
+  'trace_image', 'compare_with_image',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */
-const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt']);
+const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image']);
 
 /** A tool result goes back to Claude as JSON of at most 32 KB. */
 const RESULT_LIMIT = 30_000;
@@ -125,8 +127,17 @@ export class SampleAssistant implements AssistantBackend {
 
   constructor(private ctx: ToolContext, private tier: () => ModelTier) {}
 
+  /** Pictures attached in this conversation, for the image steps. */
+  private pictures: ChatImage[] = [];
+
   reset() {
     this.turns = [];
+    this.pictures = [];
+  }
+
+  /** The design tools, with this conversation's pictures; tool results here carry no images. */
+  private toolCtx(): ToolContext {
+    return { ...this.ctx, pictures: () => this.pictures.map(pictureRef), images: false };
   }
 
   async maxImages(): Promise<number> {
@@ -147,7 +158,8 @@ export class SampleAssistant implements AssistantBackend {
     if (images.length && !limits?.images) {
       throw new AssistantError('Pictures cannot be sent to Claude in this view. Describe the part in words instead, or remove the picture.', 'other');
     }
-    const note = imageNote(images);
+    const note = imageNote(images, this.pictures.length + 1);
+    this.pictures.push(...images);
     const latest = `${note ? `${note}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
     const pictures = images.length ? { images: images.map((i) => i.blob) } : {};
     events.onStep();
@@ -281,7 +293,7 @@ export class SampleAssistant implements AssistantBackend {
       events.onToolStart(rowId, op);
       const outcome = op === 'stress_test'
         ? await this.stressTest(input, signal)
-        : await executeTool(this.ctx, op, input, signal);
+        : await executeTool(this.toolCtx(), op, input, signal);
       events.onToolDone(rowId, op, outcome);
       log.push(outcome.summary);
       if (outcome.isError) return failAt(`${op}: ${contentText(outcome)}`);
@@ -298,11 +310,11 @@ export class SampleAssistant implements AssistantBackend {
     const hasSetup = input.body_id !== undefined || input.fixed_faces !== undefined || input.loads !== undefined;
     let setup: unknown;
     if (hasSetup) {
-      const s = await executeTool(this.ctx, 'setup_simulation', input, signal);
+      const s = await executeTool(this.toolCtx(), 'setup_simulation', input, signal);
       if (s.isError) return s;
       setup = parseData(s);
     }
-    const run = await executeTool(this.ctx, 'run_simulation', {}, signal);
+    const run = await executeTool(this.toolCtx(), 'run_simulation', {}, signal);
     if (run.isError) return run;
     return { ...run, content: JSON.stringify({ ...(setup ? { setup } : {}), result: parseData(run) }) };
   }

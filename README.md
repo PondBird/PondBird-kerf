@@ -33,6 +33,8 @@ Without accounts, to use the assistant on the website, each person connects thei
 
 **Design**
 - Solid modelling on the Manifold kernel: box/plate, cylinder, tube, cone, sphere, torus, slot, standard metric holes (M1.6 to M24, ISO 273 close/normal/loose clearance, tap drill, counterbore, countersink), involute spur gears, custom extrusions and revolves.
+- Pipe (`P`): click a route on the ground or over any faces (↑ ↓ raise the next point, so it can climb and cross things) and get a tube or solid rod along it, with no profile sketch. Set the diameter, wall thickness, ends (open, sealed or domed) and corners (a smooth curve through every point, tube bends at a bend radius, or sharp mitred joints) in the bar; the preview turns red where a bend is too tight. The route stays editable in Properties as a list of points, and the manufacturing check gives the tube or rod stock to buy.
+- Turned, lofted and swept shapes: Smooth turned spins a curved side profile (a vase, a knob), Loft blends between cross-sections up its height (a square base to a round top, optionally hollow with an open top), and Sweep runs any flat outline along a 3D route.
 - More shapes in a picture gallery (Shapes): wedge, pyramid, hexagon and other polygons, star, raised text, L angle, U channel, box section, T and I beams, and hollow boxes, cups, trays and tubes with a wall thickness and an open top.
 - Draw (`L`, `R` or `C`): click an outline, or drag a rectangle or circle, on the ground or on any flat face, with grid, axis and 15° snapping. Type exact sizes as you draw (a circle's diameter, a rectangle's width and depth, each side's length and angle); drawn rectangles and circles become boxes and cylinders whose sizes stay editable. Pick what it does with the shape:
   - Add on (the default on a face): it is raised from that face and joined to the part as one solid. Draw again to keep building up an odd shape.
@@ -84,10 +86,10 @@ Without accounts, to use the assistant on the website, each person connects thei
 - Fusion-style controls: a ViewCube (click a face, edge or corner; drag to orbit; set Home), a navigation bar (orbit, pan, zoom, look at, display style, snaps), a right-click marking menu, S to search every command, and the usual keys: L line, R rectangle, C circle, E extrude, Q press pull, F fillet, H hole, J joint, Shift+J attach, A appearance, I measure, M move.
 
 **Assistant**
-- Claude works directly on the model through 28 tools: create and edit parts, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, attach pins to holes, slots and bars, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, get the parts ready to 3D print, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
+- Claude works directly on the model through 37 tools: create and edit parts, turn profiles, loft between cross-sections, sweep outlines and run pipes along routes, drill holes, round edges, line parts up, connect gears to shafts and mesh gears, attach pins to holes, slots and bars, insert and mount library components with their screws, gearboxes and couplings, check that parts can be made and apply the fixes, route wires and hoses, estimate cost and carbon, get the parts ready to 3D print, combine, pattern, measure, check fit, look at the model from any view, run motors and gear trains, and set up and run stress tests.
 - It sees what it built (rendered images), checks its work, and explains engineering trade-offs.
-- Attach, paste or drop a photo, sketch or drawing and ask it to make the whole thing or one part of it. It works out the shape, sets the scale from any size you give (or a sensible one it states), builds it, and compares its model with the picture.
-- Each reply is one undo step. Choose Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
+- Attach, paste or drop a photo, sketch or drawing and ask it to make the whole thing or one part of it. It works out the shape, sets the scale from any size you give (or a sensible one it states), builds it, and compares its model with the picture. It measures rather than guesses: `trace_image` finds the subject in the picture and traces its outline with its holes, or the side profile of a round object, scaled to millimetres, and can build the part from it directly; `compare_with_image` lays the design's silhouette from the matching view over the picture beside a render and reports the overlap and where they differ, band by band in mm. Both run in the browser, so they cost nothing beyond the reply.
+- Each reply is one undo step. Choose Opus 5.5 (the default with your own API key; Kerf Pro uses Sonnet 5.5 unless you choose another), Sonnet 5.5 or Haiku 5.5 and the effort level in Settings.
 
 ## How the stress test works, and its limits
 
@@ -111,6 +113,7 @@ Limits to keep in mind:
 | Delete or Backspace | Delete the selection |
 | S | Search for any command by name |
 | L, R, C | Draw a line outline, a rectangle or a circle |
+| P | Pipe: click a route for a tube or rod (↑ ↓ raise the next point, Enter finishes) |
 | E | Extrude: drag a flat face out to add material, or in to cut |
 | Q | Press pull: drag a face to make a part longer or shorter (hold Alt to always extrude, Shift for 0.1 mm steps) |
 | F | Fillet: round or bevel edges |

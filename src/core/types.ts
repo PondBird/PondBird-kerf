@@ -23,13 +23,32 @@ export type ShapeType =
   | 'star'
   | 'text'
   | 'section'
-  | 'belt';
+  | 'belt'
+  | 'pipe'
+  | 'loft'
+  | 'profile_sweep';
 
-/** Shapes that can be added directly. A sweep is made by Route, along the path it finds; a belt by Belt, round the pulleys it wraps. */
+/**
+ * Shapes that can be added directly. A sweep (a cable) is made by Route, along the path it
+ * finds; a belt by Belt, round the pulleys it wraps.
+ */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
-  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section',
+  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep',
 ];
+
+/** A pipe's ends: open, sealed flat, or domed. */
+export type PipeEnds = 'open' | 'closed' | 'round';
+export const PIPE_ENDS: PipeEnds[] = ['open', 'closed', 'round'];
+/** How a route turns at its points: a smooth curve through them, straight runs with bends, or sharp mitred corners. */
+export type PathCorners = 'smooth' | 'bend' | 'sharp';
+export const PATH_CORNERS: PathCorners[] = ['smooth', 'bend', 'sharp'];
+
+/** One cross-section of a loft: an outline in the part's XY plane, at height z. */
+export interface LoftProfile {
+  z: number;
+  points: Vec2[];
+}
 
 /** Structural cross-sections: L angle, U channel, square or rectangular box section, T and I beams. */
 export type SectionKind = 'angle' | 'channel' | 'box' | 'tee' | 'ibeam';
@@ -81,7 +100,7 @@ export interface ShapeParams {
   points?: Vec2[];
   holes?: Vec2[][];
   angle?: number;
-  /** Sweep: the centre line, as points in the body's own frame. */
+  /** Sweep (a cable), pipe and profile sweep: the centre line or route, as points in the body's own frame. */
   path?: Vec3[];
   /**
    * Belt: the pulleys it wraps, as [x, y, radius] in its own plane (it turns about its own Z),
@@ -101,6 +120,16 @@ export interface ShapeParams {
   wall?: number;
   /** Hollow: leave the top open, like a box or cup. */
   open_top?: boolean;
+  /** Pipe: open, sealed flat, or domed ends. */
+  ends?: PipeEnds;
+  /** Pipe and sweep: how the route turns at its points. */
+  corners?: PathCorners;
+  /** Pipe and sweep with bend corners: radius of each bend, on the centre line. */
+  bend_radius?: number;
+  /** Loft: the cross-sections it passes through, from the bottom up. */
+  profiles?: LoftProfile[];
+  /** Loft: a smooth surface through the sections (else straight between them). Revolve: a smooth curve through the profile's points. */
+  smooth?: boolean;
 }
 
 export type CombineOp = 'union' | 'subtract' | 'intersect';

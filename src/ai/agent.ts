@@ -3,6 +3,8 @@ import { ACCOUNTS, SERVER, forgetSession, hasPro, refresh as refreshAccount, ses
 import { SYSTEM_PROMPT } from './prompt';
 import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
+import { imageNote } from './images';
+import { pictureRef } from './picture';
 
 export { AssistantError, type AgentEvents, type Effort };
 
@@ -37,8 +39,12 @@ export class DesignAssistant implements AssistantBackend {
 
   constructor(private ctx: ToolContext, private settings: () => AISettings, private clientFactory?: (key: string) => Anthropic) {}
 
+  /** Pictures attached in this conversation, for the image tools. */
+  private pictures: ChatImage[] = [];
+
   reset() {
     this.messages = [];
+    this.pictures = [];
   }
 
   /** The API takes many pictures a message; a few keeps each request quick. */
@@ -103,11 +109,14 @@ export class DesignAssistant implements AssistantBackend {
     const client = this.getClient();
     const shared = this.shared();
     const { store, engine } = this.ctx;
+    const note = imageNote(images, this.pictures.length + 1);
+    this.pictures.push(...images);
     this.messages.push({
       role: 'user',
       content: [
         // pictures go before the words that refer to them
         ...images.map((img) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: img.mediaType, data: img.base64 } })),
+        ...(note ? [{ type: 'text' as const, text: note }] : []),
         { type: 'text', text },
         { type: 'text', text: modelState(store.doc, engine, store.selection) },
       ],
@@ -187,7 +196,7 @@ export class DesignAssistant implements AssistantBackend {
             results.push({ type: 'tool_result', tool_use_id: t.id, content: 'Not run: the user pressed Stop.', is_error: true });
             continue;
           }
-          const outcome = await executeTool(this.ctx, t.name, t.input, signal);
+          const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures.map(pictureRef) }, t.name, t.input, signal);
           events.onToolDone(t.id, t.name, outcome);
           results.push({ type: 'tool_result', tool_use_id: t.id, content: outcome.content, ...(outcome.isError ? { is_error: true } : {}) });
         }

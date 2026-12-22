@@ -88,6 +88,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'create.extrude', label: 'Extrude', key: 'E', icon: 'extrude', group: 'Create', hint: 'Drag a flat face out to add material, or in to cut', also: 'push pull pad boss', enabled: design, run: pushPull },
     shape('box', 'Box'), shape('cylinder', 'Cylinder'), shape('tube', 'Tube', 'pipe'), shape('sphere', 'Sphere', 'ball'),
     shape('cone', 'Cone'), shape('torus', 'Torus', 'ring donut'), shape('gear', 'Gear', 'spur'),
+    { id: 'create.pipe', label: 'Pipe', key: 'P', icon: 'pipe', group: 'Create', hint: 'Draw a pipe or rod along a route of points, with its diameter, wall, ends and corners', also: 'tube hose spline route bend sweep rod handrail cable conduit', enabled: design, run: () => app.startTool('pipe') },
     { id: 'create.shapes', label: 'More shapes…', icon: 'plus', group: 'Create', hint: 'Wedges, polygons, text and more', also: 'gallery primitives', enabled: design, run: () => openShapes(app) },
     { id: 'create.pattern', label: 'Pattern in a row', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts', also: 'array copy linear', enabled: selected, run: () => app.patternSelected('linear') },
     { id: 'create.circular', label: 'Pattern around', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts in a circle', also: 'array circular polar', enabled: selected, run: () => app.patternSelected('circular') },

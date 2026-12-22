@@ -38,7 +38,12 @@ describe('pictures for the assistant with an API key', () => {
     await agent.send('Make only the lid', events, new AbortController().signal, [img]);
     const content = sent[0][0].content;
     expect(content[0]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'eA==' } });
-    expect(content[1]).toEqual({ type: 'text', text: 'Make only the lid' });
+    // then its number, for the image tools, then the words
+    expect(content[1].text).toMatch(/picture 1 \(lid\.jpg, 10×10 px\)/);
+    expect(content[2]).toEqual({ type: 'text', text: 'Make only the lid' });
+    // a second picture later in the conversation is picture 2
+    await agent.send('And the base', events, new AbortController().signal, [{ ...img, name: 'base.jpg' }]);
+    expect(sent[1][2].content[1].text).toMatch(/picture 2 \(base\.jpg/);
   });
 
   it('shrinks big pictures to the size Claude reads best', () => {

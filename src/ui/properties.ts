@@ -12,6 +12,8 @@ import { massProperties } from '../core/analysis';
 import { componentOptions, getComponent } from '../core/components';
 import { describeHardware, suggestionsFor } from '../core/mount';
 import { CABLES, GAP, cableType, pathLength, routeIsStale } from '../core/route';
+import { centreLine, pathLength as routeLength } from '../core/curves';
+import type { LoftProfile } from '../core/types';
 import { h, svgIcon } from './dom';
 import { ICONS } from './icons';
 
@@ -24,6 +26,7 @@ const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
   bore_diameter: 'Bore', points: 'Outline', holes: 'Openings', angle: 'Sweep angle',
   sides: 'Sides', text: 'Text', letter_height: 'Letter height', section: 'Section',
   chamfer: 'Bevel edges', wall: 'Hollow: wall', open_top: 'Open top',
+  ends: 'Ends', corners: 'Corners', bend_radius: 'Bend radius', path: 'Route', profiles: 'Sections', smooth: 'Smooth',
 };
 
 /** Labels that read better for one shape. */
@@ -36,6 +39,9 @@ const SHAPE_PARAM_LABEL: Partial<Record<string, Partial<Record<keyof ShapeParams
   text: { height: 'Raised by' },
   section: { width: 'Width', height: 'Height', thickness: 'Thickness', corner_radius: 'Inside radius' },
   hole: { diameter: 'Diameter' },
+  pipe: { wall: 'Wall (0 = solid rod)' },
+  revolve: { smooth: 'Smooth curve through the points' },
+  loft: { smooth: 'Smooth between sections' },
 };
 
 const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', sides: '', pressure_angle: '°', angle: '°', module: 'mm' };
@@ -114,6 +120,55 @@ function outlineField(key: string, label: string, points: Vec2[], commit: (p: Ve
   return h('div', { class: 'field wide' }, h('label', { for: id }, label), ta, h('div', { class: 'hint' }, 'One "x, y" point per line'), err);
 }
 
+/** A route: one "x, y, z" point per line, in the part's own frame. */
+function routeField(key: string, label: string, points: Vec3[], commit: (p: Vec3[]) => void) {
+  const id = `f${++fieldSeq}`;
+  const ta = h('textarea', { id, rows: Math.min(8, points.length + 1), spellcheck: false, dataset: { key } }, points.map((p) => p.map((c) => fmt(c, 3)).join(', ')).join('\n'));
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  ta.addEventListener('change', () => {
+    try {
+      const pts = ta.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l, i) => {
+        const parts = l.split(/[,\s]+/).filter(Boolean);
+        if (parts.length !== 3) throw new Error(`Line ${i + 1}: write three numbers, like "10, 5, 0"`);
+        return parts.map((x) => evalLength(x)) as Vec3;
+      });
+      err.textContent = '';
+      commit(pts);
+    } catch (e) {
+      err.textContent = e instanceof Error ? e.message : String(e);
+    }
+  });
+  return h('div', { class: 'field wide' }, h('label', { for: id }, label), ta,
+    h('div', { class: 'hint' }, 'One "x, y, z" point per line, from the part\'s position'), err);
+}
+
+/** A loft's sections: a "z 20" line starts each, then its "x, y" points. */
+function sectionsField(key: string, label: string, profiles: LoftProfile[], commit: (p: LoftProfile[]) => void) {
+  const id = `f${++fieldSeq}`;
+  const text = profiles.map((q) => [`z ${fmt(q.z, 3)}`, ...q.points.map((p) => `${fmt(p[0], 3)}, ${fmt(p[1], 3)}`)].join('\n')).join('\n');
+  const ta = h('textarea', { id, rows: 8, spellcheck: false, dataset: { key } }, text);
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  ta.addEventListener('change', () => {
+    try {
+      const out: LoftProfile[] = [];
+      ta.value.split('\n').map((l) => l.trim()).filter(Boolean).forEach((l, i) => {
+        const z = /^z\s*[=:]?\s*(.+)$/i.exec(l);
+        if (z) { out.push({ z: evalLength(z[1]), points: [] }); return; }
+        if (!out.length) throw new Error(`Line ${i + 1}: start each section with its height, like "z 0"`);
+        const parts = l.split(/[,\s]+/).filter(Boolean);
+        if (parts.length !== 2) throw new Error(`Line ${i + 1}: write two numbers, like "10, 5"`);
+        out[out.length - 1].points.push([evalLength(parts[0]), evalLength(parts[1])]);
+      });
+      err.textContent = '';
+      commit(out);
+    } catch (e) {
+      err.textContent = e instanceof Error ? e.message : String(e);
+    }
+  });
+  return h('div', { class: 'field wide' }, h('label', { for: id }, label), ta,
+    h('div', { class: 'hint' }, 'Each section: a line "z 20" for its height, then one "x, y" point per line'), err);
+}
+
 export function createProperties(app: App) {
   const body = h('div', { class: 'props' });
   const title = h('h2', {}, 'Properties');
@@ -132,6 +187,33 @@ export function createProperties(app: App) {
       const custom = n.params.size === CUSTOM_HOLE;
       if (n.shape === 'hole' && custom && (key === 'fit' || key === 'head')) continue;
       if (n.shape === 'hole' && !custom && key === 'diameter') continue;
+      if (key === 'smooth') {
+        const id = `f${++fieldSeq}`;
+        out.push(h('label', { class: 'check field', for: id },
+          h('input', { id, type: 'checkbox', checked: !!v, dataset: { key }, onchange: (e: Event) => set((e.target as HTMLInputElement).checked) }), label));
+        continue;
+      }
+      if (key === 'ends') {
+        out.push(selectField(key, label, String(v), [{ value: 'open', label: 'Open' }, { value: 'closed', label: 'Sealed' }, { value: 'round', label: 'Domed' }], set));
+        continue;
+      }
+      if (key === 'corners') {
+        out.push(selectField(key, label, String(v), [{ value: 'smooth', label: 'Smooth curve' }, { value: 'bend', label: 'Bends' }, { value: 'sharp', label: 'Sharp (mitred)' }], set));
+        continue;
+      }
+      if (key === 'bend_radius' && n.params.corners !== 'bend') continue;
+      if (key === 'path') {
+        out.push(routeField(key, label, (v as Vec3[]) ?? [], set));
+        const size = n.shape === 'pipe' ? n.params.diameter ?? 10 : 10;
+        const line = centreLine(n.params.path ?? [], n.params.corners ?? 'smooth', n.params.bend_radius ?? 15, size);
+        const tight = Number.isFinite(line.tightest) ? `, tightest bend ${fmt(line.tightest, 1)} mm radius` : '';
+        out.push(h('p', { class: 'muted small' }, `Route ${fmt(routeLength(line.path), 1)} mm long${tight}.`));
+        continue;
+      }
+      if (key === 'profiles') {
+        out.push(sectionsField(key, label, (v as LoftProfile[]) ?? [], set));
+        continue;
+      }
       if (key === 'open_top') {
         if (!((n.params.wall ?? 0) > 0)) continue;
         const id = `f${++fieldSeq}`;
@@ -160,7 +242,7 @@ export function createProperties(app: App) {
         { value: 'loose', label: 'Loose clearance' }, { value: 'tap', label: 'Tapped (tap drill)' }], set));
       else if (key === 'head') out.push(selectField(key, label, String(v), [
         { value: 'none', label: 'None' }, { value: 'counterbore', label: 'Counterbore' }, { value: 'countersink', label: 'Countersink' }], set));
-      else if (key === 'points') out.push(outlineField(key, n.shape === 'revolve' ? 'Profile (radius, z)' : 'Outline (x, y)', (v as Vec2[]) ?? [], set));
+      else if (key === 'points') out.push(outlineField(key, n.shape === 'revolve' ? 'Profile (radius, z)' : n.shape === 'profile_sweep' ? 'Profile (x, y), looking along the route' : 'Outline (x, y)', (v as Vec2[]) ?? [], set));
       else if (key === 'holes') continue;
       else if (typeof v === 'number') {
         const unit = UNIT[key] ?? 'mm';

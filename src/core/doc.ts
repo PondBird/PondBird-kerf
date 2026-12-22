@@ -2,7 +2,8 @@ import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
 import type {
   CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3,
 } from './types';
-import { SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
+import { PATH_CORNERS, PIPE_ENDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
+import { cleanPath, pathLength, signedArea2 } from './curves';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
 import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
 import { missingGlyphs } from './font';
@@ -15,6 +16,7 @@ export const SHAPE_LABEL: Record<ShapeType, string> = {
   box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
   wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
+  pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -33,7 +35,7 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'hole': return { size: 'M6', fit: 'normal', head: 'none', depth: 10, diameter: 6 };
     case 'gear': return { module: 2, teeth: 20, thickness: 10, pressure_angle: 20, bore_diameter: 8 };
     case 'extrude': return { points: [[0, 0], [40, 0], [40, 6], [6, 6], [6, 30], [0, 30]], holes: [], height: 20, corner_radius: 0, wall: 0, open_top: false };
-    case 'revolve': return { points: [[0, 0], [20, 0], [20, 5], [7, 5], [7, 25], [0, 25]], angle: 360 };
+    case 'revolve': return { points: [[0, 0], [20, 0], [20, 5], [7, 5], [7, 25], [0, 25]], angle: 360, smooth: false };
     case 'sweep': return { path: [[0, 0, 0], [0, 0, 20]], diameter: 2 };
     case 'wedge': return { width: 30, depth: 40, height: 20 };
     case 'pyramid': return { width: 30, depth: 30, height: 25 };
@@ -42,7 +44,24 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'text': return { text: 'KERF', letter_height: 10, height: 2 };
     case 'section': return { section: 'angle', width: 20, height: 20, thickness: 3, length: 100, corner_radius: 0 };
     case 'belt': return { pulleys: [[0, 0, 15], [100, 0, 15]], width: 40, thickness: 2 };
+    case 'pipe': return { path: [[0, 0, 0], [50, 0, 0], [80, 30, 20], [80, 70, 20]], diameter: 10, wall: 1.5, ends: 'open', corners: 'smooth', bend_radius: 15 };
+    case 'loft': return {
+      profiles: [
+        { z: 0, points: [[-20, -20], [20, -20], [20, 20], [-20, 20]] },
+        { z: 40, points: ringPoints(12, 32) },
+      ],
+      smooth: true, wall: 0, open_top: false,
+    };
+    case 'profile_sweep': return { points: [[-6, -3], [6, -3], [6, 3], [-6, 3]], holes: [], path: [[0, 0, 0], [40, 0, 0], [70, 30, 0], [70, 60, 15]], corners: 'smooth', bend_radius: 15 };
   }
+}
+
+/** A circle as an outline of `n` points, centred on the origin. */
+export function ringPoints(r: number, n = 32, cx = 0, cy = 0): Vec2[] {
+  return Array.from({ length: n }, (_, i) => {
+    const a = (2 * Math.PI * i) / n;
+    return [Math.round((cx + r * Math.cos(a)) * 1e4) / 1e4, Math.round((cy + r * Math.sin(a)) * 1e4) / 1e4] as Vec2;
+  });
 }
 
 /** Keys that belong to each shape, in display order. */
@@ -57,7 +76,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   hole: ['size', 'diameter', 'fit', 'head', 'depth'],
   gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
   extrude: ['points', 'holes', 'height', 'corner_radius', 'wall', 'open_top'],
-  revolve: ['points', 'angle'],
+  revolve: ['points', 'angle', 'smooth'],
   sweep: ['diameter', 'path'],
   wedge: ['width', 'depth', 'height'],
   pyramid: ['width', 'depth', 'height'],
@@ -66,6 +85,9 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   text: ['text', 'letter_height', 'height'],
   section: ['section', 'width', 'height', 'thickness', 'length', 'corner_radius'],
   belt: ['width', 'thickness'],
+  pipe: ['diameter', 'wall', 'ends', 'corners', 'bend_radius', 'path'],
+  loft: ['profiles', 'smooth', 'wall', 'open_top'],
+  profile_sweep: ['points', 'holes', 'corners', 'bend_radius', 'path'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -85,6 +107,29 @@ function polygon(name: string, v: unknown, min = 3): Vec2[] {
     }
     return [p[0], p[1]] as Vec2;
   });
+}
+
+/** A route: at least `min` [x, y, z] points, not all in one place. */
+function path3(name: string, v: unknown, min = 2): Vec3[] {
+  if (!Array.isArray(v) || v.length < min) throw new Error(`${name} must be a list of at least ${min} [x, y, z] points`);
+  const out = v.map((q, i) => {
+    if (!Array.isArray(q) || q.length !== 3 || !q.every((c) => typeof c === 'number' && Number.isFinite(c))) {
+      throw new Error(`${name}[${i}] must be an [x, y, z] triple of numbers`);
+    }
+    return [q[0], q[1], q[2]] as Vec3;
+  });
+  if (cleanPath(out).length < 2) throw new Error(`${name} needs at least two different points`);
+  return out;
+}
+
+function oneOf<T extends string>(name: string, v: unknown, options: readonly T[]): T {
+  if (!options.includes(v as T)) throw new Error(`${name} must be ${options.slice(0, -1).join(', ')} or ${options[options.length - 1]}`);
+  return v as T;
+}
+
+/** An outline with no area, or one that crosses itself, cannot be built. */
+function hasArea(name: string, pts: Vec2[]) {
+  if (Math.abs(signedArea2(pts)) < 1e-6) throw new Error(`${name} has no area: its points must go round a space`);
 }
 
 function int(name: string, v: unknown, min: number, max: number): number {
@@ -248,6 +293,54 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       const a = p.angle ?? 360;
       if (typeof a !== 'number' || a <= 0 || a > 360) throw new Error('angle must be greater than 0 and at most 360 degrees');
       out.angle = a;
+      out.smooth = !!p.smooth;
+      break;
+    }
+    case 'pipe': {
+      out.diameter = pos('diameter', p.diameter);
+      out.wall = nonNeg('wall', p.wall);
+      if (out.wall * 2 >= out.diameter) throw new Error(`wall must be less than half the diameter (${fmtMm(out.diameter / 2)} mm); 0 makes a solid rod`);
+      out.ends = oneOf('ends', p.ends ?? 'open', PIPE_ENDS);
+      out.corners = oneOf('corners', p.corners ?? 'smooth', PATH_CORNERS);
+      out.bend_radius = pos('bend_radius', p.bend_radius);
+      if (out.corners === 'bend' && out.bend_radius < out.diameter / 2) throw new Error(`bend_radius must be at least half the diameter (${fmtMm(out.diameter / 2)} mm), or the inside of each bend folds over`);
+      out.path = path3('path', p.path);
+      if (out.ends === 'closed' && out.wall > 0 && pathLength(out.path) <= out.wall * 2) throw new Error('The route is too short for sealed ends that thick');
+      break;
+    }
+    case 'profile_sweep': {
+      out.points = polygon('points', p.points);
+      hasArea('points', out.points);
+      out.holes = (Array.isArray(p.holes) ? p.holes : []).map((h, i) => polygon(`holes[${i}]`, h));
+      out.corners = oneOf('corners', p.corners ?? 'smooth', PATH_CORNERS);
+      out.bend_radius = pos('bend_radius', p.bend_radius);
+      out.path = path3('path', p.path);
+      break;
+    }
+    case 'loft': {
+      const list = p.profiles;
+      if (!Array.isArray(list) || list.length < 2) throw new Error('profiles must be a list of at least 2 sections, each { z, points }');
+      out.profiles = list.map((q, i) => {
+        if (!q || typeof q !== 'object' || typeof q.z !== 'number' || !Number.isFinite(q.z)) throw new Error(`profiles[${i}] needs a height z`);
+        const points = polygon(`profiles[${i}].points`, q.points);
+        if (points.length > 400) throw new Error(`profiles[${i}] has ${points.length} points; use at most 400`);
+        hasArea(`profiles[${i}]`, points);
+        return { z: q.z, points };
+      });
+      for (let i = 1; i < out.profiles.length; i++) {
+        if (!(out.profiles[i].z > out.profiles[i - 1].z)) throw new Error('profiles must go up: each section\'s z higher than the one before');
+      }
+      out.smooth = p.smooth ?? true;
+      out.wall = nonNeg('wall', p.wall);
+      out.open_top = !!p.open_top;
+      if (out.wall > 0) {
+        const span = (pts: Vec2[]) => Math.min(Math.max(...pts.map((q) => q[0])) - Math.min(...pts.map((q) => q[0])), Math.max(...pts.map((q) => q[1])) - Math.min(...pts.map((q) => q[1])));
+        const narrowest = Math.min(...out.profiles.map((q) => span(q.points)));
+        if (out.wall * 2 >= narrowest) throw new Error(`wall must be less than half the narrowest section (${fmtMm(narrowest / 2)} mm)`);
+        const pr = out.profiles;
+        if (out.wall >= pr[1].z - pr[0].z) throw new Error('wall is thicker than the gap between the first two sections');
+        if (!out.open_top && out.wall >= pr[pr.length - 1].z - pr[pr.length - 2].z) throw new Error('wall is thicker than the gap between the last two sections');
+      }
       break;
     }
     case 'belt': {
@@ -305,6 +398,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
   gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
+  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp',
 };
 
 export function newId(doc: Doc, kind: string): string {

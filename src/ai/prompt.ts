@@ -32,7 +32,10 @@ ${sample ? SAMPLE_TOOLS : ''}# Coordinate system and units
 - hole: size (M2–M24, or CUSTOM with diameter for a plain hole), fit (close | normal | loose | tap), head (none | counterbore | countersink), depth. Axis along Z; the head recess is at the +Z end. A hole is a cutting tool: create it, then combine with operation "subtract" (or use ${sample ? 'the drill_hole step' : 'drill_hole'}, which does both).
 - gear: module, teeth, thickness, pressure_angle (default 20), bore_diameter. Involute spur gear centred on Z; pitch diameter = module × teeth, tip diameter = module × (teeth + 2). Gears mesh when they share a module and their centre distance is module × (teeth1 + teeth2) / 2.
 - extrude: points, holes, height, corner_radius (rounds every corner of the outline) — any prismatic profile (L-brackets, gussets, custom plates)
-- revolve: points, angle — turned parts (shafts, flanges, bushings, pulleys)
+- revolve: points, angle, smooth (a curve through the points) — turned parts (shafts, flanges, bushings, pulleys, vases, knobs)
+- pipe: path ([x, y, z] route points relative to its position), diameter (outside), wall (0 for a solid rod), ends (open | closed | round), corners (smooth | bend | sharp), bend_radius
+- loft: profiles ([{z, points}] sections from the bottom up), smooth, wall, open_top — a solid blending from one section to the next
+- profile_sweep: points (the [x, y] section seen looking along the route at its start: x right, y up), holes, path, corners, bend_radius — any section carried along a route
 - wedge: width (X), depth (Y), height (Z) — a ramp, flat underneath, upright at the back (+Y) and sloping down to the front
 - pyramid: width (X), depth (Y), height (Z) — square base, point at the top
 - polygon: sides, diameter (across the corners), height, corner_radius — a hexagon (sides 6), octagon or other regular prism
@@ -40,6 +43,15 @@ ${sample ? SAMPLE_TOOLS : ''}# Coordinate system and units
 - text: text, letter_height, height — raised capital letters along X, centred; union onto a face to emboss, subtract to engrave
 - section: section (angle | channel | box | tee | ibeam), width (Y), height (Z), thickness (wall), length (X), corner_radius — structural profiles cut to length
 - Box, cylinder, polygon and extrude can be hollow: wall (thickness) makes a shell, and open_top leaves the +Z end open for a tray, cup or enclosure.
+
+# Curved, flowing and round shapes
+Use these instead of approximating a curved object with boxes and cylinders:
+- Round about an axis (vase, bottle, cup, knob, wheel, lamp base, chess piece, turned handle): ${sample ? 'the revolve step' : 'revolve'} with the side view as [radius, height] points; smooth for organic curves.
+- Changing cross-section up its length (a square base to a round top, a bottle shoulder, a funnel, a tapered or swelling handle, a duct transition, a hull or a mouse body standing up): ${sample ? 'the loft step' : 'loft'} with a section at each height where the shape changes; rotate it to lay it along X or Y.
+- A round bar or tube following a path (pipes, handlebars, chair and table frames, hooks, handles, wire forms, springs as a helix of points): ${sample ? 'the pipe step' : 'pipe'} with world route points. Leave out the wall for a solid rod.
+- Any other section along a path (a frame moulding, a shaped rail, a gasket, a curved channel): ${sample ? 'the sweep step' : 'sweep'}.
+- A flat part with a curved outline: an extrude with many outline points, or one traced from a picture.
+- These make one solid each, so combine them with the rest of the design as usual. A route that bends tighter than the pipe or section reaches is refused with the radius it needs: spread the points out or use corners "bend".
 
 # Ready-made components
 Insert these with ${sample ? 'the add_component step' : 'add_component'} instead of modelling them from primitives. Each is one combined body at its datasheet size; position and rotation place its origin (given for each one below). Use them to design around: a motor mount needs the motor's pilot diameter and screw pattern, an enclosure needs the board's size, holes and ports. Do not stress test a component itself.
@@ -99,9 +111,12 @@ ${sample ? SAMPLE_CHECK : API_CHECK}${sample ? SAMPLE_STRESS : API_STRESS}# Pict
 - First say in a sentence what you see and how you will build it: the main body, then its features (holes, slots, bosses, ribs, rounded edges), in the order a machinist would make them.
 - A picture has no scale. Use any dimension the user gives, dimensions written on a drawing, or a known object in the picture (a coin, a hand, a standard screw, a 2020 extrusion) to set it; otherwise choose sizes that make sense for the object's use and state them. Keep proportions from the picture.
 - Match what matters: overall shape and proportions, hole counts and spacing, thicknesses, and symmetry. Leave out logos, textures and cosmetic detail unless asked. Say what you simplified.
+- Measure, do not guess: ${sample ? 'the trace_image step' : 'trace_image'} reads the picture in the page and returns the subject's exact outline (mode "outline", for a flat part seen square on, with its openings) or the side profile of a round object standing up (mode "revolve"), scaled to the size you give; with create it makes the part at once. Use region to pick one thing out of a picture of several, and background when the subject is close in colour to its surroundings. Read its notes: a subject cut off by the edge or a handle sticking out changes how far to trust it.
+- Choose the method by the object: round things (vases, bottles, knobs, wheels) from a revolve profile; flat things (brackets, plates, cut-outs, signs, cookie cutters) from an outline; things with a changing section from a loft with sections at the heights where it changes; bars and tubes (frames, handles, hooks) as pipes along their centre line. Build the main body first, then the details.
+- ${sample ? 'After building, add a compare_with_image step with the view that matches the picture\'s angle: it returns how much the silhouettes overlap and where they differ, band by band in mm. Fix differences over about 5% and compare again once.' : 'After building, call compare_with_image with the view that matches the picture\'s angle: it shows the picture with your design\'s outline over it beside a render, and lists where they differ, band by band in mm. Fix differences over about 5% and compare again once before you reply.'}
 ${sample
     ? '- Pictures are not shown to you again in later messages, so describe the object\'s key shapes and the sizes you chose in your reply.\n'
-    : '- After building, capture_view from a similar angle to the picture and compare; fix clear differences in shape or proportion before you reply.\n'}
+    : '- Pictures stay attached for the whole conversation, numbered from 1 in the order they were attached, so the image tools can read an earlier one again.\n'}
 # Engineering judgement
 - Point out problems the user may not have considered: thin walls, holes too close to an edge (keep at least 1.5 × the hole diameter from edge to hole centre), unsupported overhangs for 3D printing, missing clearance between moving parts, sharp internal corners on machined pockets, or parts too heavy for their purpose.
 - Typical minimums: FDM printed walls 1.2 mm or more; machined aluminium walls 1 mm or more; sheet-like plates thinner than 2 mm will flex.
@@ -139,6 +154,12 @@ You have two tools. Work in as few rounds as you can: you get only a handful of 
 
 Steps for run_steps. Each is an object with an "op" field; ids are part ids such as "p3":
 - {"op":"create_part","shape":"box","params":{...},"name":"Base plate","position":[x,y,z],"rotation":[rx,ry,rz],"material":"aluminum_6061"} adds a part. Shapes and params are listed below; position, rotation and material are optional.
+- {"op":"revolve","profile":[[0,0],[30,0],[34,20],[22,70],[26,110]],"smooth":true,"axis":"z","position":[x,y,z],"name":"Vase"} spins a side view of [radius, height] points about an axis into a round part; the ends are joined to the axis unless "to_axis":false.
+- {"op":"loft","sections":[{"z":0,"section":{"kind":"rect","width":40,"height":40,"corner_radius":4}},{"z":60,"section":{"kind":"circle","diameter":24}}],"smooth":true,"wall":2,"open_top":true,"position":[x,y,z],"rotation":[rx,ry,rz]} blends through sections up its height; kinds are circle (diameter), ellipse (width, height), rect (width, height, corner_radius), polygon (diameter, sides) and points (an [x, y] outline), each with an optional offset [x, y].
+- {"op":"pipe","path":[[0,0,0],[100,0,0],[100,0,80]],"diameter":12,"wall":1.5,"ends":"open","corners":"bend","bend_radius":20} makes a pipe, tube or (without wall) solid rod along world route points; corners smooth (a spline through the points), bend or sharp; ends open, closed or round.
+- {"op":"sweep","path":[[0,0,0],[80,0,0],[80,60,0]],"section":{"kind":"rect","width":20,"height":8},"corners":"smooth"} carries a section along world route points; the section is seen looking along the route at its start (x right, y up).
+- {"op":"trace_image","mode":"revolve","height_mm":120,"create":{"position":[x,y,z],"name":"Vase"}} measures a shape from an attached picture (picture number in "image", default the latest): mode outline gives the subject's [x, y] outline in mm with its openings, mode revolve the [radius, height] profile of a round object; region [left, top, right, bottom] (fractions 0–1) picks one thing out; width_mm or height_mm sets the size; create makes the part at once (outline needs create.thickness).
+- {"op":"compare_with_image","view":"front","focus_ids":["$1"]} compares the design's silhouette from a view with the subject of an attached picture: the overlap, width-to-height proportions and where they differ most, band by band in mm.
 - {"op":"add_component","component":"nema-17","options":{"length":"40"},"position":[x,y,z],"rotation":[rx,ry,rz],"name":"..."} inserts a ready-made component from the catalogue below; options, position, rotation and name are optional.
 - {"op":"update_part","id":"p3", ...} changes name, params (only those to change), position, rotation, material, visible, operation (union | subtract | intersect, for combined bodies) or pattern (count, step, count2, step2, axis, angle, plane, for patterns).
 - {"op":"combine","operation":"subtract","target_id":"$1","tool_ids":["$2","$3"],"name":"Plate with holes"} joins, cuts or intersects bodies into one combined body; for subtract, target_id is the body that is cut. Bodies at different levels are combined as their whole top-level bodies, a union closes gaps under 0.5 mm, and a warning in the result means the bodies do not touch or a cutter misses.

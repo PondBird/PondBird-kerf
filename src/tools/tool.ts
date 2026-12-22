@@ -9,7 +9,7 @@ import type { PickTool } from '../viewport/viewport';
 import { storage } from '../storage';
 import { h } from '../ui/dom';
 
-export type ToolKind = 'edges' | 'drill' | 'draw' | 'connect' | 'combine';
+export type ToolKind = 'edges' | 'drill' | 'draw' | 'pipe' | 'connect' | 'combine';
 
 export interface BuildTool extends PickTool {
   readonly kind: ToolKind;

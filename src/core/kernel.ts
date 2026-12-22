@@ -1,11 +1,14 @@
 import type { CrossSection, Manifold, ManifoldToplevel, Mat4, Vec2 as MVec2 } from 'manifold-3d';
 import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
-import type { Doc, DocNode, PartNode, Vec2, Vec3 } from './types';
+import type { Doc, DocNode, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
+import {
+  alignOutline, centreLine, cleanOutline, cross3, dot3, extendPath, pathFrames, resampleOutline, sharpestTurn, smoothProfile, trimPath, unit3,
+} from './curves';
 
 let wasm: ManifoldToplevel | null = null;
 
@@ -285,12 +288,19 @@ export function buildPart(node: PartNode): Manifold {
         return extrudeHollow(cs, p.height!, wall, openTop, keep);
       }
       case 'revolve': {
-        const cs = keep(new CS([p.points! as MVec2[]], 'EvenOdd'));
+        const pts = p.smooth ? smoothProfile(p.points!) : p.points!;
+        const cs = keep(new CS([pts as MVec2[]], 'EvenOdd'));
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Use [radius, z] points that trace a closed outline.');
         return cs.revolve(undefined, p.angle ?? 360);
       }
       case 'sweep':
         return sweepSolid(p.path!, p.diameter! / 2);
+      case 'pipe':
+        return pipeSolid(p);
+      case 'profile_sweep':
+        return profileSweepSolid(p);
+      case 'loft':
+        return loftSolid(p, keep);
       case 'belt': {
         // a band round the pulleys: its inside is the hull of their circles, its outside that grown by the thickness
         const inner = keep(CS.hull(p.pulleys!.map(([x, y, r]) => keep(keep(CS.circle(r, Math.max(48, Math.ceil(r * 3)))).translate([x, y])))));
@@ -299,6 +309,293 @@ export function buildPart(node: PartNode): Manifold {
       }
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Pipes, sweeps and lofts: rings of points joined into a solid
+// ---------------------------------------------------------------------------
+
+const fmt1 = (v: number) => String(Math.round(v * 10) / 10);
+
+/** A circle as `n` points, anticlockwise. */
+function circleOutline(r: number, n: number): Vec2[] {
+  return Array.from({ length: n }, (_, k) => [r * Math.cos((2 * Math.PI * k) / n), r * Math.sin((2 * Math.PI * k) / n)] as Vec2);
+}
+
+/** Segments round a circle of radius r, a multiple of 4. */
+function circleSides(r: number): number {
+  return Math.max(20, Math.min(64, Math.ceil((2 * Math.PI * r) / 1.2 / 4) * 4));
+}
+
+/** How a solid made of rings is closed at one end: a flat face, or a point (a dome's tip). */
+type RingCap = { outline: Vec2[][] } | { apex: Vec3 };
+
+/**
+ * A profile's contours placed square to a path at each of its points: x to the right
+ * looking along the path, y up (see pathFrames). Where the path turns, each ring
+ * sits on the plane halfway between the runs, stretched across the bend so the
+ * section keeps its size. Unless `mitre`, a turn tighter than the profile reaches
+ * into it is refused, as the inside would fold over.
+ */
+function sweepRings(P: Vec3[], contours: Vec2[][], mitre: boolean, what: string) {
+  const n = P.length;
+  if (n < 2) throw new Error(`The ${what}'s route needs at least two different points.`);
+  if (mitre && sharpestTurn(P) > 120) throw new Error(`A corner of the ${what}'s route turns back too sharply to mitre (over 120°). Use smooth corners or bends, or move the point.`);
+  const { T, U } = pathFrames(P);
+  const stations: Vec3[][][] = [];
+  for (let i = 0; i < n; i++) {
+    const W = cross3(T[i], U[i]);
+    let stretch = 1;
+    let bend: Vec3 | null = null;
+    if (i > 0 && i < n - 1) {
+      const a = unit3([P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1], P[i][2] - P[i - 1][2]]);
+      const b = unit3([P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1], P[i + 1][2] - P[i][2]]);
+      const d: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const dl = Math.hypot(d[0], d[1], d[2]);
+      if (dl > 1e-9) {
+        bend = [d[0] / dl, d[1] / dl, d[2] / dl];
+        stretch = 1 / Math.max(0.5, dot3(a, T[i]));
+      }
+    }
+    const offset = (x: number, y: number): Vec3 => {
+      const o: Vec3 = [W[0] * x + U[i][0] * y, W[1] * x + U[i][1] * y, W[2] * x + U[i][2] * y];
+      if (!bend || stretch === 1) return o;
+      const along = dot3(o, bend) * (stretch - 1);
+      return [o[0] + bend[0] * along, o[1] + bend[1] * along, o[2] + bend[2] * along];
+    };
+    if (!mitre && bend) {
+      const [p0, p1, p2] = [P[i - 1], P[i], P[i + 1]];
+      const e = (u: Vec3, v: Vec3) => Math.hypot(u[0] - v[0], u[1] - v[1], u[2] - v[2]);
+      const c = cross3([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]);
+      const area2 = Math.hypot(c[0], c[1], c[2]);
+      const radius = area2 < 1e-12 ? Infinity : (e(p0, p1) * e(p1, p2) * e(p2, p0)) / (2 * area2);
+      let reach = 0;
+      for (const ring of contours) for (const [x, y] of ring) reach = Math.max(reach, dot3(offset(x, y), bend));
+      if (reach >= radius * 0.98) {
+        throw new Error(`The route bends too tightly for this ${what}: near (${P[i].map(fmt1).join(', ')}) it turns on a ${fmt1(radius)} mm radius, but the ${what} reaches ${fmt1(reach)} mm into the bend. Spread the route points out, use a larger bend radius, or make it thinner.`);
+      }
+    }
+    stations.push(contours.map((ring) => ring.map(([x, y]) => {
+      const o = offset(x, y);
+      return [P[i][0] + o[0], P[i][1] + o[1], P[i][2] + o[2]] as Vec3;
+    })));
+  }
+  return { stations, T };
+}
+
+/**
+ * A domed end on a single-contour sweep: rings shrinking round a quarter circle of
+ * radius r past the end, and the tip. `start` puts it before the first ring.
+ */
+function domeEnd(stations: Vec3[][][], P: Vec3[], T: Vec3[], r: number, start: boolean): Vec3 {
+  const i = start ? 0 : P.length - 1;
+  const t = start ? T[0].map((v) => -v) as Vec3 : T[i];
+  const end = stations[start ? 0 : stations.length - 1][0];
+  const steps = Math.max(4, Math.min(12, Math.ceil(r / 1.5)));
+  const rings: Vec3[][][] = [];
+  for (let k = 1; k < steps; k++) {
+    const phi = ((Math.PI / 2) * k) / steps;
+    const c = Math.cos(phi), s = Math.sin(phi) * r;
+    rings.push([end.map((q) => [
+      P[i][0] + (q[0] - P[i][0]) * c + t[0] * s,
+      P[i][1] + (q[1] - P[i][1]) * c + t[1] * s,
+      P[i][2] + (q[2] - P[i][2]) * c + t[2] * s,
+    ] as Vec3)]);
+  }
+  if (start) stations.unshift(...rings.reverse());
+  else stations.push(...rings);
+  return [P[i][0] + t[0] * r, P[i][1] + t[1] * r, P[i][2] + t[2] * r];
+}
+
+/**
+ * A closed solid from rings: every station has a ring per contour, with the same
+ * number of points at every station. Neighbouring stations are joined by side
+ * walls, and the ends closed by flat faces (the contours as drawn in 2D, in the
+ * same point order: outer anticlockwise, holes clockwise) or by a point.
+ */
+function ringsToSolid(stations: Vec3[][][], caps: [RingCap, RingCap]): Manifold {
+  const { Manifold: M, Mesh, triangulate } = kernel();
+  const counts = stations[0].map((c) => c.length);
+  const per = counts.reduce((a, b) => a + b, 0);
+  const off = counts.map((_, c) => counts.slice(0, c).reduce((a, b) => a + b, 0));
+  const ns = stations.length;
+  const apexes = caps.filter((c) => 'apex' in c) as { apex: Vec3 }[];
+  const verts = new Float32Array((ns * per + apexes.length) * 3);
+  let v = 0;
+  for (const st of stations) for (const ring of st) for (const q of ring) { verts[v++] = q[0]; verts[v++] = q[1]; verts[v++] = q[2]; }
+  for (const a of apexes) { verts[v++] = a.apex[0]; verts[v++] = a.apex[1]; verts[v++] = a.apex[2]; }
+  const tris: number[] = [];
+  for (let i = 0; i + 1 < ns; i++) {
+    for (let c = 0; c < counts.length; c++) {
+      const m = counts[c];
+      for (let k = 0; k < m; k++) {
+        const a = i * per + off[c] + k, b = i * per + off[c] + ((k + 1) % m);
+        tris.push(a, a + per, b, b, a + per, b + per);
+      }
+    }
+  }
+  let apexIndex = ns * per;
+  caps.forEach((cap, end) => {
+    const base = end ? (ns - 1) * per : 0;
+    if ('apex' in cap) {
+      const tip = apexIndex++;
+      const m = counts[0];
+      for (let k = 0; k < m; k++) {
+        const a = base + k, b = base + ((k + 1) % m);
+        if (end) tris.push(tip, b, a); else tris.push(tip, a, b);
+      }
+      return;
+    }
+    for (const [i0, i1, i2] of triangulate(cap.outline as MVec2[][])) {
+      if (end) tris.push(base + i0, base + i2, base + i1); else tris.push(base + i0, base + i1, base + i2);
+    }
+  });
+  const build = () => new M(new Mesh({ numProp: 3, vertProperties: verts, triVerts: new Uint32Array(tris) }));
+  let m = build();
+  if (m.status() !== 'NoError') {
+    const status = m.status();
+    m.delete();
+    throw new Error(`The shape could not be made into a solid (${status}). Check that its outline does not cross itself.`);
+  }
+  if (m.volume() < 0) {
+    m.delete();
+    for (let i = 0; i < tris.length; i += 3) { const x = tris[i + 1]; tris[i + 1] = tris[i + 2]; tris[i + 2] = x; }
+    m = build();
+  }
+  return m;
+}
+
+/** A round bar of radius r along a centre line, with flat or domed ends. */
+function roundBar(path: Vec3[], r: number, sides: number, domed: boolean, mitre: boolean, what: string): Manifold {
+  const { stations, T } = sweepRings(path, [circleOutline(r, sides)], mitre, what);
+  if (!domed) {
+    const disc = [circleOutline(r, sides)];
+    return ringsToSolid(stations, [{ outline: disc }, { outline: disc }]);
+  }
+  const tip1 = domeEnd(stations, path, T, r, false);
+  const tip0 = domeEnd(stations, path, T, r, true);
+  return ringsToSolid(stations, [{ apex: tip0 }, { apex: tip1 }]);
+}
+
+/** The centre line of a pipe or sweep, and the tightest radius it turns on. */
+export function routeOf(p: ShapeParams, size: number): { path: Vec3[]; tightest: number } {
+  return centreLine(p.path!, p.corners ?? 'smooth', p.bend_radius ?? size * 1.5, size);
+}
+
+/**
+ * A pipe along its route: a solid rod (no wall) or a tube, with open ends, ends
+ * sealed by a disc as thick as the wall, or domed ends.
+ */
+export function pipeSolid(p: ShapeParams): Manifold {
+  const R = p.diameter! / 2, wall = p.wall ?? 0, ends = p.ends ?? 'open';
+  const mitre = p.corners === 'sharp';
+  const { path } = routeOf(p, 2 * R);
+  const sides = circleSides(R);
+  const outer = roundBar(path, R, sides, ends === 'round', mitre, 'pipe');
+  if (!(wall > 0)) return outer;
+  let inside = path;
+  if (ends === 'open') {
+    // carried on past both ends, so it opens them; the end rings move rather than add one on the end face
+    const long = extendPath(path, Math.max(1, wall));
+    inside = [long[0], ...path.slice(1, -1), long[long.length - 1]];
+  } else if (ends === 'closed') {
+    inside = trimPath(path, wall, wall);
+    if (inside.length < 2) throw new Error('The route is too short for sealed ends that thick.');
+  }
+  const inner = roundBar(inside, R - wall, sides, ends === 'round', mitre, 'pipe');
+  try {
+    return outer.subtract(inner);
+  } finally {
+    outer.delete();
+    inner.delete();
+  }
+}
+
+/** Any outline (with openings) carried along a route, with flat ends. */
+export function profileSweepSolid(p: ShapeParams): Manifold {
+  const contours = [cleanOutline(p.points!, true), ...(p.holes ?? []).map((h) => cleanOutline(h, false))];
+  const size = 2 * Math.max(...contours[0].map(([x, y]) => Math.hypot(x, y)));
+  const { path } = routeOf(p, size);
+  const { stations } = sweepRings(path, contours, p.corners === 'sharp', 'shape');
+  return ringsToSolid(stations, [{ outline: contours }, { outline: contours }]);
+}
+
+/** Rings through a loft's sections: straight between them, or a smooth curve through them. */
+function loftRings(profiles: LoftProfile[], smooth: boolean): Vec3[][][] {
+  const outlines = profiles.map((q) => cleanOutline(q.points, true));
+  const n = Math.min(400, Math.max(48, ...outlines.map((o) => o.length)));
+  const rings: Vec2[][] = [];
+  for (const o of outlines) {
+    const r = resampleOutline(o, n);
+    rings.push(rings.length ? alignOutline(r, rings[rings.length - 1]) : r);
+  }
+  const zs = profiles.map((q) => q.z);
+  const lift = (ring: Vec2[], z: number): Vec3[][] => [ring.map(([x, y]) => [x, y, z] as Vec3)];
+  if (!smooth || rings.length < 3) return rings.map((r, j) => lift(r, zs[j]));
+  // each point's x and y as smooth functions of z (Catmull-Rom tangents over the heights)
+  const tangent = (j: number, k: number): Vec2 => {
+    const a = Math.max(0, j - 1), b = Math.min(rings.length - 1, j + 1);
+    const dz = zs[b] - zs[a];
+    return [(rings[b][k][0] - rings[a][k][0]) / dz, (rings[b][k][1] - rings[a][k][1]) / dz];
+  };
+  const out: Vec3[][][] = [];
+  for (let j = 0; j + 1 < rings.length; j++) {
+    const h = zs[j + 1] - zs[j];
+    const steps = Math.max(4, Math.min(16, Math.ceil(h / 2)));
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps, t2 = t * t, t3 = t2 * t;
+      const h00 = 2 * t3 - 3 * t2 + 1, h10 = t3 - 2 * t2 + t, h01 = -2 * t3 + 3 * t2, h11 = t3 - t2;
+      const ring = rings[j].map((p0, k) => {
+        const p1 = rings[j + 1][k], m0 = tangent(j, k), m1 = tangent(j + 1, k);
+        return [
+          h00 * p0[0] + h10 * h * m0[0] + h01 * p1[0] + h11 * h * m1[0],
+          h00 * p0[1] + h10 * h * m0[1] + h01 * p1[1] + h11 * h * m1[1],
+          zs[j] + h * t,
+        ] as Vec3;
+      });
+      out.push([ring]);
+    }
+  }
+  out.push(lift(rings[rings.length - 1], zs[zs.length - 1]));
+  return out;
+}
+
+function loftBody(profiles: LoftProfile[], smooth: boolean): Manifold {
+  const stations = loftRings(profiles, smooth);
+  const flat = (st: Vec3[][]) => ({ outline: [st[0].map(([x, y]) => [x, y] as Vec2)] });
+  return ringsToSolid(stations, [flat(stations[0]), flat(stations[stations.length - 1])]);
+}
+
+/**
+ * A solid through cross-sections stacked up Z. With a wall it is hollow: the inside
+ * is the sections drawn in by the wall, closed at the bottom and (unless open_top)
+ * the top.
+ */
+function loftSolid(p: ShapeParams, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const { CrossSection: CS } = kernel();
+  const profiles = p.profiles!;
+  const smooth = p.smooth ?? true;
+  const outer = loftBody(profiles, smooth);
+  const wall = p.wall ?? 0;
+  if (!(wall > 0)) return outer;
+  keep(outer);
+  const last = profiles.length - 1;
+  const inner: LoftProfile[] = profiles.map((q, j) => {
+    const shrunk = keep(keep(new CS([q.points as MVec2[]], 'EvenOdd')).offset(-wall, 'Miter'));
+    const polys = shrunk.toPolygons() as unknown as Vec2[][];
+    if (!polys.length) throw new Error('The wall is too thick: nothing is left inside a section.');
+    const biggest = polys.reduce((a, b) => (Math.abs(area(b)) > Math.abs(area(a)) ? b : a));
+    const z = j === 0 ? q.z + wall : j === last ? (p.open_top ? q.z + 1 : q.z - wall) : q.z;
+    return { z, points: biggest.map(([x, y]) => [x, y] as Vec2) };
+  });
+  const hollow = keep(loftBody(inner, smooth));
+  return outer.subtract(hollow);
+}
+
+function area(pts: Vec2[]): number {
+  let s = 0;
+  for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; s += a[0] * b[1] - b[0] * a[1]; }
+  return s / 2;
 }
 
 /**
