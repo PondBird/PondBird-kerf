@@ -291,6 +291,11 @@ export function buildPart(node: PartNode): Manifold {
         const pts = p.smooth ? smoothProfile(p.points!) : p.points!;
         const cs = keep(new CS([pts as MVec2[]], 'EvenOdd'));
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Use [radius, z] points that trace a closed outline.');
+        // flat sides (a hexagonal or octagonal bar), turned about the axis as asked
+        if (p.sides && p.sides >= 3) {
+          if (!p.sides_turn) return cs.revolve(p.sides, p.angle ?? 360);
+          return keep(cs.revolve(p.sides, p.angle ?? 360)).rotate([0, 0, p.sides_turn]);
+        }
         return cs.revolve(undefined, p.angle ?? 360);
       }
       case 'sweep':

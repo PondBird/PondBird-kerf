@@ -1,0 +1,225 @@
+import { beforeAll, describe, expect, it } from 'vitest';
+import { initKernel, GeometryEngine } from '../src/core/kernel';
+import { addPart, normalizeParams } from '../src/core/doc';
+import { Store } from '../src/core/store';
+import { executeTool, type ToolContext } from '../src/ai/tools';
+import type { Pixels } from '../src/ai/vision';
+import type { PictureRef } from '../src/ai/picture';
+import { facetBands, facetPhase, splitParts } from '../src/ai/parts';
+import { findSubject } from '../src/ai/vision';
+
+beforeAll(async () => { await initKernel(); });
+
+/** A picture coloured pixel by pixel: [r, g, b], or null for the off-white background. */
+function painted(w: number, h: number, colour: (x: number, y: number) => number[] | null): Pixels {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const c = colour(x + 0.5, y + 0.5) ?? [244, 242, 238], i = (y * w + x) * 4;
+    data[i] = c[0]; data[i + 1] = c[1]; data[i + 2] = c[2]; data[i + 3] = 255;
+  }
+  return { data, width: w, height: h };
+}
+
+/** A picture: a dark-blue subject wherever `inside` says, on an off-white background, with soft edges. */
+function picture(w: number, h: number, inside: (x: number, y: number) => boolean): Pixels {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let c = 0;
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) c += inside(x + (a + 0.5) / 3, y + (b + 0.5) / 3) ? 1 : 0;
+    const t = c / 9, i = (y * w + x) * 4;
+    data[i] = 244 - t * 204; data[i + 1] = 242 - t * 182; data[i + 2] = 238 - t * 128; data[i + 3] = 255;
+  }
+  return { data, width: w, height: h };
+}
+const ref = (px: Pixels, name = 'photo.jpg'): PictureRef => ({ name, width: px.width, height: px.height, pixels: async () => px });
+const setup = (pics: PictureRef[]) => {
+  const store = new Store();
+  const engine = new GeometryEngine();
+  const ctx: ToolContext = { store, engine, capture: () => '', focus: () => {}, simulate: () => Promise.reject(new Error('no')), pictures: () => pics };
+  return { store, engine, ctx };
+};
+const volumeOf = (store: Store, engine: GeometryEngine, id: string) => { const m = engine.worldSolid(store.doc, id)!; const v = m.volume(); m.delete(); return v; };
+
+describe('carving with a second picture', () => {
+  it('takes the depth from a picture seen from above', async () => {
+    // seen from above: 120 long, 20 deep at the left end widening to 40 at the right, centred
+    const top = picture(200, 120, (x, y) => x > 40 && x < 160 && Math.abs(y - 60) < 10 + (10 * (x - 40)) / 120);
+    const { store, engine, ctx } = setup([ref(top, 'top.png')]);
+    const box = store.apply('Add', (d) => addPart(d, { shape: 'box', params: { width: 120, depth: 60, height: 30 }, position: [0, 0, 15] }));
+    const res = await executeTool(ctx, 'carve_with_image', { view: 'top' });
+    expect(res.isError, String(res.content)).toBe(false);
+    const d = JSON.parse(res.content as string);
+    expect(d.carved).toHaveLength(1);
+    expect(d.picture_size_mm[0]).toBeCloseTo(120, 0);
+    const v = volumeOf(store, engine, d.carved[0].id);
+    // the trapezoid's area times the height
+    expect(v).toBeGreaterThan(0.95 * 120 * 30 * 30);
+    expect(v).toBeLessThan(1.05 * 120 * 30 * 30);
+    // the wide end is at +x
+    expect(d.carved[0].size_mm[1]).toBeCloseTo(40, 0);
+    expect(store.doc.nodes[box].parent).toBe(d.carved[0].id);
+    engine.dispose();
+  });
+
+  it('gives a bar its end-on shape from a picture of its end', async () => {
+    // seen from its left end: an octagon 40 across, its middle 30 up
+    const oct = (x: number, y: number) => {
+      const u = Math.abs(x - 100), v = Math.abs(y - 80);
+      return u < 20 && v < 20 && (u + v) / Math.SQRT2 < 20;
+    };
+    const end = picture(200, 160, oct);
+    const { store, engine, ctx } = setup([ref(end, 'end.png')]);
+    store.apply('Add', (d) => addPart(d, { shape: 'box', params: { width: 100, depth: 40, height: 40 }, position: [0, 0, 20], name: 'Bar' }));
+    const res = await executeTool(ctx, 'carve_with_image', { view: 'left' });
+    const d = JSON.parse(res.content as string);
+    expect(d.carved).toHaveLength(1);
+    const v = volumeOf(store, engine, d.carved[0].id);
+    // a regular octagon 40 across the flats has area 2(√2 − 1)·40² = 1325
+    expect(v / 100).toBeGreaterThan(1325 * 0.95);
+    expect(v / 100).toBeLessThan(1325 * 1.05);
+    engine.dispose();
+  });
+
+  it("sets a flat traced part's depth from the picture above", async () => {
+    const top = picture(200, 120, (x, y) => x > 40 && x < 160 && Math.abs(y - 60) < 15);
+    const { store, engine, ctx } = setup([ref(top, 'top.png')]);
+    // a flat part stood up 10 deep, as trace_image parts makes them
+    store.apply('Add', (d) => addPart(d, { shape: 'extrude', params: normalizeParams('extrude', { points: [[-60, -20], [60, -20], [60, 20], [-60, 20]], height: 10 }), position: [0, 0, 20], rotation: [90, 0, 0] }));
+    const d = JSON.parse((await executeTool(ctx, 'carve_with_image', { view: 'top' })).content as string);
+    expect(d.carved[0].depth_set_from_picture).toBe(true);
+    expect(d.carved[0].size_mm[1]).toBeCloseTo(30, 0);
+    engine.dispose();
+  });
+});
+
+describe('grooves seen on a part', () => {
+  it('finds evenly spaced ribs and cuts them in, and leaves a lone paint streak alone', async () => {
+    // a grey plate 160 × 60 with six dark ribs across it every 20 px, and one slanted streak
+    const px = painted(240, 120, (x, y) => {
+      if (x < 40 || x > 200 || y < 30 || y > 90) return null;
+      if (y > 40 && y < 80 && [60, 80, 100, 120, 140, 160].some((c) => Math.abs(x - c) < 1.5)) return [70, 70, 75];
+      if (Math.abs((y - 50) - 0.6 * (x - 170)) < 1 && x > 170 && x < 190) return [80, 80, 85];
+      return [170, 172, 178];
+    });
+    const subject = findSubject(px, {});
+    const parts = splitParts(px, subject.mask);
+    expect(parts).toHaveLength(1);
+    const g = parts[0].grooves ?? [];
+    expect(g).toHaveLength(6);
+    for (const k of g) { expect(k.angle).toBeCloseTo(90, -1); expect(k.length).toBeGreaterThan(35); expect(k.width).toBeLessThan(4); }
+
+    const { store, engine, ctx } = setup([ref(px, 'plate.png')]);
+    const res = await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 160, create: { depth: 20 } });
+    const d = JSON.parse(res.content as string);
+    expect(d.made[0].made_as).toContain('6 grooves');
+    const id = d.made[0].id;
+    expect(store.doc.nodes[id].kind).toBe('combine');
+    const v = volumeOf(store, engine, id);
+    // the plate less twelve shallow slots (front and back)
+    expect(v).toBeLessThan(160 * 60 * 20 * 0.995);
+    expect(v).toBeGreaterThan(160 * 60 * 20 * 0.95);
+    // and without them when asked
+    const plain = setup([ref(px, 'plate.png')]);
+    const d2 = JSON.parse((await executeTool(plain.ctx, 'trace_image', { mode: 'parts', width_mm: 160, create: { depth: 20, grooves: false } })).content as string);
+    expect(plain.store.doc.nodes[d2.made[0].id].kind).toBe('part');
+    engine.dispose(); plain.engine.dispose();
+  });
+
+  it('sees no grooves on a plain or mottled part', () => {
+    let seed = 3;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+    const blots = Array.from({ length: 14 }, () => [50 + rnd() * 140, 35 + rnd() * 50, 3 + rnd() * 6]);
+    const px = painted(240, 120, (x, y) => {
+      if (x < 40 || x > 200 || y < 30 || y > 90) return null;
+      return blots.some(([bx, by, br]) => Math.hypot(x - bx, y - by) < br) ? [120, 125, 130] : [170, 172, 178];
+    });
+    const parts = splitParts(px, findSubject(px, {}).mask);
+    for (const p of parts) expect(p.grooves ?? []).toHaveLength(0);
+  });
+});
+
+describe('flat sides on a round part', () => {
+  /** A bar lying along x, 40 px across, shaded as an n-sided prism lit from above, seen from the front. */
+  const prism = (n: number, faceOn: boolean) => {
+    // where one flat side meets the next, from -1 (top) to 1 (bottom); each side flat in shade, lit from above
+    const edges = facetBands(n, facetPhase(n, faceOn));
+    const sides = edges.length - 1;
+    return painted(260, 120, (x, y) => {
+      if (x < 30 || x > 230 || Math.abs(y - 60) > 20) return null;
+      const t = (y - 60) / 20;
+      const band = Math.max(0, edges.findIndex((e, i) => i > 0 && t <= e) - 1);
+      const v = 215 - (band * 135) / Math.max(1, sides - 1);
+      return [v, v, v + 6];
+    });
+  };
+
+  it('finds eight flat sides on an octagonal bar from its shading', () => {
+    const parts = splitParts(prism(8, true), findSubject(prism(8, true), {}).mask);
+    const bar = parts.find((p) => p.look === 'round');
+    expect(bar?.sides).toBe(8);
+    expect(bar?.faceOn).toBe(true);
+  });
+
+  it('finds none on a smoothly shaded cylinder', () => {
+    const px = painted(260, 120, (x, y) => {
+      if (x < 30 || x > 230 || Math.abs(y - 60) > 20) return null;
+      const v = 60 + 150 * Math.max(0, Math.sqrt(1 - ((y - 60) / 20) ** 2) * 0.6 - ((y - 60) / 20) * 0.8);
+      return [v, v, v + 6];
+    });
+    const parts = splitParts(px, findSubject(px, {}).mask);
+    const bar = parts.find((p) => p.look === 'round');
+    expect(bar).toBeDefined();
+    expect(bar?.sides ?? 0).toBe(0);
+  });
+
+  it('builds a round part with the flat sides asked for, as wide as the picture', async () => {
+    const px = prism(8, true);
+    const { store, engine, ctx } = setup([ref(px, 'bar.png')]);
+    const d = JSON.parse((await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 200, create: { sides: { 1: 6 } } })).content as string);
+    const node = store.doc.nodes[d.made[0].id] as { shape: string; params: { sides?: number } };
+    expect(node.shape).toBe('revolve');
+    expect(node.params.sides).toBe(6);
+    const m = engine.worldSolid(store.doc, d.made[0].id)!;
+    const bb = m.boundingBox();
+    m.delete();
+    // 40 px across at 1 mm a pixel, top to bottom as in the picture
+    expect(bb.max[2] - bb.min[2]).toBeCloseTo(40, -0.5);
+    engine.dispose();
+  });
+});
+
+describe('joining parts the colours split', () => {
+  it('measures and builds parts joined by number as one', async () => {
+    // a bar whose lower third is much darker (its shaded underside), split by colour into two parts
+    const px = painted(260, 120, (x, y) => {
+      if (x < 30 || x > 230 || Math.abs(y - 60) > 21) return null;
+      return y > 74 ? [40, 45, 60] : [200, 200, 205];
+    });
+    const split = splitParts(px, findSubject(px, {}).mask);
+    expect(split.length).toBeGreaterThanOrEqual(2);
+    const joined = splitParts(px, findSubject(px, {}).mask, { join: [split.map((p) => p.n)] });
+    expect(joined).toHaveLength(1);
+    expect(joined[0].box.y1 - joined[0].box.y0).toBeGreaterThan(40);
+    const { store, ctx, engine } = setup([ref(px, 'bar.png')]);
+    const d = JSON.parse((await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 200, join: [split.map((p) => p.n)], create: {} })).content as string);
+    expect(d.parts).toHaveLength(1);
+    expect(store.doc.order).toHaveLength(1);
+    engine.dispose();
+  });
+});
+
+describe('the revolve command with flat sides', () => {
+  it('makes an octagonal bar lying along x with a flat facing the front', async () => {
+    const { store, engine, ctx } = setup([]);
+    const d = JSON.parse((await executeTool(ctx, 'revolve', { profile: [[20, 0], [20, 100]], sides: 8, axis: 'x' })).content as string);
+    expect(d.across_flats_mm).toBeCloseTo(40 * Math.cos(Math.PI / 8), 1);
+    const m = engine.worldSolid(store.doc, d.id)!;
+    const bb = m.boundingBox();
+    m.delete();
+    // flats face front, back, up and down: it is as deep and as tall as it is across the flats
+    expect(bb.max[1] - bb.min[1]).toBeCloseTo(40 * Math.cos(Math.PI / 8), 1);
+    expect(bb.max[2] - bb.min[2]).toBeCloseTo(40 * Math.cos(Math.PI / 8), 1);
+    expect(bb.max[0] - bb.min[0]).toBeCloseTo(100, 1);
+    engine.dispose();
+  });
+});

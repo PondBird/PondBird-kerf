@@ -40,11 +40,11 @@ const SHAPE_PARAM_LABEL: Partial<Record<string, Partial<Record<keyof ShapeParams
   section: { width: 'Width', height: 'Height', thickness: 'Thickness', corner_radius: 'Inside radius' },
   hole: { diameter: 'Diameter' },
   pipe: { wall: 'Wall (0 = solid rod)' },
-  revolve: { smooth: 'Smooth curve through the points' },
+  revolve: { smooth: 'Smooth curve through the points', sides: 'Flat sides (0 = round)', sides_turn: 'Turn the flats' },
   loft: { smooth: 'Smooth between sections' },
 };
 
-const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', sides: '', pressure_angle: '°', angle: '°', module: 'mm' };
+const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', sides: '', sides_turn: '°', pressure_angle: '°', angle: '°', module: 'mm' };
 
 let fieldSeq = 0;
 

@@ -40,10 +40,16 @@ export interface PicturePart {
   thickness?: number;
   /** How much lighter or darker it gets across its width (CIE L*, 0–100): high for a round part. */
   shading: number;
+  /** round: flat sides round it (a hexagonal or octagonal bar), from bands of even shading across it; absent for a round one. */
+  sides?: number;
+  /** round with flat sides: a flat faces the viewer (true) or a corner does (false). */
+  faceOn?: boolean;
   /** round and bar: the share of it that the round shape or rod covers seen from the side (bumps on one side are left out). */
   covered?: number;
   /** round: the share of the round shape's side view that would stick out of the subject. */
   spill?: number;
+  /** Grooves, slots and ribs seen on it as thin dark lines (straight, and repeated or long), in pixels. */
+  grooves?: Groove[];
   /** Its average thickness (area over length), and the point deepest inside it, for a label. */
   thick: number;
   inner: Vec2;
@@ -297,7 +303,7 @@ function shadingAcross(cells: Set<number>, Lmap: Float32Array, w: number, box: B
  * Splits the subject (its mask, openings already cut out) into parts. `most`
  * caps the points in each part's outline.
  */
-export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number } = {}): PicturePart[] {
+export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number; join?: number[][] } = {}): PicturePart[] {
   // how finely outlines follow the picture: 1 at medium detail, coarser at low, finer at high
   const fine = (opts.tol ?? 0.35) / 0.35;
   const { width: w, height: h, data } = px;
@@ -442,6 +448,8 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
   absorbSmall(id, sizes2, w, Math.max(16, 0.004 * total));
 
   // describe each part
+  const pidOf = new Map<PicturePart, number>();
+  const describeAll = (id: Int32Array): PicturePart[] => {
   const parts: PicturePart[] = [];
   const final = [...new Set(Array.from(id).filter((v) => v >= 0))];
   for (const pid of final) {
@@ -569,12 +577,330 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       }
       part.from = horizontal ? box.x0 : box.y1;
       part.to = horizontal ? box.x1 : box.y0;
+      if (look === 'round') {
+        const f = facets(rows.map(([a, lo, hi]) => [a, lo, hi, radAt(lo, hi)] as [number, number, number, number]), axisAt, horizontal, m, Lmap, w);
+        if (f) { part.sides = f.sides; part.faceOn = f.faceOn; }
+      }
     }
     part.look = look;
+    if (look !== 'bar') {
+      const g = findGrooves(m, box, Lmap, w, p.long);
+      if (g.length) part.grooves = g;
+    }
     parts.push(part);
+    pidOf.set(part, pid);
   }
-  parts.sort((a, b) => b.area - a.area).forEach((p, k) => { p.n = k + 1; });
   return parts;
+  };
+  const parts = describeAll(id);
+  parts.sort((a, b) => b.area - a.area).forEach((p, k) => { p.n = k + 1; });
+  if (!opts.join?.length) return parts;
+  // parts joined by number (the facets of one bar split by their shading, say): described again as one,
+  // keeping the first number of each group, so the other numbers stay as they were
+  const numberOf = new Map<number, number>();
+  for (const p of parts) numberOf.set(pidOf.get(p)!, p.n);
+  const pidByN = new Map(parts.map((p) => [p.n, pidOf.get(p)!] as const));
+  const into = new Map<number, number>();
+  for (const group of opts.join) {
+    const pids = group.map((n) => pidByN.get(n)).filter((v): v is number => v !== undefined);
+    if (pids.length < 2) continue;
+    const target = pidByN.get(Math.min(...group.filter((n) => pidByN.has(n))))!;
+    for (const q of pids) into.set(q, target);
+  }
+  if (!into.size) return parts;
+  const joined = id.slice();
+  for (let i = 0; i < N; i++) { const t = into.get(joined[i]); if (t !== undefined) joined[i] = t; }
+  const again = describeAll(joined);
+  for (const p of again) p.n = numberOf.get(pidOf.get(p)!) ?? 0;
+  return again.sort((a, b) => a.n - b.n);
+}
+
+export interface Groove {
+  /** Its middle, its length and width (pixels), and which way it runs (degrees, 0 across the picture, 90 down it). */
+  at: Vec2;
+  length: number;
+  width: number;
+  angle: number;
+}
+
+/**
+ * Grooves, slots and ribs on a part, from thin lines darker than the surface on
+ * both sides (a black top-hat: a 5 × 5 closing of the lightness, less the
+ * lightness). Paint and camouflage make dark marks too, so a mark counts only
+ * if it is straight and thin, and either repeats (two or more alike, side by
+ * side: ribs, slots, rail notches) or runs a quarter of the part's length.
+ * Marks along the part's own edge are left out (they are its outline).
+ */
+export function findGrooves(m: Uint8Array, box: Box, Lmap: Float32Array, w: number, long: number): Groove[] {
+  const x0 = Math.max(0, box.x0 - 1), y0 = Math.max(0, box.y0 - 1);
+  const bw = box.x1 - x0 + 1, bh = box.y1 - y0 + 1;
+  if (bw < 8 || bh < 8) return [];
+  const inside = new Uint8Array(bw * bh), L = new Float32Array(bw * bh);
+  let sum = 0, cnt = 0;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const gx = x0 + x, gy = y0 + y;
+    if (gx >= w || gy * w + gx >= m.length) continue;
+    const i = gy * w + gx;
+    if (m[i]) { inside[y * bw + x] = 1; L[y * bw + x] = Lmap[i]; sum += Lmap[i]; cnt++; }
+  }
+  if (cnt < 40) return [];
+  const mean = sum / cnt;
+  // outside the part counts as its average lightness, so its own edge is no groove
+  for (let k = 0; k < L.length; k++) if (!inside[k]) L[k] = mean;
+  /** Largest or smallest value within 2 pixels along x (or y). */
+  const pass = (src: Float32Array, alongX: boolean, grow: boolean) => {
+    const out = new Float32Array(src.length);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      let v = grow ? -Infinity : Infinity;
+      for (let k = -2; k <= 2; k++) {
+        const xx = alongX ? x + k : x, yy = alongX ? y : y + k;
+        const q = xx < 0 || yy < 0 || xx >= bw || yy >= bh ? mean : src[yy * bw + xx];
+        v = grow ? Math.max(v, q) : Math.min(v, q);
+      }
+      out[y * bw + x] = v;
+    }
+    return out;
+  };
+  // well inside the part: two pixels in from its edge
+  const deep = morphSmall(inside, bw, bh, 2);
+  // a dark surface shows its grooves less: the step asked for follows its lightness
+  const step = Math.max(7, Math.min(14, 0.15 * mean));
+  const marks: Groove[] = [];
+  const straight: boolean[] = [];
+  // level lines and upright ones looked for apart, so a grid of them (ribs between two rails) is not one shape
+  for (const level of [true, false]) {
+    // closed across the line only: a level line is filled in by its neighbours above and below
+    const closed = pass(pass(L, !level, true), !level, false);
+    const dark = new Uint8Array(bw * bh);
+    for (let k = 0; k < dark.length; k++) dark[k] = deep[k] && closed[k] - L[k] >= step ? 1 : 0;
+    // a line crossed by another (a rib meeting a rail) is joined up again across the crossing
+    const bridged = new Uint8Array(dark);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      if (dark[y * bw + x]) continue;
+      for (const d of [2, 3]) {
+        const a = level ? (x - 1 >= 0 ? dark[y * bw + x - 1] : 0) : (y - 1 >= 0 ? dark[(y - 1) * bw + x] : 0);
+        const bx = level ? x + d - 1 : x, by = level ? y : y + d - 1;
+        const b = bx < bw && by < bh ? dark[by * bw + bx] : 0;
+        if (a && b && deep[y * bw + x]) { bridged[y * bw + x] = 1; break; }
+      }
+    }
+    const comp = regions(bridged, bw, bh, 1);
+    comp.sizes.forEach((size, id) => {
+      if (size < 4) return;
+      const cells: number[] = [];
+      for (let k = 0; k < bridged.length; k++) if (comp.label[k] === id) cells.push(k);
+      const p = principal(cells, bw);
+      const thick = size / Math.max(1, p.long);
+      if (p.long < Math.max(5, 2.5 * thick) || thick > 4) return;
+      // made things are cut level or upright here: a slanted streak is paint
+      const ang = ((p.angle % 180) + 180) % 180;
+      const off = Math.min(Math.abs(ang - (level ? 0 : 90)), level ? Math.abs(180 - ang) : 180);
+      if (off > 22) return;
+      // how far its pixels stray from its middle line
+      let e = 0;
+      for (const k of cells) { const x = (k % bw) + 0.5, y = ((k / bw) | 0) + 0.5; e += ((x - p.mx) * -p.uy + (y - p.my) * p.ux) ** 2; }
+      const rms = Math.sqrt(e / cells.length);
+      if (rms > Math.max(1, 0.45 * thick + 0.5)) return;
+      marks.push({ at: [p.mx + x0, p.my + y0], length: p.long, width: Math.max(1, thick), angle: ang });
+      straight.push(rms <= 0.8 && off <= 8);
+    });
+  }
+  const alike = (a: Groove, b: Groove) => {
+    const da = Math.abs(a.angle - b.angle) % 180;
+    return Math.min(da, 180 - da) <= 10 && Math.max(a.length, b.length) <= 1.6 * Math.min(a.length, b.length)
+      && Math.max(a.width, b.width) <= 2 * Math.min(a.width, b.width);
+  };
+  // sets of three or more alike marks side by side at even spacing: ribs, slots, notches.
+  // The longest evenly spaced run is taken, so a stray mark among them does not spoil the set.
+  const keep = new Set<number>();
+  const used = new Set<number>();
+  for (let k = 0; k < marks.length; k++) {
+    if (used.has(k)) continue;
+    const a = (marks[k].angle * Math.PI) / 180, nx = -Math.sin(a), ny = Math.cos(a);
+    const pos = marks.map((g, j) => ({ j, t: g.at[0] * nx + g.at[1] * ny, u: g.at[0] * ny - g.at[1] * nx }))
+      .filter((q) => !used.has(q.j) && alike(marks[k], marks[q.j])
+        && Math.abs(q.u - (marks[k].at[0] * ny - marks[k].at[1] * nx)) <= 0.6 * marks[k].length)
+      .sort((p, q) => p.t - q.t);
+    if (pos.length < 3) continue;
+    // the run may step over one missing mark (merged with a stray one, or too faint), which is then put back
+    let best: number[] = [], bestGap = Infinity, bestFill: number[] = [];
+    for (let i = 0; i < pos.length; i++) for (let j = i + 1; j < pos.length; j++) {
+      const g = pos[j].t - pos[i].t;
+      if (g < 2) continue;
+      const run = [i, j], fill: number[] = [];
+      for (let t = pos[j].t; ;) {
+        let next = -1, skip = 0;
+        for (const mult of [1, 2]) {
+          for (let q = run[run.length - 1] + 1; q < pos.length; q++) {
+            const miss = Math.abs(pos[q].t - (t + mult * g));
+            if (miss <= 0.3 * g && (next < 0 || miss < Math.abs(pos[next].t - (t + mult * g)))) next = q;
+          }
+          if (next >= 0) { skip = mult - 1; break; }
+        }
+        if (next < 0) break;
+        if (skip) fill.push(t + g);
+        run.push(next); t = pos[next].t;
+      }
+      // more marks wins; the same number, the closer spacing (every rib rather than every other one)
+      if (run.length - fill.length >= 3 && (run.length > best.length || (run.length === best.length && g < bestGap))) {
+        best = run; bestGap = g; bestFill = fill;
+      }
+    }
+    if (best.length >= 3) {
+      for (const q of best) { keep.add(pos[q].j); used.add(pos[q].j); }
+      const like = marks[pos[best[0]].j];
+      for (const t of bestFill) {
+        const shift = t - (like.at[0] * nx + like.at[1] * ny);
+        marks.push({ ...like, at: [like.at[0] + nx * shift, like.at[1] + ny * shift] });
+        straight.push(false);
+        keep.add(marks.length - 1); used.add(marks.length - 1);
+      }
+    }
+  }
+  // or one long straight line: a seam, or a rail along the part
+  marks.forEach((g, k) => { if (straight[k] && g.length >= 0.4 * long) keep.add(k); });
+  return [...keep].map((k) => marks[k]).sort((a, b) => b.length - a.length).slice(0, 16);
+}
+
+/** Shrinks a small mask by r pixels (a square), outside counting as empty. */
+function morphSmall(m: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  const out = new Uint8Array(m.length);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let ok = 1;
+    for (let dy = -r; dy <= r && ok; dy++) for (let dx = -r; dx <= r; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h || !m[yy * w + xx]) { ok = 0; break; }
+    }
+    out[y * w + x] = ok;
+  }
+  return out;
+}
+
+/**
+ * Where the flat sides of a regular n-sided bar show, seen side on, as places
+ * across it from -1 to 1 (its two edges): one band of even shading per side
+ * that faces the viewer. Its corners are at phi and every 360°/n, in a frame
+ * where 0° runs across the picture (down it, for a bar lying along it) and 90°
+ * toward the viewer. Bands thinner than `thinnest` join their neighbour.
+ */
+export function facetBands(n: number, phi: number, thinnest = 0): number[] {
+  const th = Array.from({ length: n }, (_, k) => phi + (2 * Math.PI * k) / n);
+  const cos = th.map(Math.cos);
+  const lo = Math.min(...cos), hi = Math.max(...cos);
+  const at = (c: number) => (2 * (c - lo)) / (hi - lo) - 1;
+  const ts: number[] = [-1, 1];
+  for (let k = 0; k < n; k++) {
+    // a side faces the viewer when its middle does
+    if (Math.sin(th[k] + Math.PI / n) <= 1e-6) continue;
+    ts.push(at(cos[k]), at(cos[(k + 1) % n]));
+  }
+  const sorted = ts.map((t) => Math.max(-1, Math.min(1, t))).sort((a, b) => a - b);
+  const out = sorted.filter((t, k) => k === 0 || t - sorted[k - 1] > 1e-6);
+  // thin slivers (a side nearly edge on) belong to the side next to them
+  for (let k = 1; k < out.length; k++) {
+    if (out.length > 2 && out[k] - out[k - 1] < thinnest) { out.splice(k === out.length - 1 ? k - 1 : k, 1); k--; }
+  }
+  return out;
+}
+
+/** The turn (radians) that puts a flat (faceOn) or a corner square toward the viewer, for n sides. */
+export function facetPhase(n: number, faceOn: boolean): number {
+  return Math.PI / 2 + (faceOn ? Math.PI / n : 0);
+}
+
+/**
+ * Whether a round part is really a bar with flat sides (a hexagonal or octagonal
+ * barrel): its shading across it, row by row, falls in even bands with steps
+ * between them that match a regular polygon's sides, rather than changing
+ * smoothly as round metal does. rows: [along, from, to, radius] in pixels.
+ */
+function facets(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number): { sides: number; faceOn: boolean } | null {
+  const B = 24;
+  const bins: number[][] = Array.from({ length: B }, () => []);
+  let used = 0;
+  for (const [a, lo, hi, rad] of rows) {
+    if (rad < 5) continue;
+    const vals: Array<[number, number]> = [];
+    for (let b = lo; b < hi; b++) {
+      const t = (b + 0.5 - axisAt) / rad;
+      if (Math.abs(t) > 0.94) continue;
+      const i = horizontal ? b * w + a : a * w + b;
+      if (!m[i]) continue;
+      vals.push([t, Lmap[i]]);
+    }
+    if (vals.length < 8) continue;
+    // each row about its own average, so a change of colour along it does not count
+    const mean = vals.reduce((sum, v) => sum + v[1], 0) / vals.length;
+    for (const [t, L] of vals) bins[Math.min(B - 1, Math.floor(((t + 1) / 2) * B))].push(L - mean);
+    used++;
+  }
+  if (used < 6) return null;
+  const cs: number[] = [], vs: number[] = [];
+  bins.forEach((list, j) => {
+    if (list.length < 3) return;
+    const sorted = [...list].sort((p, q) => p - q);
+    cs.push(-1 + ((j + 0.5) * 2) / B); vs.push(sorted[sorted.length >> 1]);
+  });
+  const N = cs.length;
+  if (N < 12) return null;
+  const mean = vs.reduce((p, q) => p + q, 0) / N;
+  const sst = vs.reduce((p, v) => p + (v - mean) ** 2, 0);
+  if (Math.max(...vs) - Math.min(...vs) < 8) return null;
+  // a smooth change across it: a cubic
+  const smooth = (() => {
+    const A = Array.from({ length: 4 }, () => new Array(5).fill(0));
+    for (let k = 0; k < N; k++) {
+      const pw = [1, cs[k], cs[k] ** 2, cs[k] ** 3];
+      for (let i = 0; i < 4; i++) { for (let j = 0; j < 4; j++) A[i][j] += pw[i] * pw[j]; A[i][4] += pw[i] * vs[k]; }
+    }
+    for (let i = 0; i < 4; i++) {
+      let piv = i;
+      for (let r = i + 1; r < 4; r++) if (Math.abs(A[r][i]) > Math.abs(A[piv][i])) piv = r;
+      [A[i], A[piv]] = [A[piv], A[i]];
+      if (Math.abs(A[i][i]) < 1e-12) return sst;
+      for (let r = 0; r < 4; r++) if (r !== i) { const f = A[r][i] / A[i][i]; for (let c = i; c < 5; c++) A[r][c] -= f * A[i][c]; }
+    }
+    const co = A.map((row, i) => row[4] / row[i]);
+    let e = 0;
+    for (let k = 0; k < N; k++) e += (vs[k] - (co[0] + co[1] * cs[k] + co[2] * cs[k] ** 2 + co[3] * cs[k] ** 3)) ** 2;
+    return e;
+  })();
+  const bic = (sse: number, k: number) => N * Math.log(Math.max(sse, 1e-6) / N) + k * Math.log(N);
+  let best: { sides: number; phi: number; sse: number; score: number; step: number } | null = null;
+  // hexagonal and octagonal bars are the usual ones; finer polygons are too close to round to tell apart in a picture
+  for (const n of [6, 8]) {
+    const span = (2 * Math.PI) / n;
+    // turned through one side's worth: a picture taken a little from above or to one side shows the sides turned
+    for (let q = 0; q < 12; q++) {
+      const phi = (q * span) / 12;
+      const edges = facetBands(n, phi, 0.12);
+      const bands = edges.length - 1;
+      const sum = new Array(bands).fill(0), cnt = new Array(bands).fill(0);
+      const band = (t: number) => { let j = 0; while (j < bands - 1 && t > edges[j + 1]) j++; return j; };
+      for (let k = 0; k < N; k++) { const j = band(cs[k]); sum[j] += vs[k]; cnt[j]++; }
+      if (cnt.some((c) => c < 2)) continue;
+      const mu = sum.map((v, j) => v / cnt[j]);
+      let sse = 0;
+      for (let k = 0; k < N; k++) sse += (vs[k] - mu[band(cs[k])]) ** 2;
+      let step = 0;
+      for (let j = 1; j < bands; j++) step = Math.max(step, Math.abs(mu[j] - mu[j - 1]));
+      // one more number fitted: the turn
+      const score = bic(sse, bands + 1);
+      if (!best || score < best.score) best = { sides: n, phi, sse, score, step };
+    }
+  }
+  if (!best) return null;
+  // flat sides only when even bands explain the shading clearly better than a smooth change
+  if (best.sse > 0.5 * smooth || best.sse > 0.3 * sst || best.step < 6 || best.score > bic(smooth, 4) - 2) return null;
+  // things are made square to the world, so the turn seen is the camera's: a flat or a corner square on,
+  // seen from up to 20° above (which turns the sides the other way) or a little below
+  const span = (2 * Math.PI) / best.sides;
+  const off = (target: number) => { let d = (target - best!.phi) % span; if (d < 0) d += span; if (d > span / 2) d -= span; return d; };
+  const deg = Math.PI / 180;
+  const fits = (target: number) => { const d = off(target); return horizontal ? d >= -5 * deg && d <= 20 * deg : Math.abs(d) <= 12 * deg; };
+  const onFlat = fits(facetPhase(best.sides, true)), onCorner = fits(facetPhase(best.sides, false));
+  const faceOn = onFlat && onCorner ? Math.abs(off(facetPhase(best.sides, true))) <= Math.abs(off(facetPhase(best.sides, false))) : onFlat || !onCorner;
+  return { sides: best.sides, faceOn };
 }
 
 /** The pixel farthest from the mask's edge (a two-pass chamfer distance), as its centre. */

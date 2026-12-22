@@ -76,7 +76,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   hole: ['size', 'diameter', 'fit', 'head', 'depth'],
   gear: ['module', 'teeth', 'thickness', 'pressure_angle', 'bore_diameter'],
   extrude: ['points', 'holes', 'height', 'corner_radius', 'wall', 'open_top'],
-  revolve: ['points', 'angle', 'smooth'],
+  revolve: ['points', 'angle', 'smooth', 'sides', 'sides_turn'],
   sweep: ['diameter', 'path'],
   wedge: ['width', 'depth', 'height'],
   pyramid: ['width', 'depth', 'height'],
@@ -294,6 +294,10 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       if (typeof a !== 'number' || a <= 0 || a > 360) throw new Error('angle must be greater than 0 and at most 360 degrees');
       out.angle = a;
       out.smooth = !!p.smooth;
+      out.sides = p.sides ? int('sides', p.sides, 3, 64) : 0;
+      const turn = p.sides_turn ?? 0;
+      if (typeof turn !== 'number' || !Number.isFinite(turn)) throw new Error('sides_turn must be a number of degrees');
+      out.sides_turn = ((turn % 360) + 360) % 360;
       break;
     }
     case 'pipe': {

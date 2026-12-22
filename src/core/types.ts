@@ -107,8 +107,10 @@ export interface ShapeParams {
    * in order round the loop, anticlockwise looking down Z. The belt's inside rests on them.
    */
   pulleys?: Vec3[];
-  /** Polygon: number of sides. Star: number of points. */
+  /** Polygon: number of sides. Star: number of points. Revolve: flat sides round it (a hexagonal or octagonal bar), 0 for round. */
   sides?: number;
+  /** Revolve with flat sides: how far the flats are turned about the axis, degrees. At 0 a corner points along the profile's radius (local X). */
+  sides_turn?: number;
   /** Text: the words to raise or engrave (set in capitals). */
   text?: string;
   /** Text: height of the capital letters. */
