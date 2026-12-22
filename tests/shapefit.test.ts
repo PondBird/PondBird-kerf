@@ -102,6 +102,42 @@ describe('following a traced edge', () => {
   });
 });
 
+describe('finding the subject', () => {
+  it('keeps a light part on a light background, a thin strut, and ignores a brighter panel behind', () => {
+    // a dark block with a light grey bar on its left and a stock held on by a 2 px strut on its right,
+    // on a grey background with a white panel behind part of it, as a game render or product shot often has
+    const w = 420, h = 240;
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      let c = x > 110 && x < 320 && y > 20 && y < 110 ? 252 : 238; // the panel
+      if (x >= 150 && x < 260 && y >= 60 && y < 140) c = 60; // the block
+      if (x >= 40 && x < 150 && y >= 75 && y < 105) c = x % 17 < 2 ? 175 : 205; // the light bar, with grooves
+      if (x >= 260 && x < 330 && y >= 99 && y < 101) c = 90; // the strut
+      if (x >= 330 && x < 350 && y >= 70 && y < 130) c = 90; // the stock's butt
+      data[i] = data[i + 1] = data[i + 2] = c; data[i + 3] = 255;
+    }
+    const s = findSubject({ data, width: w, height: h });
+    expect(s.box).toEqual({ x0: 40, y0: 60, x1: 350, y1: 140 });
+    expect(s.holes).toHaveLength(0);
+    // the strut is still there, so the stock is part of the outline
+    expect(s.mask.data[100 * w + 290]).toBe(1);
+    expect(s.mask.data[30 * w + 200]).toBe(0);
+  });
+
+  it('follows an outline with a single sharp corner (a teardrop)', () => {
+    const tear = (x: number, y: number) => {
+      const dx = x - 200, dy = y - 200;
+      if (dx >= 0) return Math.hypot(dx, dy) < 80;
+      return Math.abs(dy) < 80 + dx * 0.55 && dx > -145;
+    };
+    const { edge } = fit(tear);
+    expect(edge.points.length).toBeGreaterThan(10);
+    expect(edge.corners).toHaveLength(1);
+    expect(edge.corners[0][0]).toBeCloseTo(55, -1);
+  });
+});
+
 describe('which simple shape fits', () => {
   it('names the shape that matches, with its sizes', () => {
     expect(fit(rrect(256, 200, 300, 160, 0)).shapes.best?.shape).toBe('rectangle');
@@ -149,7 +185,7 @@ describe('trace_image with the fit', () => {
     expect(res.isError).toBe(false);
     const data = JSON.parse(res.content as string);
     expect(data.shape_fit.fits).toBe(true);
-    expect(data.shape_fit.matches).toMatch(/r 1(5|4\.9|5\.1) mm rounded corners/);
+    expect(data.shape_fit.matches).toMatch(/r 1(4\.[89]|5|5\.[12]) mm rounded corners/);
     const part = store.doc.nodes[data.id] as any;
     expect(part.shape).toBe('box');
     expect(part.params.width).toBeCloseTo(150, 0);

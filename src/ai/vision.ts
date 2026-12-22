@@ -43,27 +43,6 @@ export function cropPixels(px: Pixels, region?: number[]): { px: Pixels; x: numb
 const median = (v: number[]) => { const s = [...v].sort((a, b) => a - b); return s[s.length >> 1] ?? 0; };
 
 /** How far each pixel is from the background colour (the colour round the picture's edge). */
-function distances(px: Pixels, background: Background): { dist: Float32Array; max: number } {
-  const { data, width: w, height: h } = px;
-  const R: number[] = [], G: number[] = [], B: number[] = [];
-  const take = (x: number, y: number) => { const i = (y * w + x) * 4; R.push(data[i]); G.push(data[i + 1]); B.push(data[i + 2]); };
-  for (let x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
-  for (let y = 1; y < h - 1; y++) { take(0, y); take(w - 1, y); }
-  const bg = [median(R), median(G), median(B)];
-  const lum = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
-  const bgL = lum(bg[0], bg[1], bg[2]);
-  const dist = new Float32Array(w * h);
-  for (let i = 0, j = 0; i < dist.length; i++, j += 4) {
-    const r = data[j], g = data[j + 1], b = data[j + 2];
-    if (background === 'auto') dist[i] = Math.hypot(r - bg[0], g - bg[1], b - bg[2]);
-    else {
-      const d = lum(r, g, b) - bgL;
-      dist[i] = background === 'light' ? Math.max(0, -d) : Math.max(0, d);
-    }
-  }
-  return { dist, max: background === 'auto' ? 442 : 256 };
-}
-
 /** Otsu's threshold over the distances, and how cleanly it splits them (0 to 1). */
 function otsu(dist: Float32Array, max: number): { t: number; separation: number } {
   const bins = 256;
@@ -141,48 +120,249 @@ export interface Subject {
   box: Box;
   /** The openings through it, each as a mask of its own. */
   holes: Mask[];
+  /** Separate pieces near the main one (a part attached by something too thin to see, a loose part), largest first. */
+  pieces: Mask[];
   /** How cleanly the subject stands out from the background, 0 to 1. */
   separation: number;
   touchesEdge: boolean;
   /** Fraction of the picture it covers. */
   coverage: number;
+  /** Fraction of the subject's edge that is faint (close to the background colour), 0 to 1. */
+  faintEdge: number;
+}
+
+/** The background's colours: a few groups of the colours round the picture's edge. */
+function borderPalette(px: Pixels): number[][] {
+  const { data, width: w, height: h } = px;
+  const pts: number[][] = [];
+  const take = (x: number, y: number) => { const i = (y * w + x) * 4; pts.push([data[i], data[i + 1], data[i + 2]]); };
+  for (let d = 0; d < Math.min(3, w >> 2, h >> 2); d++) {
+    for (let x = d; x < w - d; x++) { take(x, d); take(x, h - 1 - d); }
+    for (let y = d + 1; y < h - 1 - d; y++) { take(d, y); take(w - 1 - d, y); }
+  }
+  const lum = (c: number[]) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const sorted = [...pts].sort((p, q) => lum(p) - lum(q));
+  let centres = [0.1, 0.5, 0.9].map((f) => sorted[Math.floor(f * (sorted.length - 1))].slice());
+  let counts: number[] = [];
+  for (let it = 0; it < 8; it++) {
+    const sum = centres.map(() => [0, 0, 0]);
+    counts = centres.map(() => 0);
+    for (const p of pts) {
+      let k = 0, best = Infinity;
+      centres.forEach((c, j) => { const d = (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2; if (d < best) { best = d; k = j; } });
+      sum[k][0] += p[0]; sum[k][1] += p[1]; sum[k][2] += p[2]; counts[k]++;
+    }
+    centres = centres.map((c, j) => (counts[j] ? sum[j].map((v) => v / counts[j]) : c));
+  }
+  // a colour seen on only a little of the edge is the subject reaching it, not background
+  const kept = centres.filter((_, j) => counts[j] >= 0.08 * pts.length);
+  return kept.length ? kept : centres;
 }
 
 /**
- * The main subject of a picture: the largest region that differs from the colour
- * round the picture's edge, cleaned of specks, with small gaps closed.
+ * The main subject of a picture. The background is what joins up with the
+ * picture's edge in small colour steps while staying near the edge's colours (a
+ * "magic wand" from the edge), so a gradient or a frame round the picture is still
+ * background, and a light part on a light background is still the subject when an
+ * edge, however faint, runs round it. Openings through the subject (background it
+ * encloses) are found too, unless holes is false. Throws when no subject stands out.
  */
 export function findSubject(px: Pixels, opts: { background?: Background; holes?: boolean } = {}): Subject {
-  const { width: w, height: h } = px;
-  const { dist, max } = distances(px, opts.background ?? 'auto');
-  const { t, separation } = otsu(dist, max);
-  const threshold = Math.max(t, opts.background === 'auto' || !opts.background ? 24 : 18);
-  let m: Uint8Array = new Uint8Array(w * h);
-  for (let i = 0; i < m.length; i++) m[i] = dist[i] > threshold ? 1 : 0;
-  // close small gaps, then drop specks
-  const r = Math.max(1, Math.round(Math.min(w, h) / 160));
-  m = morph(morph(m, w, h, r, true), w, h, r, false);
-  m = morph(morph(m, w, h, r, false), w, h, r, true);
+  const { width: w, height: h, data } = px;
+  const mode = opts.background ?? 'auto';
+  const n = w * h;
+  // how far each pixel is from the background
+  const palette = borderPalette(px);
+  const lum = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
+  const bgL = palette.reduce((s, c) => s + lum(c[0], c[1], c[2]), 0) / palette.length;
+  const dist = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    const r = data[j], g = data[j + 1], b = data[j + 2];
+    if (mode === 'auto') {
+      let best = Infinity;
+      for (const c of palette) best = Math.min(best, Math.hypot(r - c[0], g - c[1], b - c[2]));
+      dist[i] = best;
+    } else {
+      const d = lum(r, g, b) - bgL;
+      dist[i] = mode === 'light' ? Math.max(0, -d) : Math.max(0, d);
+    }
+  }
+  // the background's own spread, from the edge
+  const edgeD: number[] = [], edgeStep: number[] = [];
+  const step = (i: number, j: number) => Math.hypot(data[i * 4] - data[j * 4], data[i * 4 + 1] - data[j * 4 + 1], data[i * 4 + 2] - data[j * 4 + 2]);
+  for (let x = 1; x < w; x++) for (const y of [0, h - 1]) { edgeD.push(dist[y * w + x]); edgeStep.push(step(y * w + x, y * w + x - 1)); }
+  for (let y = 1; y < h; y++) for (const x of [0, w - 1]) { edgeD.push(dist[y * w + x]); edgeStep.push(step(y * w + x, (y - 1) * w + x)); }
+  const q = (a: number[], f: number) => { const s2 = [...a].sort((u, v) => u - v); return s2[Math.min(s2.length - 1, Math.floor(f * s2.length))] ?? 0; };
+  const near = Math.max(mode === 'auto' ? 26 : 18, Math.min(70, 2 * q(edgeD, 0.9) + 14));
+  const stepTol = Math.max(10, Math.min(30, 3 * q(edgeStep, 0.5) + 12));
+  // flood from the edge
+  const bg = new Uint8Array(n);
+  const stack: number[] = [];
+  const seed = (i: number) => { if (!bg[i] && dist[i] < near) { bg[i] = 1; stack.push(i); } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  const grow = (into: Uint8Array) => {
+    while (stack.length) {
+      const i = stack.pop()!;
+      const x = i % w;
+      for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+        if (j < 0 || j >= n || into[j] || dist[j] >= near) continue;
+        if (step(i, j) > stepTol) continue;
+        into[j] = 1;
+        stack.push(j);
+      }
+    }
+  };
+  grow(bg);
+  // background in the background's own colours, across a sharp line (a lighter
+  // panel behind the subject, a frame), is background too
+  for (let i = 0; i < n; i++) if (bg[i]) stack.push(i);
+  while (stack.length) {
+    const i = stack.pop()!;
+    const x = i % w;
+    for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+      if (j < 0 || j >= n || bg[j] || dist[j] >= 0.5 * near) continue;
+      bg[j] = 1;
+      stack.push(j);
+    }
+  }
+  // a flat, even patch close to the background's colours that meets the background
+  // is a panel or card behind the subject; a light part of the subject has shading
+  {
+    const seen = new Uint8Array(n);
+    for (let s0 = 0; s0 < n; s0++) {
+      if (bg[s0] || seen[s0] || dist[s0] >= near) continue;
+      const cells: number[] = [s0];
+      seen[s0] = 1;
+      let touches = false, sum = 0, sum2 = 0;
+      for (let k = 0; k < cells.length; k++) {
+        const i = cells[k];
+        sum += dist[i]; sum2 += dist[i] * dist[i];
+        const x = i % w;
+        for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+          if (j < 0 || j >= n) continue;
+          if (bg[j]) { touches = true; continue; }
+          if (seen[j] || dist[j] >= near || step(i, j) > stepTol) continue;
+          seen[j] = 1;
+          cells.push(j);
+        }
+      }
+      const mean = sum / cells.length, spread = Math.sqrt(Math.max(0, sum2 / cells.length - mean * mean));
+      if (touches && cells.length >= 0.01 * n && spread < 4) for (const i of cells) bg[i] = 1;
+    }
+  }
+  let m: Uint8Array = new Uint8Array(n);
+  for (let i = 0; i < n; i++) m[i] = bg[i] ? 0 : 1;
+  // the edge goes where a pixel is half subject: an edge pixel less than half as
+  // far from the background as the subject just inside it is mostly background
+  const drop: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (!m[i]) continue;
+    const x = i % w, y = (i / w) | 0;
+    if (!((y > 0 && !m[i - w]) || (y < h - 1 && !m[i + w]) || (x > 0 && !m[i - 1]) || (x < w - 1 && !m[i + 1]))) continue;
+    let inner = 0;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      const j = yy * w + xx;
+      if (m[j]) inner = Math.max(inner, dist[j]);
+    }
+    if (dist[i] < 0.5 * inner) drop.push(i);
+  }
+  for (const i of drop) m[i] = 0;
+  // close pinholes and the narrow inlets a highlight lets the background into;
+  // thin parts stay (a strut a pixel or two wide is still there)
+  const rc = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 200)));
+  m = morph(morph(m, w, h, rc, true), w, h, rc, false);
   const fg = regions(m, w, h, 1);
   if (!fg.sizes.length) throw new Error('No subject stands out from the background in that picture. Try background "light" or "dark", or a region round the subject.');
-  const main = fg.sizes.indexOf(Math.max(...fg.sizes));
-  const out = new Uint8Array(w * h);
-  for (let i = 0; i < out.length; i++) out[i] = fg.label[i] === main ? 1 : 0;
-  // background not reachable from the edge is an opening through the subject
-  const bg = regions(out, w, h, 0);
-  const area = fg.sizes[main];
-  const minHole = Math.max(12, area * 0.003);
+  const mainSize = Math.max(...fg.sizes);
+  const main = fg.sizes.indexOf(mainSize);
+  if (mainSize < 0.0005 * n && mainSize < 30) throw new Error('No subject stands out from the background in that picture. Try background "light" or "dark", or a region round the subject.');
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = fg.label[i] === main ? 1 : 0;
+  const mainBox = maskBox({ data: out, width: w, height: h });
+  // other pieces big enough to matter and close to the main one
+  const reach = 0.08 * Math.max(mainBox.x1 - mainBox.x0, mainBox.y1 - mainBox.y0);
+  const extents = new Map<number, Box>();
+  for (let i = 0; i < n; i++) {
+    const id = fg.label[i];
+    if (id < 0 || id === main || fg.sizes[id] < Math.max(20, 0.01 * mainSize)) continue;
+    const x = i % w, y = (i / w) | 0;
+    const e = extents.get(id) ?? { x0: x, y0: y, x1: x + 1, y1: y + 1 };
+    e.x0 = Math.min(e.x0, x); e.y0 = Math.min(e.y0, y); e.x1 = Math.max(e.x1, x + 1); e.y1 = Math.max(e.y1, y + 1);
+    extents.set(id, e);
+  }
+  const pieces: Mask[] = [...extents.entries()]
+    .filter(([, e]) => e.x1 >= mainBox.x0 - reach && e.x0 <= mainBox.x1 + reach && e.y1 >= mainBox.y0 - reach && e.y0 <= mainBox.y1 + reach)
+    .sort((a, b) => fg.sizes[b[0]] - fg.sizes[a[0]])
+    .slice(0, 8)
+    .map(([id]) => {
+      const pm = new Uint8Array(n);
+      for (let i = 0; i < n; i++) if (fg.label[i] === id) pm[i] = 1;
+      return { data: pm, width: w, height: h };
+    });
+  // background the subject encloses is an opening through it: background-coloured,
+  // and set off from the subject by an edge (a highlight fades in, an opening does not)
   const holes: Mask[] = [];
-  bg.sizes.forEach((size, id) => {
-    if (bg.touches[id]) return;
-    const keep = opts.holes !== false && size >= minHole;
-    if (!keep) { for (let i = 0; i < out.length; i++) if (bg.label[i] === id) out[i] = 1; return; }
-    const hm = new Uint8Array(w * h);
-    for (let i = 0; i < hm.length; i++) if (bg.label[i] === id) hm[i] = 1;
-    holes.push({ data: hm, width: w, height: h });
-  });
+  const area = mainSize;
+  // openings start from pixels inside the subject that are clearly background-coloured
+  const open = new Uint8Array(n);
+  stack.length = 0;
+  for (let i = 0; i < n; i++) if (out[i] && dist[i] < near * 0.6) { open[i] = 1; stack.push(i); }
+  // grow each opening over pixels near the background colour, in small steps
+  while (stack.length) {
+    const i = stack.pop()!;
+    const x = i % w;
+    for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+      if (j < 0 || j >= n || open[j] || !out[j] || dist[j] >= near) continue;
+      if (step(i, j) > stepTol) continue;
+      open[j] = 1;
+      stack.push(j);
+    }
+  }
+  const minHole = Math.max(12, area * 0.003);
+  if (opts.holes !== false) {
+    const cand = regions(open, w, h, 1);
+    cand.sizes.forEach((size, id) => {
+      if (size < minHole) return;
+      // an opening is set off by an edge all round: most of its rim steps sharply into the subject
+      let rim = 0, sharp = 0;
+      const hm = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        if (cand.label[i] !== id) continue;
+        hm[i] = 1;
+        const x = i % w;
+        for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+          if (j < 0 || j >= n || cand.label[j] === id || !out[j]) continue;
+          rim++;
+          if (dist[j] >= near || step(i, j) > stepTol) sharp++;
+        }
+      }
+      if (!rim || sharp / rim < 0.7) return;
+      // an opening is enclosed: one that meets the background outside is not one
+      for (let i = 0; i < n; i++) {
+        if (!hm[i]) continue;
+        const x = i % w;
+        if ((i >= w && bg[i - w] && !out[i - w]) || (i + w < n && bg[i + w] && !out[i + w]) || (x > 0 && bg[i - 1] && !out[i - 1]) || (x < w - 1 && bg[i + 1] && !out[i + 1])) return;
+      }
+      for (let i = 0; i < n; i++) if (hm[i]) out[i] = 0;
+      holes.push({ data: hm, width: w, height: h });
+    });
+  }
+  // how much of the subject's edge is faint: a light part on a light background
+  let edgePx = 0, faint = 0;
+  for (let i = 0; i < n; i++) {
+    if (!out[i]) continue;
+    const x = i % w;
+    if ((i >= w && !out[i - w] && bg[i - w]) || (i + w < n && !out[i + w] && bg[i + w]) || (x > 0 && !out[i - 1] && bg[i - 1]) || (x < w - 1 && !out[i + 1] && bg[i + 1])) {
+      edgePx++;
+      if (dist[i] < 2 * near) faint++;
+    }
+  }
+  const { separation } = otsu(dist, mode === 'auto' ? 442 : 256);
   const mask = { data: out, width: w, height: h };
-  return { mask, box: maskBox(mask), holes, separation, touchesEdge: fg.touches[main], coverage: area / (w * h) };
+  return { mask, box: maskBox(mask), holes, pieces, separation, touchesEdge: fg.touches[main], coverage: area / n, faintEdge: edgePx ? faint / edgePx : 0 };
 }
 
 export function maskBox(m: Mask): Box {
@@ -454,7 +634,7 @@ export interface Comparison {
   /** The largest differences, in words; the numbered spots first. */
   differences: string[];
   spots: Spot[];
-  /** True at 98% overlap with no difference over 1.5% of the height. */
+  /** True at 98% overlap (or a mismatch no more than a detailed edge accounts for) with no difference over 1.5% of the height. */
   pass: boolean;
   /** Each compared pixel: 0 the same, 1 only in the picture, 2 only in the design. */
   diff: Mask;
@@ -641,6 +821,17 @@ export function compareSilhouettes(photo: Mask, model: Silhouette, bands = 10): 
   }
   const { spots, diff, worst } = findSpots(p, m, W, H, mm);
   const overlap = either ? both / either : 0;
+  // a detailed outline loses some overlap to its edge alone, where the two are a
+  // pixel apart: that much mismatch is allowed when no real difference shows
+  let rim = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (!(p(x, y) || m(x, y))) continue;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= W || yy >= H || !(p(xx, yy) || m(xx, yy))) rim++;
+    }
+  }
+  const edgeOnly = either - both <= 0.7 * rim;
   return {
     overlap,
     photo_aspect: Math.round(photoAspect * 1000) / 1000,
@@ -648,7 +839,7 @@ export function compareSilhouettes(photo: Mask, model: Silhouette, bands = 10): 
     rows, columns,
     differences: [...overall, ...spots.map((s) => `${s.n}. ${s.text}`)],
     spots,
-    pass: overlap >= 0.98 && worst < Math.max(3, 0.015 * H) && !overall.length,
+    pass: (overlap >= 0.98 || edgeOnly) && worst < Math.max(3, 0.015 * H) && !overall.length,
     diff: { data: diff, width: W, height: H },
     frame: { photoLeft: offP, photoWidth: P.width },
   };

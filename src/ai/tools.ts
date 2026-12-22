@@ -1241,7 +1241,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           ...(asked === 'auto' ? { views_tried: tried.map((t) => ({ view: t.view, overlap_percent: Math.round(t.cmp.overlap * 1000) / 10 })) } : {}),
           overlap_percent: overlap,
           pass: cmp.pass,
-          verdict: cmp.pass ? 'a close match' : overlap >= 90 ? 'close, but fix the numbered differences' : overlap >= 75 ? 'similar, with the differences below' : 'quite different: check that the view matches the picture\'s angle, then the differences below',
+          verdict: cmp.pass ? (overlap >= 98 ? 'a close match' : 'a close match: what overlap is missing is the edge, a pixel either way, on an outline this detailed') : overlap >= 90 ? 'close, but fix the numbered differences' : overlap >= 75 ? 'similar, with the differences below' : 'quite different: check that the view matches the picture\'s angle, then the differences below',
           differences: cmp.differences,
           photo_aspect: cmp.photo_aspect, model_aspect: cmp.model_aspect,
           model_size_mm: [r((mb.x1 - mb.x0) * sil.mm, 1), r((mb.y1 - mb.y0) * sil.mm, 1)],

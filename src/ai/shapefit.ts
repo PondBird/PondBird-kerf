@@ -197,8 +197,10 @@ export function fitEdge(raw: Vec2[], opts: { closed: boolean; tol: number; most?
     const count = closed ? breaks.length : breaks.length - 1;
     for (let j = 0; j < count; j++) {
       const a = breaks[j], b = closed ? breaks[(j + 1) % breaks.length] : breaks[j + 1];
-      const run: Vec2[] = [];
-      for (let i = a; ; i = idx(i + 1)) { run.push(P[i]); if (i === b) break; if (run.length > N + 1) break; }
+      // from one break to the next; with a single corner, all the way round to it again
+      const run: Vec2[] = [P[a]];
+      for (let i = idx(a + 1); i !== b && run.length <= N; i = idx(i + 1)) run.push(P[i]);
+      run.push(P[b]);
       runs.push(run);
     }
   }
