@@ -106,6 +106,57 @@ export async function drawTrace(px: Pixels, rings: Vec2[][], line?: Vec2[]): Pro
   return toDataUrl(el);
 }
 
+/** A picture's parts, each filled in a colour of its own over the faded picture and numbered, with bar centre lines and round parts' axes. */
+export async function drawParts(px: Pixels, parts: Array<{ n: number; ring: Vec2[]; label: Vec2; line?: Vec2[] }>): Promise<string> {
+  const el = put(px);
+  const g = el.getContext('2d') as CanvasRenderingContext2D;
+  g.fillStyle = 'rgba(255,255,255,0.5)';
+  g.fillRect(0, 0, px.width, px.height);
+  const hues = [350, 140, 50, 210, 25, 280, 180, 315, 90, 240, 0, 160];
+  const w = Math.max(1.5, Math.max(px.width, px.height) / 300);
+  for (const p of parts) {
+    const hue = hues[(p.n - 1) % hues.length];
+    if (p.ring.length > 2) {
+      g.beginPath();
+      p.ring.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.closePath();
+      g.fillStyle = `hsla(${hue}, 85%, 50%, 0.45)`;
+      g.fill();
+      g.strokeStyle = `hsl(${hue}, 90%, 30%)`;
+      g.lineWidth = w;
+      g.stroke();
+    }
+    if (p.line && p.line.length > 1) {
+      g.strokeStyle = `hsl(${hue}, 90%, 25%)`;
+      g.setLineDash([3 * w, 2 * w]);
+      g.lineWidth = w;
+      g.beginPath();
+      p.line.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.stroke();
+      g.setLineDash([]);
+    }
+  }
+  const fs = Math.max(11, Math.round(Math.max(px.width, px.height) / 34));
+  g.font = `bold ${fs}px sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (const p of parts) {
+    const [x, y] = p.label;
+    const t = String(p.n);
+    const rw = g.measureText(t).width / 2 + fs * 0.35;
+    g.fillStyle = 'rgba(255,255,255,0.92)';
+    g.strokeStyle = '#111';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.ellipse(x, y, Math.max(rw, fs * 0.6), fs * 0.6, 0, 0, 2 * Math.PI);
+    g.fill();
+    g.stroke();
+    g.fillStyle = '#111';
+    g.fillText(t, x, y + 0.5);
+  }
+  return toDataUrl(el);
+}
+
 async function loadImage(url: string): Promise<ImageBitmap> {
   const blob = await (await fetch(url)).blob();
   return createImageBitmap(blob);

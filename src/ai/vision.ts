@@ -68,7 +68,7 @@ function otsu(dist: Float32Array, max: number): { t: number; separation: number 
 }
 
 /** Grows (max) or shrinks (min) the subject by r pixels, with a square brush. */
-function morph(m: Uint8Array, w: number, h: number, r: number, grow: boolean): Uint8Array {
+export function morph(m: Uint8Array, w: number, h: number, r: number, grow: boolean): Uint8Array {
   const pass = (src: Uint8Array, horizontal: boolean) => {
     const out = new Uint8Array(src.length);
     for (let y = 0; y < h; y++) {
@@ -89,7 +89,7 @@ function morph(m: Uint8Array, w: number, h: number, r: number, grow: boolean): U
 }
 
 /** Labels 4-connected regions where `m` equals `value`; returns their labels and sizes. */
-function regions(m: Uint8Array, w: number, h: number, value: number) {
+export function regions(m: Uint8Array, w: number, h: number, value: number) {
   const label = new Int32Array(m.length).fill(-1);
   const sizes: number[] = [];
   const touches: boolean[] = [];
