@@ -139,18 +139,15 @@ export interface FittedLine {
 }
 
 /**
- * Follows a traced edge: finds its sharp corners (a turn that stays the same
- * when looked at closer, unlike a rounded one), straightens what is straight,
- * smooths the pixel steps out of the rest and keeps just enough points that the
- * result stays within `tol` pixels of it. Corners between two straight edges are
- * put where the edges meet. Works on a closed outline or an open line (a turned
- * profile, whose two ends stay put).
+ * An edge's stretches between its sharp corners, each smoothed of pixel steps
+ * (the corners stay put; where two straight edges meet, the corner goes where they
+ * cross). A ring with no corners is one cyclic stretch. Null when the edge is too
+ * short to judge.
  */
-export function fitEdge(raw: Vec2[], opts: { closed: boolean; tol: number; most?: number }): FittedLine {
-  const { closed } = opts;
+function edgeRuns(raw: Vec2[], closed: boolean): { P: Vec2[]; smoothed: Vec2[][]; cyclic: boolean } | null {
   const P = resample(raw, closed, 1);
   const N = P.length;
-  if (N < 12) return { points: raw.slice(), corners: [], curves: [], straight: false };
+  if (N < 12) return null;
   const k2 = Math.max(5, Math.min(12, Math.round(N / 100)));
   const k1 = Math.max(2, Math.round(k2 / 3));
   const at = (i: number) => P[closed ? ((i % N) + N) % N : Math.max(0, Math.min(N - 1, i))];
@@ -242,6 +239,22 @@ export function fitEdge(raw: Vec2[], opts: { closed: boolean; tol: number; most?
       if (x && len(sub(x, c)) <= 2.5) { a[a.length - 1] = x; b[0] = x; }
     }
   }
+  return { P, smoothed, cyclic };
+}
+
+/**
+ * Follows a traced edge: finds its sharp corners (a turn that stays the same
+ * when looked at closer, unlike a rounded one), straightens what is straight,
+ * smooths the pixel steps out of the rest and keeps just enough points that the
+ * result stays within `tol` pixels of it. Corners between two straight edges are
+ * put where the edges meet. Works on a closed outline or an open line (a turned
+ * profile, whose two ends stay put).
+ */
+export function fitEdge(raw: Vec2[], opts: { closed: boolean; tol: number; most?: number }): FittedLine {
+  const { closed } = opts;
+  const er = edgeRuns(raw, closed);
+  if (!er) return { points: raw.slice(), corners: [], curves: [], straight: false };
+  const { P, smoothed, cyclic } = er;
   const curvesOf = (q: Vec2[], isRing: boolean): Curve[] => {
     const out: Curve[] = [];
     const n = q.length;
@@ -308,6 +321,222 @@ export function fitEdge(raw: Vec2[], opts: { closed: boolean; tol: number; most?
     const cornerPts = cyclic ? [] : closed ? simple.map((s) => s[0]) : simple.slice(1).map((s) => s[0]);
     return { points, corners: cornerPts, curves, straight };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Clean outlines: straight lines and arcs
+// ---------------------------------------------------------------------------
+
+export interface Segment {
+  kind: 'line' | 'arc';
+  from: Vec2;
+  to: Vec2;
+  /** arc: its centre and radius. */
+  centre?: Vec2;
+  radius?: number;
+}
+
+/** A circle through points by least squares: centre and radius. */
+function circleThrough(pts: Vec2[]): { c: Vec2; r: number } | null {
+  if (pts.length < 3) return null;
+  let mx = 0, my = 0;
+  for (const [x, y] of pts) { mx += x; my += y; }
+  mx /= pts.length; my /= pts.length;
+  let suu = 0, svv = 0, suv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+  for (const [x, y] of pts) {
+    const u = x - mx, v = y - my;
+    suu += u * u; svv += v * v; suv += u * v;
+    suuu += u * u * u; svvv += v * v * v; suvv += u * v * v; svuu += v * u * u;
+  }
+  const det = suu * svv - suv * suv;
+  if (Math.abs(det) < 1e-9) return null;
+  const bu = 0.5 * (suuu + suvv), bv = 0.5 * (svvv + svuu);
+  const uc = (bu * svv - bv * suv) / det, vc = (bv * suu - bu * suv) / det;
+  const r = Math.sqrt(uc * uc + vc * vc + (suu + svv) / pts.length);
+  return Number.isFinite(r) ? { c: [uc + mx, vc + my], r } : null;
+}
+
+type Piece = { kind: 'line' | 'arc'; a: number; b: number; line?: { p: Vec2; d: Vec2 }; circle?: { c: Vec2; r: number } };
+
+/** How far points stray from their best line, and the line. */
+function lineFit(pts: Vec2[]) {
+  const f = fitLine(pts);
+  let worst = 0;
+  for (const [x, y] of pts) worst = Math.max(worst, Math.abs((x - f.p[0]) * -f.d[1] + (y - f.p[1]) * f.d[0]));
+  return { line: { p: f.p, d: f.d }, worst };
+}
+
+/** How far points stray from their best circle, and the circle; null for no proper arc (too tight, too flat, or turning too far). */
+function arcFit(pts: Vec2[], tol: number) {
+  if (pts.length < 5) return null;
+  const c = circleThrough(pts);
+  if (!c || c.r < 1.5 * tol) return null;
+  // a circle so big it is a line is left to the line
+  const chord = len(sub(pts[pts.length - 1], pts[0]));
+  if (c.r > 40 * Math.max(chord, 1)) return null;
+  let worst = 0;
+  for (const p of pts) worst = Math.max(worst, Math.abs(len(sub(p, c.c)) - c.r));
+  // how far round it goes: no more than 300°
+  let sweep = 0;
+  for (let i = 1; i < pts.length; i++) sweep += turn(sub(pts[i - 1], c.c), sub(pts[i], c.c));
+  if (Math.abs(sweep) > (300 * Math.PI) / 180) return null;
+  return { circle: c, worst };
+}
+
+/** Covers an open run of points with as few lines and arcs as stay within tol of it. */
+function piecesOf(pts: Vec2[], tol: number): Piece[] {
+  const n = pts.length;
+  const out: Piece[] = [];
+  const longest = (s: number, ok: (b: number) => boolean) => {
+    let e = s + 1, step = 2;
+    while (e + step <= n - 1 && ok(e + step)) { e += step; step *= 2; }
+    let lo = e, hi = Math.min(n - 1, e + step);
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (ok(mid)) lo = mid; else hi = mid; }
+    return hi > lo && ok(hi) ? hi : lo;
+  };
+  let s = 0;
+  while (s < n - 1) {
+    const eL = longest(s, (b) => b - s < 2 || lineFit(pts.slice(s, b + 1)).worst <= tol);
+    // an arc needs five points to judge: fewer always fit, so the search gets going
+    const eA = longest(s, (b) => { if (b - s < 4) return true; const f = arcFit(pts.slice(s, b + 1), tol); return !!f && f.worst <= tol; });
+    const arc = eA - s >= 4 && (eA - s) > 1.15 * (eL - s) ? arcFit(pts.slice(s, eA + 1), tol) : null;
+    if (arc) { out.push({ kind: 'arc', a: s, b: eA, circle: arc.circle }); s = eA; }
+    else { out.push({ kind: 'line', a: s, b: eL, line: lineFit(pts.slice(s, eL + 1)).line }); s = eL; }
+  }
+  // neighbours that fit as one, joined
+  for (let k = 0; k + 1 < out.length;) {
+    const A = out[k], B = out[k + 1];
+    const span = pts.slice(A.a, B.b + 1);
+    if (A.kind === 'line' && B.kind === 'line') {
+      const f = lineFit(span);
+      if (f.worst <= tol) { out.splice(k, 2, { kind: 'line', a: A.a, b: B.b, line: f.line }); continue; }
+    } else if (A.kind === 'arc' && B.kind === 'arc') {
+      const f = arcFit(span, tol);
+      if (f && f.worst <= tol) { out.splice(k, 2, { kind: 'arc', a: A.a, b: B.b, circle: f.circle }); continue; }
+    }
+    k++;
+  }
+  return out;
+}
+
+/**
+ * Rebuilds a traced edge from straight lines and arcs, as it would be drawn: each
+ * stretch between sharp corners covered by the fewest lines and arcs that stay
+ * within `tol` pixels of it, so pixel steps, speckle and wobble smaller than that
+ * go. Lines within 3° of level or upright are made exactly so (snap, default true),
+ * and two lines meet where they cross. Arcs come back as points every 12° or less.
+ * Closed outline or open line (whose ends stay put).
+ */
+export function cleanEdge(raw: Vec2[], opts: { closed: boolean; tol: number; snap?: boolean }): { points: Vec2[]; segments: Segment[] } {
+  const { closed, tol } = opts;
+  const er = edgeRuns(raw, closed);
+  if (!er) return { points: raw.slice(), segments: [] };
+  const { smoothed, cyclic } = er;
+  type Placed = Piece & { pts: Vec2[] };
+  const all: Placed[] = [];
+  for (const run of smoothed) {
+    if (run.length < 2) continue;
+    for (const pc of piecesOf(run, tol)) all.push({ ...pc, pts: run.slice(pc.a, pc.b + 1) });
+  }
+  if (!all.length) return { points: raw.slice(), segments: [] };
+  // a ring with no corners: its first and last pieces may be one
+  if (cyclic && all.length > 1) {
+    const A = all[all.length - 1], B = all[0];
+    if (A.kind === B.kind) {
+      const span = [...A.pts, ...B.pts.slice(1)];
+      const f = A.kind === 'line' ? lineFit(span) : arcFit(span, tol);
+      if (f && f.worst <= tol) {
+        all.splice(all.length - 1, 1);
+        all[0] = { ...B, pts: span, ...(A.kind === 'line' ? { line: (f as ReturnType<typeof lineFit>).line } : { circle: (f as NonNullable<ReturnType<typeof arcFit>>).circle }) };
+      }
+    }
+  }
+  // level and upright lines made exactly so
+  if (opts.snap !== false) {
+    for (const pc of all) {
+      if (pc.kind !== 'line' || !pc.line || len(sub(pc.pts[pc.pts.length - 1], pc.pts[0])) < 6) continue;
+      const a = Math.atan2(pc.line.d[1], pc.line.d[0]);
+      const q = Math.round(a / (Math.PI / 2)) * (Math.PI / 2);
+      if (Math.abs(a - q) <= (3 * Math.PI) / 180) pc.line = { p: pc.line.p, d: [Math.round(Math.cos(q)), Math.round(Math.sin(q))] };
+    }
+  }
+  const onLine = (l: { p: Vec2; d: Vec2 }, p: Vec2): Vec2 => {
+    const t = (p[0] - l.p[0]) * l.d[0] + (p[1] - l.p[1]) * l.d[1];
+    return [l.p[0] + t * l.d[0], l.p[1] + t * l.d[1]];
+  };
+  const onCircle = (c: { c: Vec2; r: number }, p: Vec2): Vec2 => {
+    const v = sub(p, c.c), l = len(v) || 1;
+    return [c.c[0] + (v[0] / l) * c.r, c.c[1] + (v[1] / l) * c.r];
+  };
+  const place = (pc: Placed, p: Vec2) => (pc.kind === 'line' ? onLine(pc.line!, p) : onCircle(pc.circle!, p));
+  // where each piece meets the next
+  const m = all.length;
+  const joints: Vec2[] = [];
+  for (let k = 0; k < (closed ? m : m - 1); k++) {
+    const A = all[k], B = all[(k + 1) % m];
+    const at = A.pts[A.pts.length - 1];
+    let j: Vec2 | null = null;
+    if (A.kind === 'line' && B.kind === 'line') {
+      const x = intersect(A.line!, B.line!);
+      if (x && len(sub(x, at)) <= Math.max(2, 2 * tol)) j = x;
+    }
+    if (!j) {
+      const pa = place(A, at), pb = place(B, at);
+      j = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2];
+    }
+    joints.push(j);
+  }
+  // each piece from its start to its end
+  const startOf = (k: number): Vec2 => (closed ? joints[(k - 1 + m) % m] : k === 0 ? all[0].pts[0] : joints[k - 1]);
+  const endOf = (k: number): Vec2 => (closed ? joints[k] : k === m - 1 ? all[m - 1].pts[all[m - 1].pts.length - 1] : joints[k]);
+  const points: Vec2[] = [];
+  const segments: Segment[] = [];
+  for (let k = 0; k < m; k++) {
+    const pc = all[k], a = startOf(k), b = endOf(k);
+    points.push(a);
+    if (pc.kind === 'line') { segments.push({ kind: 'line', from: a, to: b }); continue; }
+    const { c, r } = pc.circle!;
+    // the way round it goes, as the traced points do
+    let sweep = 0;
+    for (let i = 1; i < pc.pts.length; i++) sweep += turn(sub(pc.pts[i - 1], c), sub(pc.pts[i], c));
+    const a0 = Math.atan2(a[1] - c[1], a[0] - c[0]);
+    let a1 = Math.atan2(b[1] - c[1], b[0] - c[0]);
+    while (sweep > 0 && a1 <= a0) a1 += 2 * Math.PI;
+    while (sweep < 0 && a1 >= a0) a1 -= 2 * Math.PI;
+    const steps = Math.max(2, Math.ceil(Math.abs(a1 - a0) / ((12 * Math.PI) / 180)));
+    for (let i = 1; i < steps; i++) {
+      const t = a0 + ((a1 - a0) * i) / steps;
+      points.push([c[0] + r * Math.cos(t), c[1] + r * Math.sin(t)]);
+    }
+    segments.push({ kind: 'arc', from: a, to: b, centre: c, radius: r });
+  }
+  if (!closed) points.push(endOf(m - 1));
+  return { points, segments };
+}
+
+/** cleanEdge's lines and arcs as a FittedLine: its corners where the way it goes turns sharply, its arcs as curves. */
+export function cleanFitted(raw: Vec2[], opts: { closed: boolean; tol: number; snap?: boolean }): FittedLine {
+  const { points, segments } = cleanEdge(raw, opts);
+  if (!segments.length) return fitEdge(raw, { closed: opts.closed, tol: Math.min(opts.tol, 0.8) });
+  const dirAt = (sg: Segment, end: boolean): Vec2 => {
+    if (sg.kind === 'line') return sub(sg.to, sg.from);
+    const p = end ? sg.to : sg.from, r = sub(p, sg.centre!);
+    // along the arc: square to the radius, the way the chord goes
+    const t: Vec2 = [-r[1], r[0]], ch = sub(sg.to, sg.from);
+    return t[0] * ch[0] + t[1] * ch[1] >= 0 ? t : [r[1], -r[0]];
+  };
+  const corners: Vec2[] = [];
+  const m = segments.length;
+  for (let k = 0; k < (opts.closed ? m : m - 1); k++) {
+    const a = segments[k], b = segments[(k + 1) % m];
+    if (Math.abs(turn(dirAt(a, true), dirAt(b, false))) > (25 * Math.PI) / 180) corners.push(a.to);
+  }
+  const curves: Curve[] = segments.filter((sg) => sg.kind === 'arc').map((sg) => {
+    const a = Math.abs(turn(sub(sg.from, sg.centre!), sub(sg.to, sg.centre!)));
+    const mid = points.reduce((best, p) => (Math.abs(len(sub(p, sg.centre!)) - sg.radius!) < 0.01 && len(sub(p, sg.from)) + len(sub(p, sg.to)) < len(sub(best, sg.from)) + len(sub(best, sg.to)) ? p : best), sg.from);
+    return { at: mid, radius: sg.radius!, turn: Math.round((a * 180) / Math.PI) };
+  }).filter((c) => c.turn >= 30).sort((a, b) => b.turn - a.turn);
+  return { points, corners, curves, straight: segments.every((sg) => sg.kind === 'line') };
 }
 
 /** The radius of the circle through points, by least squares; null when they are too few or nearly straight. */

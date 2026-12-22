@@ -88,6 +88,43 @@ export function morph(m: Uint8Array, w: number, h: number, r: number, grow: bool
   return pass(pass(m, true), false);
 }
 
+/**
+ * Removes spikes and fills slits narrower than three pixels and no longer than
+ * `maxLen`: what an opening (or closing) by a 3 × 3 square changes, in pieces
+ * that short. Longer thin pieces (a strut, a rail, a gap between parts) stay.
+ */
+export function despike(m: Uint8Array, w: number, h: number, maxLen: number): Uint8Array {
+  const out = m.slice();
+  // `changed` is what the opening or closing changed; `rest` what it kept on that side.
+  // A short piece hanging off one place goes; one joining two places (a strut) stays
+  const pass = (changed: Uint8Array, rest: Uint8Array, value: number) => {
+    const comp = regions(changed, w, h, 1);
+    const sides = regions(rest, w, h, 1);
+    const box = comp.sizes.map(() => [Infinity, Infinity, -Infinity, -Infinity]);
+    const meets = comp.sizes.map(() => new Set<number>());
+    for (let i = 0; i < changed.length; i++) {
+      const l = comp.label[i];
+      if (l < 0) continue;
+      const x = i % w, y = (i / w) | 0, b = box[l];
+      b[0] = Math.min(b[0], x); b[1] = Math.min(b[1], y); b[2] = Math.max(b[2], x); b[3] = Math.max(b[3], y);
+      for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1]) {
+        if (j >= 0 && j < changed.length && sides.label[j] >= 0) meets[l].add(sides.label[j]);
+      }
+    }
+    const goes = box.map((b, l) => Math.max(b[2] - b[0], b[3] - b[1]) + 1 <= maxLen && !comp.touches[l] && meets[l].size <= 1);
+    for (let i = 0; i < changed.length; i++) { const l = comp.label[i]; if (l >= 0 && goes[l]) out[i] = value; }
+  };
+  const opened = morph(morph(m, w, h, 1, false), w, h, 1, true);
+  const spikes = new Uint8Array(m.length);
+  for (let i = 0; i < m.length; i++) spikes[i] = m[i] && !opened[i] ? 1 : 0;
+  pass(spikes, opened, 0);
+  const closed = morph(morph(out, w, h, 1, true), w, h, 1, false);
+  const slits = new Uint8Array(m.length), outside = new Uint8Array(m.length);
+  for (let i = 0; i < m.length; i++) { slits[i] = closed[i] && !out[i] ? 1 : 0; outside[i] = closed[i] ? 0 : 1; }
+  pass(slits, outside, 1);
+  return out;
+}
+
 /** Labels 4-connected regions where `m` equals `value`; returns their labels and sizes. */
 export function regions(m: Uint8Array, w: number, h: number, value: number) {
   const label = new Int32Array(m.length).fill(-1);
@@ -160,6 +197,106 @@ function borderPalette(px: Pixels): number[][] {
 }
 
 /**
+ * A checkerboard background, as a picture saved with "transparency" shows it:
+ * squares of two close colours. Found from the picture's edge; null when the edge
+ * is not one. `expected` gives the background colour a pixel would have (either
+ * square's colour within a pixel of a square's side).
+ */
+export interface Checker {
+  colours: [number[], number[]];
+  cell: [number, number];
+  expected(x: number, y: number): number[][];
+}
+
+export function detectChecker(px: Pixels): Checker | null {
+  const { data, width: w, height: h } = px;
+  if (w < 40 || h < 40) return null;
+  const rgb = (x: number, y: number) => { const i = (y * w + x) * 4; return [data[i], data[i + 1], data[i + 2]]; };
+  const lines = {
+    top: Array.from({ length: w }, (_, x) => rgb(x, 1)),
+    bottom: Array.from({ length: w }, (_, x) => rgb(x, h - 2)),
+    left: Array.from({ length: h }, (_, y) => rgb(1, y)),
+    right: Array.from({ length: h }, (_, y) => rgb(w - 2, y)),
+  };
+  // two colours, close together, each a good part of the edge
+  const all = [...lines.top, ...lines.bottom, ...lines.left, ...lines.right];
+  const lum = (c: number[]) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const sorted = [...all].sort((a, b) => lum(a) - lum(b));
+  let A = sorted[Math.floor(0.2 * sorted.length)].slice(), B = sorted[Math.floor(0.8 * sorted.length)].slice();
+  const d = (p: number[], q: number[]) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  for (let it = 0; it < 8; it++) {
+    const sa = [0, 0, 0, 0], sb = [0, 0, 0, 0];
+    for (const c of all) { const s = d(c, A) <= d(c, B) ? sa : sb; s[0] += c[0]; s[1] += c[1]; s[2] += c[2]; s[3]++; }
+    if (!sa[3] || !sb[3]) return null;
+    A = sa.slice(0, 3).map((v) => v / sa[3]); B = sb.slice(0, 3).map((v) => v / sb[3]);
+  }
+  const gap = d(A, B);
+  if (gap < 6 || gap > 140) return null;
+  let na = 0, spread = 0;
+  for (const c of all) { const da = d(c, A), db = d(c, B); if (da <= db) na++; spread += Math.min(da, db); }
+  if (na < 0.3 * all.length || na > 0.7 * all.length || spread / all.length > gap / 4) return null;
+  // the squares' size and where they start, along a line: from where it changes colour
+  const along = (line: number[][]) => {
+    const lab = line.map((c) => (d(c, A) <= d(c, B) ? 0 : 1));
+    const t: number[] = [];
+    for (let k = 1; k < lab.length; k++) if (lab[k] !== lab[k - 1]) t.push(k);
+    if (t.length < 5) return null;
+    const gaps = t.slice(1).map((v, k) => v - t[k]);
+    const sortedGaps = [...gaps].sort((a, b) => a - b);
+    const mid = sortedGaps[sortedGaps.length >> 1];
+    if (mid < 3 || mid > 80) return null;
+    const evenGaps = gaps.filter((g) => Math.abs(g - mid) <= Math.max(1.5, 0.25 * mid));
+    if (evenGaps.length < 0.7 * gaps.length) return null;
+    // the squares need not be a whole number of pixels (a scaled picture): their mean size
+    const c0 = evenGaps.reduce((a, b) => a + b, 0) / evenGaps.length;
+    // each change numbered square by square from the one before; changes a fraction of a square apart are noise
+    let pts: Array<[number, number]> = [[0, t[0]]];
+    for (let i = 1; i < t.length; i++) {
+      const steps = Math.round((t[i] - pts[pts.length - 1][1]) / c0);
+      if (steps >= 1) pts.push([pts[pts.length - 1][0] + steps, t[i]]);
+    }
+    // a straight line through the changes, t = o + c·k, fitted again without those far off it
+    const fitLine = (q: Array<[number, number]>) => {
+      const n = q.length, sk = q.reduce((a, p) => a + p[0], 0), st = q.reduce((a, p) => a + p[1], 0);
+      const skk = q.reduce((a, p) => a + p[0] * p[0], 0), skt = q.reduce((a, p) => a + p[0] * p[1], 0);
+      const den = n * skk - sk * sk;
+      if (!den) return null;
+      const c = (n * skt - sk * st) / den;
+      return { c, o: (st - c * sk) / n };
+    };
+    let f = fitLine(pts);
+    if (!f) return null;
+    const close = pts.filter(([k, v]) => Math.abs(v - (f!.o + f!.c * k)) <= 1.5);
+    if (close.length < 4 || close.length < 0.7 * pts.length) return null;
+    f = fitLine(close);
+    if (!f) return null;
+    return { c: f.c, o: f.o, lab };
+  };
+  const hx = along(lines.top) ?? along(lines.bottom), vy = along(lines.left) ?? along(lines.right);
+  if (!hx || !vy) return null;
+  const [cx, ox] = [hx.c, hx.o], [cy, oy] = [vy.c, vy.o];
+  if (Math.abs(cx / cy - 1) > 0.15) return null;
+  const parity = (x: number, y: number) => (Math.floor((x + 0.5 - ox) / cx) + Math.floor((y + 0.5 - oy) / cy)) & 1;
+  // which colour goes with which squares: the top row says
+  let same = 0;
+  hx.lab.forEach((l, x) => { if (l === parity(x, 1)) same++; });
+  const first = same >= hx.lab.length / 2 ? [A, B] : [B, A];
+  const near = (v: number, o: number, c: number) => { const f = (v + 0.5 - o) / c; return Math.abs(f - Math.round(f)) * c < 1.5; };
+  const expected = (x: number, y: number) => (near(x, ox, cx) || near(y, oy, cy) ? [A, B] : [first[parity(x, y)]]);
+  // it is one if the whole edge follows it
+  let fit = 0, count = 0;
+  for (const [name, line] of Object.entries(lines)) {
+    line.forEach((c, k) => {
+      const x = name === 'left' ? 1 : name === 'right' ? w - 2 : k, y = name === 'top' ? 1 : name === 'bottom' ? h - 2 : k;
+      count++;
+      if (Math.min(...expected(x, y).map((e) => d(c, e))) < Math.max(8, gap / 3)) fit++;
+    });
+  }
+  if (fit < 0.8 * count) return null;
+  return { colours: [A, B], cell: [cx, cy], expected };
+}
+
+/**
  * The main subject of a picture. The background is what joins up with the
  * picture's edge in small colour steps while staying near the edge's colours (a
  * "magic wand" from the edge), so a gradient or a frame round the picture is still
@@ -176,9 +313,18 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   const lum = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
   const bgL = palette.reduce((s, c) => s + lum(c[0], c[1], c[2]), 0) / palette.length;
   const dist = new Float32Array(n);
+  // a checkerboard behind the subject: each pixel against the square it is on, and
+  // colour steps with the squares taken out, so the squares' sides are not edges
+  const checker = mode === 'auto' ? detectChecker(px) : null;
+  const res = checker ? new Float32Array(3 * n) : null;
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     const r = data[j], g = data[j + 1], b = data[j + 2];
-    if (mode === 'auto') {
+    if (checker && res) {
+      let best = Infinity, e = checker.colours[0];
+      for (const c of checker.expected(i % w, (i / w) | 0)) { const dd = Math.hypot(r - c[0], g - c[1], b - c[2]); if (dd < best) { best = dd; e = c; } }
+      res[3 * i] = r - e[0]; res[3 * i + 1] = g - e[1]; res[3 * i + 2] = b - e[2];
+      dist[i] = best;
+    } else if (mode === 'auto') {
       let best = Infinity;
       for (const c of palette) best = Math.min(best, Math.hypot(r - c[0], g - c[1], b - c[2]));
       dist[i] = best;
@@ -189,12 +335,15 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   }
   // the background's own spread, from the edge
   const edgeD: number[] = [], edgeStep: number[] = [];
-  const step = (i: number, j: number) => Math.hypot(data[i * 4] - data[j * 4], data[i * 4 + 1] - data[j * 4 + 1], data[i * 4 + 2] - data[j * 4 + 2]);
+  const step = res
+    ? (i: number, j: number) => Math.hypot(res[3 * i] - res[3 * j], res[3 * i + 1] - res[3 * j + 1], res[3 * i + 2] - res[3 * j + 2])
+    : (i: number, j: number) => Math.hypot(data[i * 4] - data[j * 4], data[i * 4 + 1] - data[j * 4 + 1], data[i * 4 + 2] - data[j * 4 + 2]);
   for (let x = 1; x < w; x++) for (const y of [0, h - 1]) { edgeD.push(dist[y * w + x]); edgeStep.push(step(y * w + x, y * w + x - 1)); }
   for (let y = 1; y < h; y++) for (const x of [0, w - 1]) { edgeD.push(dist[y * w + x]); edgeStep.push(step(y * w + x, (y - 1) * w + x)); }
   const q = (a: number[], f: number) => { const s2 = [...a].sort((u, v) => u - v); return s2[Math.min(s2.length - 1, Math.floor(f * s2.length))] ?? 0; };
-  const near = Math.max(mode === 'auto' ? 26 : 18, Math.min(70, 2 * q(edgeD, 0.9) + 14));
-  const stepTol = Math.max(10, Math.min(30, 3 * q(edgeStep, 0.5) + 12));
+  // with the checkerboard taken out the background is nearly even, so it is told apart more finely
+  const near = checker ? Math.max(8, Math.min(26, 2 * q(edgeD, 0.9) + 8)) : Math.max(mode === 'auto' ? 26 : 18, Math.min(70, 2 * q(edgeD, 0.9) + 14));
+  const stepTol = checker ? Math.max(6, Math.min(30, 3 * q(edgeStep, 0.5) + 6)) : Math.max(10, Math.min(30, 3 * q(edgeStep, 0.5) + 12));
   // flood from the edge
   const bg = new Uint8Array(n);
   const stack: number[] = [];
@@ -274,6 +423,8 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   // thin parts stay (a strut a pixel or two wide is still there)
   const rc = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 200)));
   m = morph(morph(m, w, h, rc, true), w, h, rc, false);
+  // short spikes and slits a pixel or two wide are specks of noise, not shape
+  m = despike(m, w, h, Math.max(4, Math.round(0.025 * Math.max(w, h))));
   const fg = regions(m, w, h, 1);
   if (!fg.sizes.length) throw new Error('No subject stands out from the background in that picture. Try background "light" or "dark", or a region round the subject.');
   const mainSize = Math.max(...fg.sizes);

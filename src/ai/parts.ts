@@ -9,7 +9,7 @@
  */
 import type { Vec2 } from '../core/types';
 import { maskBox, morph, regions, traceOutline, type Box, type Mask, type Pixels } from './vision';
-import { fitEdge, resample, type FittedLine } from './shapefit';
+import { cleanFitted, resample, type FittedLine } from './shapefit';
 
 export type PartLook = 'round' | 'flat' | 'bar';
 
@@ -298,6 +298,8 @@ function shadingAcross(cells: Set<number>, Lmap: Float32Array, w: number, box: B
  * caps the points in each part's outline.
  */
 export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number } = {}): PicturePart[] {
+  // how finely outlines follow the picture: 1 at medium detail, coarser at low, finer at high
+  const fine = (opts.tol ?? 0.35) / 0.35;
   const { width: w, height: h, data } = px;
   const N = w * h;
   const inMaskList: number[] = [];
@@ -452,7 +454,14 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
     const box = maskBox(mask);
     const p = principal(cells, w);
     const colour = `#${hex(sr / cells.length)}${hex(sg / cells.length)}${hex(sbb / cells.length)}`;
-    const edge = fitEdge(traceOutline(mask), { closed: true, tol: opts.tol ?? 0.35, most: opts.most ?? 80 });
+    // the outline as clean lines and arcs, a little over into the parts round it so
+    // neighbours meet without a gap once each is straightened its own way
+    const side = Math.max(box.x1 - box.x0, box.y1 - box.y0);
+    const ct = Math.max(0.6, Math.min(3.5, 0.012 * side * fine));
+    const reachOut = Math.max(1, Math.round(ct / 2));
+    const grown = morph(m, w, h, reachOut, true);
+    for (let i = 0; i < N; i++) grown[i] = m[i] || (grown[i] && subject.data[i]) ? 1 : 0;
+    const edge = cleanFitted(traceOutline({ data: grown, width: w, height: h }), { closed: true, tol: ct });
     // openings through this part that are background, not another part
     const holes: FittedLine[] = [];
     const bgr = regions(m, w, h, 0);
@@ -462,7 +471,7 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       const hm = new Uint8Array(N);
       for (let i = 0; i < N; i++) if (bgr.label[i] === k) { hm[i] = 1; if (!subject.data[i]) outside++; }
       if (outside < 0.8 * s2) return;
-      holes.push(fitEdge(traceOutline({ data: hm, width: w, height: h }), { closed: true, tol: opts.tol ?? 0.35, most: 40 }));
+      holes.push(cleanFitted(traceOutline({ data: hm, width: w, height: h }), { closed: true, tol: Math.min(ct, Math.max(0.6, 0.03 * Math.sqrt(s2) * fine)) }));
     });
     const thick = cells.length / Math.max(1, p.long);
     const ang = ((p.angle % 180) + 180) % 180;
@@ -527,8 +536,13 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       const mids = rows.map((q) => (q[1] + q[2]) / 2).sort((u, v) => u - v);
       const axisAt = mids[mids.length >> 1];
       const start = horizontal ? box.x0 : box.y1;
-      const prof = rows.map(([a, lo, hi]) => [(hi - lo) / 2, horizontal ? a + 0.5 - start : start - (a + 0.5)] as Vec2);
-      const fitted = fitEdge(prof, { closed: false, tol: opts.tol ?? 0.35, most: 60 }).points;
+      // the radius on the axis's nearer side, so the round shape never reaches past the part
+      // where one side sticks out further (a flare, a lug): the outline fin carries that
+      const radAt = (lo: number, hi: number) => Math.max(0.5, Math.min(axisAt - lo, hi - axisAt));
+      const prof = rows.map(([a, lo, hi]) => [radAt(lo, hi), horizontal ? a + 0.5 - start : start - (a + 0.5)] as Vec2);
+      // the profile as clean lines and arcs: steps square, straight lengths straight
+      const widest = Math.max(...prof.map((q) => q[0]));
+      const fitted = cleanFitted(prof, { closed: false, tol: Math.max(0.4, Math.min(1.5, 0.02 * widest * fine)) }).points;
       // ends square to the axis, at the part's ends
       const along = horizontal ? box.x1 - box.x0 : box.y1 - box.y0;
       part.profile = ([[fitted[0][0], 0], ...fitted, [fitted[fitted.length - 1][0], along]] as Vec2[]).filter((q, k, arr) => k === 0 || q[1] > arr[k - 1][1] + 1e-6 || q[0] !== arr[k - 1][0]);
@@ -537,7 +551,7 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       // how much of it a round shape about that axis covers seen from the side, and how much of that shape would stick out of the subject
       let inBand = 0, band = 0, off = 0;
       for (const [a, lo, hi] of rows) {
-        const rad = (hi - lo) / 2;
+        const rad = radAt(lo, hi);
         const top = Math.max(lo, axisAt - rad), bottom = Math.min(hi, axisAt + rad);
         inBand += Math.max(0, bottom - top);
         for (let b = Math.floor(axisAt - rad + 0.5); b < axisAt + rad - 0.5; b++) {

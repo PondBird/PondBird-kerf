@@ -11,7 +11,7 @@ import { cleanOutline, pathLength } from '../core/curves';
 import { drawComparison, drawParts, drawTrace, type PictureRef } from './picture';
 import { splitParts, type PicturePart } from './parts';
 import { compareSilhouettes, cropPixels, findSubject, maskBox, sideProfile, silhouette, simplifyTo, traceOutline, transpose, type Subject } from './vision';
-import { fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
+import { cleanFitted, fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
 import { profileOutline, type ProfileSpec } from '../core/profile';
 import { MATERIALS } from '../core/materials';
 import { combineBodies, type CombineResult } from '../core/join';
@@ -1226,7 +1226,8 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           const widest = 2 * Math.max(...prof.points.map((p) => p[0]));
           const s = input.height_mm ? input.height_mm / tall : input.width_mm ? input.width_mm / widest : 100 / tall;
           // sharp steps kept sharp, curves followed closely
-          const edge = fitEdge(prof.points, { closed: false, tol, most: most >> 1 });
+          // drawn as clean lines and arcs: steps square, straight lengths straight
+          const edge = cleanFitted(prof.points, { closed: false, tol: Math.max(0.4, Math.min(1.5, 0.01 * widest * (tol / 0.35))) });
           const profile = edge.points.map(([rad, z]) => [r(Math.max(0, rad) * s, 2), r(z * s, 2)] as Vec2);
           const pf = fitProfile(prof.points);
           if (prof.lopsided > 0.12) notes.push(`One side reaches out further than the other over ${Math.round(prof.lopsided * 100)}% of the height (a handle or spout, or the picture is not square on). The profile follows the nearer side, so add the handle separately: a pipe suits a mug's handle.`);
@@ -1282,13 +1283,18 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           for (const hm of subject.holes) for (let i = 0; i < hm.data.length; i++) if (hm.data[i]) filled.data[i] = 1;
           const fit = fitShapes(filled, outerEdge);
           const holeEdges = subject.holes.map((hm) => fitEdge(traceOutline(hm), { closed: true, tol, most: Math.max(24, most >> 1) }));
+          // what gets built when no simple shape fits: the outline as clean lines and arcs, so
+          // pixel steps, specks and wobble are gone and straight edges are straight
+          const ct = Math.max(0.5, Math.min(3, 0.005 * Math.max(bw, bh) * (tol / 0.35)));
+          const cleanOuter = cleanFitted(traceOutline(subject.mask), { closed: true, tol: ct });
+          const cleanHoles = subject.holes.map((hm) => cleanFitted(traceOutline(hm), { closed: true, tol: Math.min(ct, 1.5) }));
           const holeFits = subject.holes.map((hm, i) => fitShapes(hm, holeEdges[i]));
           const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
           const mmPt = ([x, y]: Vec2): Vec2 => [r((x - cx) * s, 2), r((cy - y) * s, 2)];
           const toMm = (ring: Vec2[], ccw: boolean) => cleanOutline(ring.map(mmPt), ccw);
           const exact = as === 'auto' && !!fit.best;
-          const outerPx = exact ? fit.best!.outline : outerEdge.points;
-          const holesPx = holeFits.map((hf, i) => (hf.best ? hf.best.outline : holeEdges[i].points));
+          const outerPx = exact ? fit.best!.outline : cleanOuter.points;
+          const holesPx = holeFits.map((hf, i) => (hf.best ? hf.best.outline : cleanHoles[i].points));
           const points = toMm(outerPx, true);
           const openings = holesPx.map((h) => toMm(h, false)).filter((h) => h.length >= 3);
           shown = [outerPx, ...holesPx].map((ring) => ring.map(([x, y]) => [ox + x, oy + y] as [number, number]));
@@ -1298,7 +1304,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             points, points_are: exact ? `the exact ${fit.best!.shape} that matches` : 'the traced outline',
             holes: openings,
             hole_shapes: holeFits.map((hf, i) => holeReport(hf, holeEdges[i], s, mmPt)),
-            features: features(outerEdge, s, mmPt),
+            features: features(cleanOuter, s, mmPt),
             point_count: points.length, notes,
             next: 'An extrude with params.points = points and params.holes = holes is centred on its position, with this outline in its XY plane; rotate it [90, 0, 0] to stand it up facing the front.',
           };
