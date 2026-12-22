@@ -304,6 +304,120 @@ export function detectChecker(px: Pixels): Checker | null {
  * edge, however faint, runs round it. Openings through the subject (background it
  * encloses) are found too, unless holes is false. Throws when no subject stands out.
  */
+/**
+ * A background that changes across the picture (a gradient, a vignette, a lit
+ * backdrop): its colour at every pixel, from a smooth surface fitted to the
+ * colours round the picture's edge. null when the edge is one even colour (the
+ * colours there are enough) or is not smooth (a busy scene).
+ */
+function smoothBackground(px: Pixels, palette: number[][]): Float32Array | null {
+  let spread = 0;
+  for (const a of palette) for (const b of palette) spread = Math.max(spread, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+  if (spread < 20) return null;
+  const { data, width: w, height: h } = px;
+  // the edge, two pixels deep
+  const xs: number[] = [], ys: number[] = [];
+  for (let d = 0; d < Math.min(2, w >> 2, h >> 2); d++) {
+    for (let x = d; x < w - d; x++) { xs.push(x, x); ys.push(d, h - 1 - d); }
+    for (let y = d + 1; y < h - 1 - d; y++) { xs.push(d, w - 1 - d); ys.push(y, y); }
+  }
+  const terms = (x: number, y: number) => { const u = ((x + 0.5) / w) * 2 - 1, v = ((y + 0.5) / h) * 2 - 1; return [1, u, v, u * u, u * v, v * v]; };
+  const T = xs.map((x, k) => terms(x, ys[k]));
+  const col = xs.map((x, k) => { const i = (ys[k] * w + x) * 4; return [data[i], data[i + 1], data[i + 2]]; });
+  let keep = xs.map(() => true);
+  let coef: number[][] = [];
+  const fit = () => {
+    coef = [0, 1, 2].map((c) => {
+      const M = Array.from({ length: 6 }, () => new Array(7).fill(0));
+      T.forEach((t, k) => {
+        if (!keep[k]) return;
+        for (let a = 0; a < 6; a++) { for (let b = 0; b < 6; b++) M[a][b] += t[a] * t[b]; M[a][6] += t[a] * col[k][c]; }
+      });
+      for (let a = 0; a < 6; a++) M[a][a] += 1e-6;
+      // Gauss–Jordan
+      for (let a = 0; a < 6; a++) {
+        let piv = a;
+        for (let r2 = a + 1; r2 < 6; r2++) if (Math.abs(M[r2][a]) > Math.abs(M[piv][a])) piv = r2;
+        [M[a], M[piv]] = [M[piv], M[a]];
+        const d = M[a][a] || 1e-9;
+        for (let b = a; b < 7; b++) M[a][b] /= d;
+        for (let r2 = 0; r2 < 6; r2++) if (r2 !== a) { const f = M[r2][a]; for (let b = a; b < 7; b++) M[r2][b] -= f * M[a][b]; }
+      }
+      return M.map((row) => row[6]);
+    });
+  };
+  const resid = (k: number) => Math.hypot(...[0, 1, 2].map((c) => col[k][c] - T[k].reduce((s2, t, j) => s2 + t * coef[c][j], 0)));
+  // where the subject reaches the edge it is no background: left out of the fit
+  for (let round = 0; round < 3; round++) {
+    fit();
+    const rs = xs.map((_, k) => resid(k));
+    const sorted = rs.filter((_, k) => keep[k]).sort((a, b) => a - b);
+    const med = sorted[sorted.length >> 1] ?? 0;
+    keep = rs.map((v) => v <= 2.5 * med + 6);
+  }
+  const kept = keep.filter(Boolean).length;
+  const rs = xs.map((_, k) => resid(k)).filter((_, k) => keep[k]).sort((a, b) => a - b);
+  if (kept < 0.6 * xs.length || (rs[Math.floor(0.9 * (rs.length - 1))] ?? 99) > 14) return null;
+  const at = new Float32Array(w * h * 3);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const t = terms(x, y), i = 3 * (y * w + x);
+    for (let c = 0; c < 3; c++) at[i + c] = t.reduce((s2, tv, j) => s2 + tv * coef[c][j], 0);
+  }
+  return at;
+}
+
+/**
+ * The background's colour map corrected by the background found: how far each
+ * cell of it is from the fitted surface, carried smoothly over the cells the
+ * subject covers.
+ */
+function refineBackground(px: Pixels, bg: Uint8Array, at: Float32Array) {
+  const { data, width: w, height: h } = px;
+  const cell = Math.max(8, Math.round(Math.max(w, h) / 32));
+  const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
+  const sum = new Float32Array(gw * gh * 3), cnt = new Float32Array(gw * gh);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!bg[i]) continue;
+    const g = ((y / cell) | 0) * gw + ((x / cell) | 0);
+    for (let c = 0; c < 3; c++) sum[3 * g + c] += data[4 * i + c] - at[3 * i + c];
+    cnt[g]++;
+  }
+  const known = new Uint8Array(gw * gh), res = new Float32Array(gw * gh * 3);
+  for (let g = 0; g < gw * gh; g++) if (cnt[g] >= 0.2 * cell * cell) { known[g] = 1; for (let c = 0; c < 3; c++) res[3 * g + c] = sum[3 * g + c] / cnt[g]; }
+  if (!known.some(Boolean)) return;
+  // the cells under the subject: the average of their neighbours, over and over
+  for (let it = 0; it < 4 * Math.max(gw, gh); it++) {
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const g = gy * gw + gx;
+      if (known[g]) continue;
+      const acc = [0, 0, 0];
+      let k = 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const xx = gx + dx, yy = gy + dy;
+        if (xx < 0 || yy < 0 || xx >= gw || yy >= gh) continue;
+        const q = yy * gw + xx;
+        for (let c = 0; c < 3; c++) acc[c] += res[3 * q + c];
+        k++;
+      }
+      for (let c = 0; c < 3; c++) res[3 * g + c] = acc[c] / k;
+    }
+  }
+  // between cell centres, in proportion
+  for (let y = 0; y < h; y++) {
+    const fy = Math.max(0, Math.min(gh - 1, (y + 0.5) / cell - 0.5)), y0 = Math.floor(fy), y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.max(0, Math.min(gw - 1, (x + 0.5) / cell - 0.5)), x0 = Math.floor(fx), x1 = Math.min(gw - 1, x0 + 1), tx = fx - x0;
+      const i = 3 * (y * w + x);
+      for (let c = 0; c < 3; c++) {
+        const a = res[3 * (y0 * gw + x0) + c] * (1 - tx) + res[3 * (y0 * gw + x1) + c] * tx;
+        const b = res[3 * (y1 * gw + x0) + c] * (1 - tx) + res[3 * (y1 * gw + x1) + c] * tx;
+        at[i + c] += a * (1 - ty) + b * ty;
+      }
+    }
+  }
+}
+
 export function findSubject(px: Pixels, opts: { background?: Background; holes?: boolean } = {}): Subject {
   const { width: w, height: h, data } = px;
   const mode = opts.background ?? 'auto';
@@ -342,7 +456,19 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   for (let y = 1; y < h; y++) for (const x of [0, w - 1]) { edgeD.push(dist[y * w + x]); edgeStep.push(step(y * w + x, (y - 1) * w + x)); }
   const q = (a: number[], f: number) => { const s2 = [...a].sort((u, v) => u - v); return s2[Math.min(s2.length - 1, Math.floor(f * s2.length))] ?? 0; };
   // with the checkerboard taken out the background is nearly even, so it is told apart more finely
-  const near = checker ? Math.max(8, Math.min(26, 2 * q(edgeD, 0.9) + 8)) : Math.max(mode === 'auto' ? 26 : 18, Math.min(70, 2 * q(edgeD, 0.9) + 14));
+  let near = checker ? Math.max(8, Math.min(26, 2 * q(edgeD, 0.9) + 8)) : Math.max(mode === 'auto' ? 26 : 18, Math.min(70, 2 * q(edgeD, 0.9) + 14));
+  // a background that changes across the picture: each pixel against the background
+  // where it is, so a dark part against a lighter stretch of a dark-to-light backdrop
+  // stands out, however close it is to the backdrop's darkest corner
+  const local = mode === 'auto' && !checker ? smoothBackground(px, palette) : null;
+  const localDist = () => {
+    for (let i = 0; i < n; i++) dist[i] = Math.hypot(data[4 * i] - local![3 * i], data[4 * i + 1] - local![3 * i + 1], data[4 * i + 2] - local![3 * i + 2]);
+    edgeD.length = 0;
+    for (let x = 1; x < w; x++) for (const y of [0, h - 1]) edgeD.push(dist[y * w + x]);
+    for (let y = 1; y < h; y++) for (const x of [0, w - 1]) edgeD.push(dist[y * w + x]);
+    near = Math.max(14, Math.min(50, 2 * q(edgeD, 0.9) + 10));
+  };
+  if (local) localDist();
   const stepTol = checker ? Math.max(6, Math.min(30, 3 * q(edgeStep, 0.5) + 6)) : Math.max(10, Math.min(30, 3 * q(edgeStep, 0.5) + 12));
   // flood from the edge
   const bg = new Uint8Array(n);
@@ -363,6 +489,15 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
     }
   };
   grow(bg);
+  if (local) {
+    // the backdrop as found, to follow it closely, then found again
+    refineBackground(px, bg, local);
+    localDist();
+    bg.fill(0);
+    for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+    grow(bg);
+  }
   // background in the background's own colours, across a sharp line (a lighter
   // panel behind the subject, a frame), is background too
   for (let i = 0; i < n; i++) if (bg[i]) stack.push(i);
@@ -804,6 +939,77 @@ export function quickOverlap(photo: FittedMask, model: Mask): number {
     }
   }
   return either ? both / either : 0;
+}
+
+/**
+ * A picture of something turned away from the camera, brought back to square
+ * on: its side (the face toward the camera before it was turned) as seen from
+ * straight in front. Turning it round `turnDeg` squeezes it across and looking
+ * from `aboveDeg` above slopes its length; both are undone, so lines along it
+ * come out level and its lengths and heights true. What it shows of its depth
+ * (an end, its top) still lies to one side, along depthDirection. Pixels beyond
+ * the picture take the nearest edge pixel's colour.
+ */
+export function unturnPixels(px: Pixels, turnDeg: number, aboveDeg: number): Pixels {
+  const t = (Math.max(-70, Math.min(70, turnDeg)) * Math.PI) / 180, a = (Math.max(-60, Math.min(60, aboveDeg)) * Math.PI) / 180;
+  const c = Math.cos(t), sa = Math.sin(t) * Math.sin(a), ca = Math.cos(a);
+  const { width: w, height: h, data } = px;
+  // picture (x, y) from square-on (X, Y): x = c X, y = sa X + ca Y
+  const toX = (x: number) => x / c, toY = (x: number, y: number) => (y - sa * toX(x)) / ca;
+  const xs = [0, w, 0, w].map(toX), ys = [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => toY(x, y));
+  const X0 = Math.floor(Math.min(...xs)), X1 = Math.ceil(Math.max(...xs)), Y0 = Math.floor(Math.min(...ys)), Y1 = Math.ceil(Math.max(...ys));
+  const W = Math.max(1, X1 - X0), H = Math.max(1, Y1 - Y0);
+  const out = new Uint8ClampedArray(W * H * 4);
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      const X = X0 + i + 0.5, Y = Y0 + j + 0.5;
+      const x = Math.max(0, Math.min(w - 1.001, c * X - 0.5)), y = Math.max(0, Math.min(h - 1.001, sa * X + ca * Y - 0.5));
+      const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi;
+      const o = (j * W + i) * 4;
+      for (let k = 0; k < 4; k++) {
+        const p00 = data[(yi * w + xi) * 4 + k], p10 = data[(yi * w + xi + 1) * 4 + k];
+        const p01 = data[((yi + 1) * w + xi) * 4 + k], p11 = data[((yi + 1) * w + xi + 1) * 4 + k];
+        out[o + k] = (p00 * (1 - fx) + p10 * fx) * (1 - fy) + (p01 * (1 - fx) + p11 * fx) * fy;
+      }
+    }
+  }
+  return { data: out, width: W, height: H };
+}
+
+/**
+ * In a picture brought back to square on by unturnPixels, which way a part's
+ * depth lies: pixels across and down per pixel of depth (front to back).
+ */
+export function depthDirection(turnDeg: number, aboveDeg: number): Vec2 {
+  const t = (Math.max(-70, Math.min(70, turnDeg)) * Math.PI) / 180, a = (Math.max(-60, Math.min(60, aboveDeg)) * Math.PI) / 180;
+  return [Math.tan(t), -Math.tan(a) / Math.cos(t)];
+}
+
+/**
+ * How much a subject's long straight edges slope in the picture, in degrees
+ * (positive: rising to the right), or null when it has none to go by. A
+ * picture taken at an angle, turned round and from above, slopes them.
+ */
+export function subjectTilt(m: Mask): number | null {
+  const b = maskBox(m);
+  const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+  const poly = simplifyRing(traceOutline(m), Math.max(1, 0.01 * Math.max(bw, bh)));
+  const edges: Array<[number, number]> = [];
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length];
+    const dx = q[0] - p[0], dy = q[1] - p[1], L = Math.hypot(dx, dy);
+    if (L < 0.12 * bw) continue;
+    let ang = (Math.atan2(-dy, dx) * 180) / Math.PI;
+    if (ang > 90) ang -= 180;
+    if (ang < -90) ang += 180;
+    if (Math.abs(ang) <= 25) edges.push([ang, L]);
+  }
+  const total = edges.reduce((sum, e) => sum + e[1], 0);
+  if (total < 0.5 * bw) return null;
+  edges.sort((u, v) => u[0] - v[0]);
+  let acc = 0;
+  for (const [ang, L] of edges) { acc += L; if (acc >= total / 2) return Math.round(ang * 10) / 10; }
+  return null;
 }
 
 /**

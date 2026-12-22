@@ -10,6 +10,7 @@
 import type { Vec2 } from '../core/types';
 import { maskBox, morph, regions, traceOutline, type Box, type Mask, type Pixels } from './vision';
 import { cleanFitted, resample, type FittedLine } from './shapefit';
+import { cutByShape } from './shape-split';
 
 export type PartLook = 'round' | 'flat' | 'bar';
 
@@ -50,6 +51,8 @@ export interface PicturePart {
   spill?: number;
   /** Grooves, slots and ribs seen on it as thin dark lines (straight, and repeated or long), in pixels. */
   grooves?: Groove[];
+  /** Pockets and slots seen on its face: dark patches inside it (not openings: the background does not show through), as outlines in pixels. */
+  recesses?: FittedLine[];
   /** Its average thickness (area over length), and the point deepest inside it, for a label. */
   thick: number;
   inner: Vec2;
@@ -300,10 +303,66 @@ function shadingAcross(cells: Set<number>, Lmap: Float32Array, w: number, box: B
 }
 
 /**
+ * What stays of a part when each of its pixels must have the whole of a line
+ * through it (dx, dy long, centred on it) inside `within`: the part with what
+ * it shows of its depth at an angle (an end, its top) taken off its outer edge.
+ * Where it meets another part (inside `within`) nothing is taken.
+ */
+export function erodeAlong(part: Uint8Array, within: Uint8Array, w: number, h: number, dx: number, dy: number): Uint8Array {
+  const out = part.slice();
+  const n = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)));
+  if (n < 1) return out;
+  for (let k = 0; k <= n; k++) {
+    const ox = Math.round(-dx / 2 + (dx * k) / n), oy = Math.round(-dy / 2 + (dy * k) / n);
+    if (!ox && !oy) continue;
+    for (let y = 0; y < h; y++) {
+      const yy = y + oy;
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!out[i]) continue;
+        const xx = x + ox;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h || !within[yy * w + xx]) out[i] = 0;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A part given a new, smaller mask (its largest piece): its outline, box and
+ * sizes measured again; openings kept where they still fall inside it. null
+ * when hardly anything is left.
+ */
+export function reshapePart(p: PicturePart, m: Uint8Array, w: number, h: number, fine = 1): PicturePart | null {
+  const comp = regions(m, w, h, 1);
+  if (!comp.sizes.length) return null;
+  const k = comp.sizes.indexOf(Math.max(...comp.sizes));
+  const mm = new Uint8Array(m.length), cells: number[] = [];
+  for (let i = 0; i < m.length; i++) if (comp.label[i] === k) { mm[i] = 1; cells.push(i); }
+  if (cells.length < Math.max(8, 0.15 * p.area)) return null;
+  const mask = { data: mm, width: w, height: h };
+  const box = maskBox(mask);
+  const side = Math.max(box.x1 - box.x0, box.y1 - box.y0);
+  const edge = cleanFitted(traceOutline(mask), { closed: true, tol: Math.max(0.6, Math.min(3.5, 0.012 * side * fine)) });
+  const pr = principal(cells, w);
+  const holes = p.holes.filter((hl) => {
+    const c = hl.points.reduce((acc, q) => [acc[0] + q[0] / hl.points.length, acc[1] + q[1] / hl.points.length], [0, 0]);
+    const xi = Math.floor(c[0]), yi = Math.floor(c[1]);
+    // still surrounded by the part: solid a little way out on both sides
+    let solid = 0;
+    for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      for (let d = 1; d < side; d++) { const x = xi + dx * d, y = yi + dy * d; if (x < 0 || y < 0 || x >= w || y >= h) break; if (mm[y * w + x]) { solid++; break; } }
+    }
+    return solid === 4;
+  });
+  return { ...p, mask, box, area: cells.length, edge, holes, long: pr.long, short: pr.short, angle: pr.angle, thick: cells.length / Math.max(1, pr.long), inner: deepest(mm, w, box) };
+}
+
+/**
  * Splits the subject (its mask, openings already cut out) into parts. `most`
  * caps the points in each part's outline.
  */
-export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number; join?: number[][] } = {}): PicturePart[] {
+export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number; join?: number[][]; byShape?: boolean } = {}): PicturePart[] {
   // how finely outlines follow the picture: 1 at medium detail, coarser at low, finer at high
   const fine = (opts.tol ?? 0.35) / 0.35;
   const { width: w, height: h, data } = px;
@@ -362,6 +421,61 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
     });
     for (let i = 0; i < N; i++) if (id[i] >= 0) id[i] = find(id[i]);
   }
+  // faces of one piece in light and shade: a band of the same colour, only darker
+  // or lighter, along a bigger region (the side of a grip turned from the light,
+  // the top of a body seen from above) is a face of that region, not a part
+  {
+    const st = new Map<number, { cells: number[]; L: number; a: number; b: number }>();
+    for (let i = 0; i < N; i++) {
+      const r0 = id[i];
+      if (r0 < 0) continue;
+      let e = st.get(r0);
+      if (!e) st.set(r0, (e = { cells: [], L: 0, a: 0, b: 0 }));
+      e.cells.push(i); e.L += Lmap[i]; e.a += Amap[i]; e.b += Bmap[i];
+    }
+    const shared = new Map<string, number>();
+    for (let i = 0; i < N; i++) {
+      const r0 = id[i];
+      if (r0 < 0) continue;
+      const x = i % w;
+      for (const j of [x < w - 1 ? i + 1 : -1, i + w < N ? i + w : -1]) {
+        if (j < 0 || id[j] < 0 || id[j] === r0) continue;
+        const key = r0 < id[j] ? `${r0},${id[j]}` : `${id[j]},${r0}`;
+        shared.set(key, (shared.get(key) ?? 0) + 1);
+      }
+    }
+    const into = new Map<number, number>();
+    const rootOf = (r0: number) => { let x = r0; while (into.has(x)) x = into.get(x)!; return x; };
+    const bySize = [...st.entries()].sort((u, v) => u[1].cells.length - v[1].cells.length);
+    for (const [rid, e] of bySize) {
+      const n0 = e.cells.length;
+      if (n0 < 12) continue;
+      const pr = principal(e.cells, w);
+      const thick = n0 / Math.max(1, pr.long);
+      if (pr.long < 2.5 * thick) continue;
+      const mL = e.L / n0, ma = e.a / n0, mb = e.b / n0;
+      let best = -1, most = 0;
+      for (const [key, c] of shared) {
+        const [u, v] = key.split(',').map(Number);
+        if (u !== rid && v !== rid) continue;
+        const o = rootOf(u === rid ? v : u);
+        if (o === rid) continue;
+        const q = st.get(o)!;
+        const nq = q.cells.length;
+        if (nq < 2 * n0) continue;
+        const qL = q.L / nq, qa = q.a / nq, qb = q.b / nq;
+        if (Math.hypot(ma - qa, mb - qb) >= 5) continue;
+        if (Math.min(mL, qL) < 0.4 * Math.max(mL, qL)) continue;
+        if (c > most) { most = c; best = o; }
+      }
+      if (best < 0 || most < 0.5 * pr.long) continue;
+      const q = st.get(best)!;
+      for (const i of e.cells) { id[i] = best; q.cells.push(i); }
+      q.L += e.L; q.a += e.a; q.b += e.b;
+      into.set(rid, best);
+      st.delete(rid);
+    }
+  }
   // split each region where it is thin: what an opening keeps are its solid parts,
   // what it takes away, if long and thin, is a bar of its own
   const ro = Math.max(2, Math.round(0.012 * size));
@@ -416,6 +530,45 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       if (!upd.length) for (let i = 0; i < N; i++) if (id[i] === -2) id[i] = rid;
     }
   }
+  // pieces of one colour told apart by their shape: a short cut from an inside
+  // corner of the outline where it narrows, likelier along a seam or crease
+  if (opts.byShape !== false) {
+    const minPiece = Math.max(80, 0.025 * total);
+    const rids = [...new Set(Array.from(id).filter((v) => v >= 0))];
+    for (const rid of rids) {
+      const m = new Uint8Array(N);
+      let count = 0;
+      for (let i = 0; i < N; i++) if (id[i] === rid) { m[i] = 1; count++; }
+      if (count < 2.5 * minPiece) continue;
+      // a round part (long, upright or level, shaded across) stays whole: its steps are its profile
+      const roundLooking = (pm: Uint8Array) => {
+        const cells: number[] = [];
+        for (let i = 0; i < N; i++) if (pm[i]) cells.push(i);
+        const pr = principal(cells, w);
+        const ang = ((pr.angle % 180) + 180) % 180;
+        const horizontal = ang < 12 || ang > 168, vertical = Math.abs(ang - 90) < 12;
+        if (!(horizontal || vertical) || pr.long < 2.2 * pr.short) return false;
+        const bx = maskBox({ data: pm, width: w, height: h });
+        // and nearly even about its middle line: a round shape about it covers almost all of it
+        const rows: Array<[number, number, number]> = [];
+        const [a0, a1, b0, b1] = horizontal ? [bx.x0, bx.x1, bx.y0, bx.y1] : [bx.y0, bx.y1, bx.x0, bx.x1];
+        for (let a = a0; a < a1; a++) {
+          let lo = Infinity, hi = -Infinity;
+          for (let b = b0; b < b1; b++) if (pm[horizontal ? b * w + a : a * w + b]) { lo = Math.min(lo, b); hi = Math.max(hi, b + 1); }
+          if (hi > lo) rows.push([a, lo, hi]);
+        }
+        const mids = rows.map(([, lo, hi]) => (lo + hi) / 2).sort((u, v) => u - v);
+        const axis = mids[mids.length >> 1] ?? 0;
+        const covered = rows.reduce((sum, [, lo, hi]) => sum + 2 * Math.max(0, Math.min(axis - lo, hi - axis)), 0) / cells.length;
+        if (covered < 0.78 || shadingAcross(new Set(cells), Lmap, w, bx, horizontal) < 20) return false;
+        // shaded round, not flat faces in light and shade
+        const across = rows.map(([a, lo, hi]) => [a, lo, hi, Math.max(0.5, Math.min(axis - lo, hi - axis))] as [number, number, number, number]);
+        return !flatAcross(across, axis, horizontal, pm, Lmap, w);
+      };
+      const { pieces } = cutByShape(m, w, h, Lmap, minPiece, 6, roundLooking);
+      pieces.slice(1).forEach((pm) => { const nid = next++; for (let i = 0; i < N; i++) if (pm[i]) id[i] = nid; });
+    }
+  }
   // tidy up: tiny parts into their neighbours, and at most 12 parts
   const sizes = new Array(next).fill(0);
   for (let i = 0; i < N; i++) if (id[i] >= 0) sizes[id[i]]++;
@@ -427,6 +580,32 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
     let merged = 0;
     for (const s2 of live) if ((merged = absorbSmall(id, sizes, w, s2 + 1))) break;
     if (!merged) break;
+  }
+  // a small part darker than the one it lies wholly inside is a pocket or slot in that one's face, not a
+  // part of its own (centred in the depth like every part, it would be buried inside it): it joins it,
+  // and is found again as a recess
+  {
+    const sumL = new Float64Array(next), cnt = new Float64Array(next);
+    for (let i = 0; i < N; i++) if (id[i] >= 0) { sumL[id[i]] += Lmap[i]; cnt[id[i]]++; }
+    const around = new Map<number, Set<number>>();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const a = id[y * w + x];
+      if (a < 0) continue;
+      for (const [dx, dy] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+        const xx = x + dx, yy = y + dy;
+        const b = xx < 0 || yy < 0 || xx >= w || yy >= h ? -1 : id[yy * w + xx];
+        if (b === a) continue;
+        let set = around.get(a);
+        if (!set) around.set(a, (set = new Set()));
+        set.add(b);
+      }
+    }
+    for (const [a, nb] of around) {
+      if (nb.size !== 1 || nb.has(-1)) continue;
+      const q = [...nb][0];
+      if (!cnt[a] || !cnt[q] || cnt[a] > 0.08 * cnt[q] || sumL[a] / cnt[a] > sumL[q] / cnt[q] - 18) continue;
+      for (let i = 0; i < N; i++) if (id[i] === a) id[i] = q;
+    }
   }
   // each part's pieces: the largest is the part, the rest joins a neighbour
   const ids = [...new Set(Array.from(id).filter((v) => v >= 0))];
@@ -578,14 +757,26 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
       part.from = horizontal ? box.x0 : box.y1;
       part.to = horizontal ? box.x1 : box.y0;
       if (look === 'round') {
-        const f = facets(rows.map(([a, lo, hi]) => [a, lo, hi, radAt(lo, hi)] as [number, number, number, number]), axisAt, horizontal, m, Lmap, w);
+        const across = rows.map(([a, lo, hi]) => [a, lo, hi, radAt(lo, hi)] as [number, number, number, number]);
+        const two = twoFaces(across, axisAt, horizontal, m, Lmap, w);
+        const even = two === 'block' || flatAcross(across, axisAt, horizontal, m, Lmap, w);
+        const f = even ? null : facets(across, axisAt, horizontal, m, Lmap, w);
         if (f) { part.sides = f.sides; part.faceOn = f.faceOn; }
+        else if (two || even) {
+          // a block turned to show two of its faces, or one face lit evenly: flat
+          look = 'flat';
+          for (const k of ['profile', 'axis', 'axisAt', 'from', 'to', 'covered', 'spill'] as const) delete part[k];
+        }
       }
     }
     part.look = look;
     if (look !== 'bar') {
       const g = findGrooves(m, box, Lmap, w, p.long);
       if (g.length) part.grooves = g;
+    }
+    if (look === 'flat') {
+      const rc = findRecesses(m, box, Lmap, w, h, cells, fine);
+      if (rc.length) part.recesses = rc;
     }
     parts.push(part);
     pidOf.set(part, pid);
@@ -814,7 +1005,12 @@ export function facetPhase(n: number, faceOn: boolean): number {
  * between them that match a regular polygon's sides, rather than changing
  * smoothly as round metal does. rows: [along, from, to, radius] in pixels.
  */
-function facets(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number): { sides: number; faceOn: boolean } | null {
+/**
+ * The shading across a round-looking part, from one side to the other (−1 to 1),
+ * each row about its own average, as the middle value in 24 bins; with how far it
+ * is from a smooth (cubic) change and from even.
+ */
+function acrossShading(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number, evenToo = false): { cs: number[]; vs: number[]; N: number; sst: number; smooth: number } | null {
   const B = 24;
   const bins: number[][] = Array.from({ length: B }, () => []);
   let used = 0;
@@ -845,7 +1041,7 @@ function facets(rows: Array<[number, number, number, number]>, axisAt: number, h
   if (N < 12) return null;
   const mean = vs.reduce((p, q) => p + q, 0) / N;
   const sst = vs.reduce((p, v) => p + (v - mean) ** 2, 0);
-  if (Math.max(...vs) - Math.min(...vs) < 8) return null;
+  if (!evenToo && Math.max(...vs) - Math.min(...vs) < 8) return null;
   // a smooth change across it: a cubic
   const smooth = (() => {
     const A = Array.from({ length: 4 }, () => new Array(5).fill(0));
@@ -865,6 +1061,119 @@ function facets(rows: Array<[number, number, number, number]>, axisAt: number, h
     for (let k = 0; k < N; k++) e += (vs[k] - (co[0] + co[1] * cs[k] + co[2] * cs[k] ** 2 + co[3] * cs[k] ** 3)) ** 2;
     return e;
   })();
+  return { cs, vs, N, sst, smooth };
+}
+
+/**
+ * A block seen at an angle, not a round part: its shading across is two even
+ * bands with one sharp step between them (a lit face and a face turned from the
+ * light), where a round part changes smoothly. 'block' when the two are of
+ * unequal width, 'even' when they are halves.
+ */
+/**
+ * A face seen flat on: its lightness hardly changes over the middle of it (the
+ * one bin furthest out left out), and what change there is has no shape, where
+ * a round surface's turns steadily, or rises and falls in a smooth dome when
+ * lit from the front. Any lighter top or darker underside it shows lies
+ * outside the middle.
+ */
+function flatAcross(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number): boolean {
+  const sh = acrossShading(rows, axisAt, horizontal, m, Lmap, w, true);
+  if (!sh) return false;
+  let mid = sh.cs.map((c, k) => [c, sh.vs[k]] as Vec2).filter(([c]) => c >= -0.6 && c <= 0.6);
+  if (mid.length < 6) return false;
+  const vals = mid.map((q) => q[1]).sort((u, v) => u - v);
+  const med = vals[vals.length >> 1];
+  let worst = 0;
+  mid.forEach((q, k) => { if (Math.abs(q[1] - med) > Math.abs(mid[worst][1] - med)) worst = k; });
+  mid = mid.filter((_, k) => k !== worst);
+  const lo = Math.min(...mid.map((q) => q[1])), hi = Math.max(...mid.map((q) => q[1]));
+  if (hi - lo >= 8) return false;
+  if (hi - lo < 3) return true;
+  // how much of the change a smooth curve (L = a + b c + d c²) accounts for
+  const n = mid.length;
+  const S = [0, 0, 0, 0, 0], T = [0, 0, 0];
+  for (const [c, v] of mid) { for (let k = 0; k < 5; k++) S[k] += c ** k; for (let k = 0; k < 3; k++) T[k] += v * c ** k; }
+  const M = [[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]];
+  const det = (q: number[][]) => q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
+  const D = det(M);
+  if (Math.abs(D) < 1e-9) return true;
+  const co = [0, 1, 2].map((j) => det(M.map((row, r) => row.map((x, k) => (k === j ? T[r] : x)))) / D);
+  const mean = mid.reduce((p, q) => p + q[1], 0) / n;
+  const sst = mid.reduce((p, q) => p + (q[1] - mean) ** 2, 0);
+  const sse = mid.reduce((p, [c, v]) => p + (v - (co[0] + co[1] * c + co[2] * c * c)) ** 2, 0);
+  return sst <= 0 || 1 - sse / sst < 0.6;
+}
+
+/**
+ * Pockets and slots on a part's face: patches well darker than the part
+ * (in shadow inside it), wholly inside it, wider than a groove line, and not
+ * too large a share of it. Openings, where the background shows through, are
+ * found apart from these and go right through.
+ */
+function findRecesses(m: Uint8Array, box: Box, Lmap: Float32Array, w: number, h: number, cells: number[], fine: number): FittedLine[] {
+  if (cells.length < 200) return [];
+  const Ls = cells.map((i) => Lmap[i]).sort((a, b) => a - b);
+  const Lmed = Ls[Ls.length >> 1];
+  if (Lmed < 30) return [];
+  // two pixels in from its outline, so the shade along its edges is left out
+  const inner = morph(m, w, h, 2, false);
+  const dark = new Uint8Array(m.length);
+  for (const i of cells) if (Lmap[i] < Lmed - 18) dark[i] = 1;
+  const comp = regions(dark, w, h, 1);
+  const out: Array<{ size: number; line: FittedLine }> = [];
+  comp.sizes.forEach((size, k) => {
+    if (size < Math.max(10, 0.002 * cells.length) || size > 0.08 * cells.length) return;
+    const pm = new Uint8Array(m.length), pc: number[] = [];
+    let edge = 0;
+    for (let y = box.y0; y < box.y1; y++) for (let x = box.x0; x < box.x1; x++) {
+      const i = y * w + x;
+      if (comp.label[i] !== k) continue;
+      pm[i] = 1; pc.push(i);
+      if (!inner[i]) edge++;
+    }
+    if (edge > 0.1 * size) return;
+    // wider than a groove's line
+    const pr = principal(pc, w);
+    if (size / Math.max(1, pr.long) < 3) return;
+    const line = cleanFitted(traceOutline({ data: pm, width: w, height: h }), { closed: true, tol: Math.max(0.6, Math.min(2, 0.04 * Math.sqrt(size) * fine)) });
+    if (line.points.length >= 3) out.push({ size, line });
+  });
+  return out.sort((a, b) => b.size - a.size).slice(0, 16).map((q) => q.line);
+}
+
+function twoFaces(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number): false | 'block' | 'even' {
+  const sh = acrossShading(rows, axisAt, horizontal, m, Lmap, w);
+  if (!sh) return false;
+  const { vs, N } = sh;
+  const med = (a: number[]) => { const q = [...a].sort((u, v) => u - v); return q.length ? q[q.length >> 1] : 0; };
+  // the split into two bands that leaves each most even (a stray bin or two left out)
+  let best: { k: number; cost: number; lo: number; hi: number } | null = null;
+  for (let k = 3; k <= N - 3; k++) {
+    const a = vs.slice(0, k), b = vs.slice(k);
+    const ma = med(a), mb = med(b);
+    const dev = [...a.map((v) => Math.abs(v - ma)), ...b.map((v) => Math.abs(v - mb))].sort((u, v) => u - v);
+    const cost = dev.slice(0, Math.max(1, dev.length - 2)).reduce((p, q) => p + q, 0);
+    if (!best || cost < best.cost) best = { k, cost, lo: Math.min(ma, mb), hi: Math.max(ma, mb) };
+  }
+  if (!best) return false;
+  const step = best.hi - best.lo;
+  if (step < 10) return false;
+  // each band even: most of its bins close to its middle
+  const flatBand = (a: number[]) => { const c = med(a); return a.filter((v) => Math.abs(v - c) <= Math.max(3, 0.15 * step)).length >= Math.max(2, a.length - 2); };
+  if (!flatBand(vs.slice(0, best.k)) || !flatBand(vs.slice(best.k))) return false;
+  // and a sharp step between them: hardly any bins part way, as a smooth curve would have
+  const between = vs.filter((v) => v > best!.lo + 0.2 * step && v < best!.hi - 0.2 * step).length;
+  if (between > 3) return false;
+  // two faces of unequal width are a block turned to the camera; two even halves
+  // might be a six-sided bar with a corner toward it, which the facets tell
+  return Math.abs(best.k / N - 0.5) > 0.12 ? 'block' : 'even';
+}
+
+function facets(rows: Array<[number, number, number, number]>, axisAt: number, horizontal: boolean, m: Uint8Array, Lmap: Float32Array, w: number): { sides: number; faceOn: boolean } | null {
+  const sh = acrossShading(rows, axisAt, horizontal, m, Lmap, w);
+  if (!sh) return null;
+  const { cs, vs, N, sst, smooth } = sh;
   const bic = (sse: number, k: number) => N * Math.log(Math.max(sse, 1e-6) / N) + k * Math.log(N);
   let best: { sides: number; phi: number; sse: number; score: number; step: number } | null = null;
   // hexagonal and octagonal bars are the usual ones; finer polygons are too close to round to tell apart in a picture

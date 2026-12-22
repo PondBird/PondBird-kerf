@@ -324,7 +324,78 @@ describe('fitting to a picture taken at an angle', () => {
     const plain = JSON.parse((await executeTool(ctx, 'trace_image', { height_mm: 80 })).content as string);
     const turned = JSON.parse((await executeTool(ctx, 'trace_image', { height_mm: 80, turned: [60, 0] })).content as string);
     expect(turned.size_mm[0] / plain.size_mm[0]).toBeCloseTo(2, 1);
-    expect(turned.notes.join(' ')).toMatch(/stretched 2 times across/);
+    expect(turned.notes.join(' ')).toMatch(/brought back to square on from 60° turned toward the right-hand end/);
     engine.dispose();
+  });
+
+  /** A box 120 long, 40 deep and 60 tall, as a picture from 35° round toward its left-hand end and 15° above. */
+  const angledBox = async () => {
+    const truth = setup([]);
+    truth.store.apply('Add', (d) => [addPart(d, { shape: 'box', name: 'Box', params: { width: 120, depth: 40, height: 60 }, position: [0, 0, 30] })]);
+    const px = await photoOf(truth.store, truth.engine, -35, 15);
+    truth.engine.dispose();
+    return px;
+  };
+
+  it('traces a box seen at an angle as its side alone, without the end and top it shows', async () => {
+    const { ctx, engine, store } = setup([ref(await angledBox(), 'angled.png')]);
+    const plain = JSON.parse((await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 120 })).content as string);
+    // seen at an angle its long edges slope, and the trace says so
+    expect(plain.tilt_deg).toBeGreaterThan(7);
+    expect(plain.tilt_deg).toBeLessThan(14);
+    expect(plain.notes.join(' ')).toMatch(/slope .* taken at an angle/);
+    // taking in the end and the top, it comes out far too tall for its length
+    expect(plain.size_mm[1]).toBeGreaterThan(75);
+    const res = await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 120, turned: [-35, 15], create: { depth: 40 } });
+    expect(res.isError, String(res.content)).toBe(false);
+    const d = JSON.parse(res.content as string);
+    expect(d.turned).toEqual([-35, 15]);
+    expect(Math.abs(d.size_mm[0] - 120)).toBeLessThan(5);
+    expect(Math.abs(d.size_mm[1] - 60)).toBeLessThan(5);
+    const body = Object.values(store.doc.nodes).find((n) => n.kind === 'part')!;
+    const v = volumeOf(store, engine, body.id);
+    expect(v / (120 * 40 * 60)).toBeGreaterThan(0.88);
+    expect(v / (120 * 40 * 60)).toBeLessThan(1.12);
+    engine.dispose();
+  });
+
+  it('works out how far from above from the slope when only the turn is given', async () => {
+    const { ctx, engine } = setup([ref(await angledBox(), 'angled.png')]);
+    const d = JSON.parse((await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 120, turned: [-35] })).content as string);
+    expect(d.turned[0]).toBe(-35);
+    expect(Math.abs(d.turned[1] - 15)).toBeLessThanOrEqual(4);
+    expect(d.notes.join(' ')).toMatch(/worked out from its long edges sloping/);
+    engine.dispose();
+  });
+});
+
+describe('pockets and openings seen on a part', () => {
+  it('cuts a dark slot in a little way, and an opening the background shows through right through', async () => {
+    // a light plate 200 × 100 with a dark slot 60 × 16 and a see-through hole 24 across
+    const px = painted(300, 180, (x, y) => {
+      if (!(x > 50 && x < 250 && y > 40 && y < 140)) return null;
+      if (Math.hypot(x - 200, y - 90) < 12) return null;
+      if (x > 70 && x < 130 && y > 82 && y < 98) return [40, 40, 44];
+      return [200, 202, 206];
+    });
+    const { ctx, engine, store } = setup([ref(px, 'plate.png')]);
+    const res = await executeTool(ctx, 'trace_image', { mode: 'parts', width_mm: 200, create: { depth: 20 } });
+    expect(res.isError, String(res.content)).toBe(false);
+    const d = JSON.parse(res.content as string);
+    expect(d.parts).toHaveLength(1);
+    expect(d.parts[0].recesses).toBe(1);
+    expect(d.parts[0].recesses_cut).toBeTruthy();
+    const body = Object.values(store.doc.nodes).find((n) => n.kind !== 'part' || !n.parent)!;
+    const v = volumeOf(store, engine, body.id);
+    // the plate less the hole right through (about 9,000) and the slot 5 deep front and back (about 9,600)
+    const full = 200 * 100 * 20, hole = Math.PI * 12 * 12 * 20, slot = 2 * 60 * 16 * 5;
+    expect(v).toBeLessThan(full - hole - 0.6 * slot);
+    expect(v).toBeGreaterThan(full - hole - 1.5 * slot);
+    // and with recesses false, only the hole
+    const { ctx: ctx2, engine: engine2, store: store2 } = setup([ref(px, 'plate.png')]);
+    await executeTool(ctx2, 'trace_image', { mode: 'parts', width_mm: 200, create: { depth: 20, recesses: false } });
+    const plain = Object.values(store2.doc.nodes).find((n) => n.kind === 'part')!;
+    expect(Math.abs(volumeOf(store2, engine2, plain.id) - (full - hole)) / (full - hole)).toBeLessThan(0.03);
+    engine.dispose(); engine2.dispose();
   });
 });
