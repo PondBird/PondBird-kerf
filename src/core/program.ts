@@ -171,15 +171,15 @@ function vec(name: string, v: unknown): Vec3 {
 
 /** An ellipsoid as rings of an ellipse from the bottom up. */
 function ellipsoid([w, d, h]: Vec3): { shape: ShapeType; params: ShapeParams } {
-  const n = 22;
+  const n = 22, r = (v: number) => Math.round(v * 1e4) / 1e4 + 0;
   if (Math.abs(w - d) < 1e-6) {
-    const points = Array.from({ length: n + 1 }, (_, i) => { const a = -Math.PI / 2 + (Math.PI * i) / n; return [(w / 2) * Math.max(0, Math.cos(a)), (h / 2) * Math.sin(a)] as Vec2; });
+    const points = Array.from({ length: n + 1 }, (_, i) => { const a = -Math.PI / 2 + (Math.PI * i) / n; return [r((w / 2) * Math.max(0, Math.cos(a))), r((h / 2) * Math.sin(a))] as Vec2; });
     points[0][0] = 0; points[n][0] = 0;
     return { shape: 'revolve', params: { points, angle: 360, smooth: false } };
   }
   const profiles = Array.from({ length: n + 1 }, (_, i) => {
     const a = -Math.PI / 2 + (Math.PI * i) / n, c = Math.max(0.02, Math.cos(a));
-    return { z: (h / 2) * Math.sin(a), points: Array.from({ length: 48 }, (_, k) => [(w / 2) * c * Math.cos((k * Math.PI) / 24), (d / 2) * c * Math.sin((k * Math.PI) / 24)] as Vec2) };
+    return { z: r((h / 2) * Math.sin(a)), points: Array.from({ length: 48 }, (_, k) => [r((w / 2) * c * Math.cos((k * Math.PI) / 24)), r((d / 2) * c * Math.sin((k * Math.PI) / 24))] as Vec2) };
   });
   return { shape: 'loft', params: { profiles, smooth: false } };
 }

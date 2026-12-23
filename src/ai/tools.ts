@@ -8,7 +8,7 @@ import {
 } from '../core/doc';
 import { cleanOutline, pathLength } from '../core/curves';
 import { drawQuad } from './sheet';
-import { drawComparison, drawInspect, drawParts, drawTrace } from './picture';
+import { drawComparison, drawInspect, drawParts, drawTrace, plainPixels } from './picture';
 import { banded, erodeAlong, evenRunsAt, farness, reshapePart, splitParts, type Band, type PicturePart, type Side as BandSide } from './parts';
 import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels } from './vision';
 import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas } from './model-tool';
@@ -766,7 +766,7 @@ function unturnParts(found: PicturePart[], all: Mask, s: number, create: Record<
 /** A picture made ready to trace: cropped to the region, brought back to square on when taken at an angle, and its subject found. */
 async function preparePicture(ctx: ToolContext, input: Record<string, any>, mode: string) {
   const pic = pickPicture(ctx, input.image);
-  const raw = await pic.pixels(512);
+  const raw = await plainPixels(pic, 512);
   const findIn = (q: Pixels) => findSubject(q, { background: input.background ?? 'auto', holes: mode !== 'revolve' && input.holes !== false });
   // a picture taken at an angle is brought back to square on, cropped first so the region is the picture's own
   let turned: [number, number] | undefined;
@@ -1947,7 +1947,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
 
       case 'fit_to_image': {
         const pic = pickPicture(ctx, input.image);
-        const full = await pic.pixels(512);
+        const full = await plainPixels(pic, 512);
         const { px, x: ox, y: oy } = cropPixels(full, input.region);
         const subject = findSubject(px, { background: input.background ?? 'auto', holes: true });
         const photo = fitForOverlap(subject.mask, 120);
@@ -2001,7 +2001,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
 
       case 'carve_with_image': {
         const pic = pickPicture(ctx, input.image);
-        const full = await pic.pixels(512);
+        const full = await plainPixels(pic, 512);
         const { px } = cropPixels(full, input.region);
         const subject = findSubject(px, { background: input.background ?? 'auto', holes: input.holes !== false });
         const doc = store.doc;
@@ -2207,9 +2207,9 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const pic = pickPicture(ctx, input.image);
         if (pic.camera && (input.view ?? 'auto') === 'auto') return await compareThrough(ctx, input);
         const full = await pic.pixels(512);
-        const { px, x: ox, y: oy } = cropPixels(full, input.region);
+        const { x: ox, y: oy } = cropPixels(full, input.region);
         // openings through the subject count: a missing hole is a difference
-        const subject = findSubject(px, { background: input.background ?? 'auto', holes: true });
+        const subject = findSubject(cropPixels(await plainPixels(pic, 512), input.region).px, { background: input.background ?? 'auto', holes: true });
         const doc = store.doc;
         const ids: string[] = (input.focus_ids as string[] | undefined) ?? doc.order.filter((id) => {
           const n = doc.nodes[id];

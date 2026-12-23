@@ -4,7 +4,8 @@
  * the plan; this module only speaks to it (worker/src/gallery.ts).
  */
 import { SERVER, accountRequest } from './account';
-import { isDoc, pack, unpack } from './designs';
+import { docFrom, docText } from './core/doc-text';
+import { pack, unpack } from './designs';
 import type { Doc } from './core/types';
 
 export interface Listing {
@@ -50,7 +51,7 @@ export interface NewListing { designId: string; title: string; description: stri
 export async function publishDesign(p: NewListing): Promise<{ design: Listing; updated: boolean }> {
   return accountRequest('POST', '/gallery', {
     designId: p.designId, title: p.title, description: p.description, author: p.author,
-    bodies: p.doc.order.length, data: await pack(JSON.stringify(p.doc)), thumb: p.thumb,
+    bodies: p.doc.order.length, data: await pack(docText(p.doc)), thumb: p.thumb,
   });
 }
 
@@ -69,7 +70,7 @@ export function reportListing(id: string, reason: string): Promise<unknown> {
 /** A published design, unpacked; counted as a download. Throws if it is not a design. */
 export async function fetchPublished(id: string): Promise<{ title: string; doc: Doc }> {
   const r = await accountRequest<{ title: string; data: string }>('GET', `/gallery/${encodeURIComponent(id)}/design`);
-  const doc = JSON.parse(await unpack(r.data));
-  if (!isDoc(doc)) throw new Error('not a design');
+  const doc = docFrom(await unpack(r.data));
+  if (!doc) throw new Error('not a design');
   return { title: r.title, doc };
 }

@@ -5,6 +5,7 @@
  */
 import type { App } from '../app';
 import { ACCOUNTS, AccountError, account, hasPro } from '../account';
+import { docFile } from '../core/doc-text';
 import { download } from '../core/export';
 import type { Doc } from '../core/types';
 import {
@@ -22,8 +23,7 @@ const safeName = (s: string) => s.replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0,
 
 /** Downloads a design as a .kerf file, as File, Save to file does. */
 function downloadDoc(doc: Doc) {
-  const json = JSON.stringify({ format: 'kerf', version: 1, doc }, null, 1);
-  download(new Blob([json], { type: 'application/json' }), `${safeName(doc.name)}.kerf`);
+  download(new Blob([docFile(doc)], { type: 'application/json' }), `${safeName(doc.name)}.kerf`);
 }
 
 /** A 4:3 picture of the design for its listing, as a JPEG data URL. */

@@ -12,7 +12,7 @@ import { asBuilt, buildProgram, makePart, resolvePart, resolveVars, withoutInlay
 import type { Doc, ModelProgram, PartSpec, Vec2, Vec3 } from '../core/types';
 import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
-import { madePicture, type PictureRef } from './picture';
+import { madePicture, plainPixels, type PictureRef } from './picture';
 import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
 import { cropRound, drawPanels, type Path, type Rect, type Tag } from './sheet';
 import { cleanFitted, fitShapes, type ShapeFit } from './shapefit';
@@ -113,7 +113,7 @@ export async function subjectOf(pic: PictureRef, input: Look, side = 512): Promi
   if (!cache) foundCache.set(pic, (cache = new Map()));
   const known = cache.get(key);
   if (known) return known;
-  const raw = await pic.pixels(side);
+  const raw = await plainPixels(pic, side);
   if (look.ring && !input.region && !input.background) {
     const k = raw.width / pic.width, mask = fillRing(look.ring.map(([x, y]) => [x * k, y * k] as Vec2), raw.width, raw.height);
     const xs = look.ring.map((q) => q[0]), ys = look.ring.map((q) => q[1]);

@@ -5,6 +5,7 @@ import {
   addPart, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
+import { docFile, docFromFile } from './core/doc-text';
 import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
@@ -1633,7 +1634,7 @@ export class App {
   }
 
   async save() {
-    const json = JSON.stringify({ format: 'kerf', version: 1, doc: this.store.doc }, null, 1);
+    const json = docFile(this.store.doc);
     if (__ARTIFACT__) {
       // .kerf is not among the file types Claude lets a page save; the file is the same JSON.
       if (await saveToViewer(`${fileBase(this.store.doc)}.kerf.json`, json)) toast('Design saved.');
@@ -1650,10 +1651,9 @@ export class App {
       const file = input.files?.[0];
       if (!file) return;
       try {
-        const data = JSON.parse(await file.text());
-        const doc = data?.format === 'kerf' ? data.doc : data;
-        if (!doc || doc.version !== 1 || typeof doc.nodes !== 'object' || !Array.isArray(doc.order)) throw new Error('bad');
-        await this.newDesign(doc as Doc, { quiet: true });
+        const doc = docFromFile(await file.text());
+        if (!doc) throw new Error('bad');
+        await this.newDesign(doc, { quiet: true });
         toast(`Opened ${doc.name}. It is now in My designs.`);
       } catch {
         toast('That file is not a Kerf design.', 'error');

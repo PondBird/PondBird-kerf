@@ -8,6 +8,7 @@
  * can read them.
  */
 import type { Doc } from './core/types';
+import { docFrom, docText } from './core/doc-text';
 import { storage } from './storage';
 
 export interface DesignMeta {
@@ -36,11 +37,6 @@ export interface DesignStore {
 export function newDesignId(): string {
   const r = Math.random().toString(36).slice(2, 8);
   return `d${Date.now().toString(36)}${r}`;
-}
-
-export function isDoc(doc: unknown): doc is Doc {
-  const d = doc as Doc | null;
-  return !!d && d.version === 1 && typeof d.nodes === 'object' && !!d.nodes && Array.isArray(d.order);
 }
 
 export const metaOf = (id: string, doc: Doc, updated = Date.now()): DesignMeta => ({ id, name: doc.name, updated, bodies: doc.order.length });
@@ -77,8 +73,8 @@ export class BrowserDesigns implements DesignStore {
     const old = storage.get(OLD_AUTOSAVE);
     if (!old) return;
     try {
-      const doc = JSON.parse(old);
-      if (isDoc(doc) && doc.order.length) {
+      const doc = docFrom(old);
+      if (doc?.order.length) {
         const id = newDesignId();
         if (storage.set(this.key(id), old)) {
           this.writeIndex([metaOf(id, doc), ...this.readIndex()]);
@@ -121,12 +117,7 @@ export class BrowserDesigns implements DesignStore {
 
   /** Synchronous, so the page opens straight onto the last design. */
   loadNow(id: string): Doc | null {
-    try {
-      const doc = JSON.parse(storage.get(this.key(id)) ?? 'null');
-      return isDoc(doc) ? doc : null;
-    } catch {
-      return null;
-    }
+    return docFrom(storage.get(this.key(id)) ?? 'null');
   }
 
   async list() {
@@ -139,7 +130,7 @@ export class BrowserDesigns implements DesignStore {
 
   /** Synchronous, so it can run while the page is closing. `updated` is when it changed: now, or a copy's own time. */
   saveNow(id: string, doc: Doc, updated = Date.now()) {
-    this.saveRaw(metaOf(id, doc, updated), JSON.stringify(doc));
+    this.saveRaw(metaOf(id, doc, updated), docText(doc));
   }
 
   saveRaw(meta: DesignMeta, json: string) {
@@ -256,8 +247,7 @@ export class ClaudeDesigns implements DesignStore {
     const v = snap.exists ? snap.data() : undefined;
     if (!v || typeof v.doc !== 'string') return null;
     try {
-      const doc = JSON.parse(await unpack(v.doc));
-      return isDoc(doc) ? doc : null;
+      return docFrom(await unpack(v.doc));
     } catch {
       return null;
     }
@@ -268,7 +258,7 @@ export class ClaudeDesigns implements DesignStore {
     const before = this.writing.get(id);
     const run = (async () => {
       if (before) await before.catch(() => undefined);
-      const body = await pack(JSON.stringify(doc));
+      const body = await pack(docText(doc));
       if (body.length > MAX_BYTES) throw new Error('This design is too large to save to your Claude account. Use File, Save to file to keep a copy.');
       const meta = metaOf(id, doc);
       this.mine.set(id, meta.updated);

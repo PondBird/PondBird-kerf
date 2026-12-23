@@ -7,7 +7,8 @@
  */
 import type { Doc } from './core/types';
 import { AccountError, accountRequest } from './account';
-import { BrowserDesigns, isDoc, metaOf, pack, unpack, type DesignMeta, type DesignStore } from './designs';
+import { docFrom } from './core/doc-text';
+import { BrowserDesigns, metaOf, pack, unpack, type DesignMeta, type DesignStore } from './designs';
 import { storage } from './storage';
 
 export interface RemoteMeta extends DesignMeta {
@@ -161,8 +162,8 @@ export class AccountDesigns implements DesignStore {
         const got = await this.remote.get(id);
         if (got) {
           const json = await unpack(got.data);
-          const doc = JSON.parse(json);
-          if (isDoc(doc)) {
+          const doc = docFrom(json);
+          if (doc) {
             try {
               this.local.saveRaw(metaOf(id, doc, got.updated), json);
             } catch {

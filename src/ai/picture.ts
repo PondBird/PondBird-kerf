@@ -5,7 +5,7 @@
  */
 import type { Vec2, Vec3 } from '../core/types';
 import type { ChatImage } from './types';
-import { shrinkPixels, type Pixels } from './vision';
+import { shrinkPixels, withoutChecker, type Pixels } from './vision';
 import type { PhotoCamera } from './camera';
 
 /** An attached picture the image tools can read. */
@@ -15,6 +15,8 @@ export interface PictureRef {
   height: number;
   /** The picture's pixels, scaled to at most `maxSide` on the longer side (from the finest copy kept). */
   pixels(maxSide: number): Promise<Pixels>;
+  /** The same for telling the subject from what is behind it: a drawn checkerboard is painted over in one plain colour. */
+  plain?(maxSide: number): Promise<Pixels>;
   /** The camera it was taken with, once match_camera has found it. */
   camera?: PhotoCamera;
   /** The direction the assistant judged it to be taken from: weighed against how well rough shapes fit. */
@@ -39,6 +41,7 @@ export function pictureRef(img: ChatImage): PictureRef {
   const known = refs.get(img);
   if (known) return known;
   const cache = new Map<number, Promise<Pixels>>();
+  let clean: Promise<Pixels | null> | null = null;
   const ref: PictureRef = {
     name: img.name,
     width: img.width,
@@ -60,10 +63,20 @@ export function pictureRef(img: ChatImage): PictureRef {
       }
       return p;
     },
+    async plain(maxSide) {
+      clean ??= ref.pixels(1600).then(withoutChecker).catch(() => null);
+      const px = await clean;
+      if (!px) return ref.pixels(maxSide);
+      const { width: w, height: h } = await ref.pixels(maxSide);
+      return w >= px.width ? (w === px.width ? px : ref.pixels(maxSide)) : shrinkPixels(px, w, h);
+    },
   };
   refs.set(img, ref);
   return ref;
 }
+
+/** A picture's pixels for finding its subject: without a drawn checkerboard behind it. */
+export const plainPixels = (pic: PictureRef, maxSide: number): Promise<Pixels> => (pic.plain ? pic.plain(maxSide) : pic.pixels(maxSide));
 
 /** A picture made in the page (a face straightened, a part cut out), for the picture tools. */
 export function madePicture(name: string, px: Pixels, extra: Partial<PictureRef> = {}): PictureRef {

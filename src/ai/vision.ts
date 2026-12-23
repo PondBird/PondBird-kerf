@@ -418,6 +418,84 @@ function refineBackground(px: Pixels, bg: Uint8Array, at: Float32Array) {
   }
 }
 
+/**
+ * A picture on a drawn checkerboard ("transparent" in a preview or a stock
+ * picture) with everything behind its subject painted one plain colour, far from
+ * the subject's own; null for any other picture. Made at full size, because the
+ * squares blur into the subject's edge once the picture is made smaller.
+ */
+export function withoutChecker(px: Pixels): Pixels | null {
+  if (!detectChecker(px)) return null;
+  let s: Subject;
+  try { s = findSubject(px); } catch { return null; }
+  const { width: w, height: h } = px, n = w * h, keep = new Uint8Array(s.mask.data);
+  for (const p of s.pieces) for (let i = 0; i < n; i++) if (p.data[i]) keep[i] = 1;
+  // the plain colour that the fewest of the subject's pixels come near
+  const plain = [[70, 110, 200], [200, 70, 170], [60, 170, 170], [235, 130, 60], [90, 180, 80]];
+  const every = Math.max(1, Math.floor(n / 40000)), close = plain.map(() => 0);
+  for (let i = 0; i < n; i += every) {
+    if (!keep[i]) continue;
+    plain.forEach((c, k) => { if (Math.hypot(px.data[4 * i] - c[0], px.data[4 * i + 1] - c[1], px.data[4 * i + 2] - c[2]) < 90) close[k]++; });
+  }
+  const c = plain[close.indexOf(Math.min(...close))], data = new Uint8ClampedArray(px.data);
+  for (let i = 0; i < n; i++) if (!keep[i]) data.set([c[0], c[1], c[2], 255], 4 * i);
+  return { data, width: w, height: h };
+}
+
+/**
+ * Takes a soft shadow on the ground out of the subject: a flat streak at the
+ * subject's foot that reaches out past it and fades, without an edge, into the
+ * background. Solid parts end at an edge, so they stay. `grain` is how much the
+ * background itself steps from pixel to pixel.
+ */
+function dropGroundShadow(m: Uint8Array, dist: Float32Array, step: (i: number, j: number) => number, w: number, h: number, near: number, grain: number) {
+  const all = regions(m, w, h, 1);
+  if (!all.sizes.length) return;
+  const main = all.sizes.indexOf(Math.max(...all.sizes));
+  let y0 = h, y1 = 0, x0 = w, x1 = 0;
+  for (let i = 0; i < m.length; i++) if (all.label[i] === main) { const x = i % w, y = (i / w) | 0; y0 = Math.min(y0, y); y1 = Math.max(y1, y + 1); x0 = Math.min(x0, x); x1 = Math.max(x1, x + 1); }
+  const H = y1 - y0, top = Math.round(y1 - 0.25 * H), soft = 7 + 1.5 * grain;
+  if (H < 20) return;
+  // even stretches of the foot of the subject, each from where it fades into the background inward
+  const smooth = (i: number) => {
+    const x = i % w, y = (i / w) | 0;
+    return (x < 1 || step(i, i - 1) <= soft) && (x > w - 2 || step(i, i + 1) <= soft) && (y < 1 || step(i, i - w) <= 2 * soft) && (y > h - 2 || step(i, i + w) <= 2 * soft);
+  };
+  const seen = new Uint8Array(m.length);
+  for (let y = top; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const s0 = y * w + x;
+    if (!m[s0] || seen[s0] || dist[s0] > 2 * near || !smooth(s0)) continue;
+    if (!((x > 0 && !m[s0 - 1]) || (x < w - 1 && !m[s0 + 1]) || (y > 0 && !m[s0 - w]) || (y < h - 1 && !m[s0 + w]))) continue;
+    const cells = [s0];
+    seen[s0] = 1;
+    for (let k = 0; k < cells.length; k++) {
+      const i = cells[k], cx = i % w;
+      for (const j of [i - w, i + w, cx > 0 ? i - 1 : -1, cx < w - 1 ? i + 1 : -1]) {
+        if (j < top * w || j >= m.length || seen[j] || !m[j] || !smooth(j)) continue;
+        seen[j] = 1;
+        cells.push(j);
+      }
+    }
+    let a0 = w, a1 = 0, b0 = h, b1 = 0;
+    for (const i of cells) { const cx = i % w, cy = (i / w) | 0; a0 = Math.min(a0, cx); a1 = Math.max(a1, cx + 1); b0 = Math.min(b0, cy); b1 = Math.max(b1, cy + 1); }
+    const wide = a1 - a0, tall = b1 - b0;
+    if (wide < 0.1 * (x1 - x0) || tall > 0.4 * wide || b1 < y1 - 0.12 * H) continue;
+    // its tip, away from the subject's middle, is hardly there; toward the subject it deepens
+    const left = (a0 + a1) / 2 < (x0 + x1) / 2, bins = [0, 0, 0, 0], got = [0, 0, 0, 0];
+    for (const i of cells) { const u = ((i % w) - a0) / wide, b = Math.min(2, Math.floor(3 * (left ? u : 1 - u))); bins[b] += dist[i]; got[b]++; if ((left ? u : 1 - u) < 0.12) { bins[3] += dist[i]; got[3]++; } }
+    const deep = bins.map((v, b) => v / Math.max(1, got[b]));
+    if (deep[3] > 2 * near || deep[1] < deep[0] || deep[2] < 1.3 * deep[0]) continue;
+    // nothing of the subject stands on it at its far end
+    let over = 0, cols = 0;
+    for (let cx = left ? a0 : a1 - 1, n2 = 0; n2 < 0.6 * wide; n2++, cx += left ? 1 : -1) { cols++; for (let cy = y0; cy < b0 - 2; cy++) if (m[cy * w + cx] && all.label[cy * w + cx] === main) { over++; break; } }
+    if (over > 0.7 * cols && a0 > x0 + 2 && a1 < x1 - 2) continue;
+    for (const i of cells) m[i] = 0;
+    // its rims and its dark end too: the whole streak, up to where the subject rises out of it
+    const pad = Math.max(2, Math.round(0.02 * H)), r0 = Math.max(1, b0 - pad), r1 = Math.min(h, b1 + pad);
+    for (let cx = left ? a0 : a1 - 1; cx >= 0 && cx < w && m[(r0 - 1) * w + cx] === 0; cx += left ? 1 : -1) for (let cy = r0; cy < r1; cy++) m[cy * w + cx] = 0;
+  }
+}
+
 export function findSubject(px: Pixels, opts: { background?: Background; holes?: boolean } = {}): Subject {
   const { width: w, height: h, data } = px;
   const mode = opts.background ?? 'auto';
@@ -431,13 +509,23 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   // colour steps with the squares taken out, so the squares' sides are not edges
   const checker = mode === 'auto' ? detectChecker(px) : null;
   const res = checker ? new Float32Array(3 * n) : null;
+  // each pixel's share of the background's own colour (a shadow darkens both squares alike)
+  const share = checker ? new Float32Array(3 * n) : null, online = checker ? new Uint8Array(n) : null;
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     const r = data[j], g = data[j + 1], b = data[j + 2];
     if (checker && res) {
-      let best = Infinity, e = checker.colours[0];
-      for (const c of checker.expected(i % w, (i / w) | 0)) { const dd = Math.hypot(r - c[0], g - c[1], b - c[2]); if (dd < best) { best = dd; e = c; } }
+      const may = checker.expected(i % w, (i / w) | 0);
+      let e = may[0];
+      if (may.length > 1) {
+        // on the line between two squares: any blend of the two
+        const [p, q] = may, v = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        const t = Math.max(0, Math.min(1, ((r - p[0]) * v[0] + (g - p[1]) * v[1] + (b - p[2]) * v[2]) / (v[0] ** 2 + v[1] ** 2 + v[2] ** 2 || 1)));
+        e = [p[0] + t * v[0], p[1] + t * v[1], p[2] + t * v[2]];
+      }
       res[3 * i] = r - e[0]; res[3 * i + 1] = g - e[1]; res[3 * i + 2] = b - e[2];
-      dist[i] = best;
+      dist[i] = Math.hypot(res[3 * i], res[3 * i + 1], res[3 * i + 2]);
+      share![3 * i] = (247 * r) / Math.max(1, e[0]); share![3 * i + 1] = (247 * g) / Math.max(1, e[1]); share![3 * i + 2] = (247 * b) / Math.max(1, e[2]);
+      if (may.length > 1) online![i] = 1;
     } else if (mode === 'auto') {
       let best = Infinity;
       for (const c of palette) best = Math.min(best, Math.hypot(r - c[0], g - c[1], b - c[2]));
@@ -554,9 +642,30 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
     if (dist[i] < 0.5 * inner) drop.push(i);
   }
   for (const i of drop) m[i] = 0;
+  if (mode === 'auto') {
+    if (share && online) {
+      // on the lines between squares the share is unsure: taken from beside them
+      const from = share.slice();
+      for (let i = 0; i < n; i++) {
+        if (!online[i]) continue;
+        const x = i % w, y = (i / w) | 0, sum = [0, 0, 0];
+        let k = 0;
+        for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+          const xx = x + dx, yy = y + dy, j = yy * w + xx;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h || online[j]) continue;
+          for (let c = 0; c < 3; c++) sum[c] += from[3 * j + c];
+          k++;
+        }
+        if (k) for (let c = 0; c < 3; c++) share[3 * i + c] = sum[c] / k;
+      }
+    }
+    dropGroundShadow(m, dist, share ? (i, j) => Math.hypot(share[3 * i] - share[3 * j], share[3 * i + 1] - share[3 * j + 1], share[3 * i + 2] - share[3 * j + 2]) : step, w, h, near, Math.min(6, q(edgeStep, 0.5)));
+  }
   // close pinholes and the narrow inlets a highlight lets the background into;
   // thin parts stay (a strut a pixel or two wide is still there)
-  const rc = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 200)));
+  // (on squares taken out exactly, or one strong colour, no highlight looks like the background: the gaps are real)
+  const strong = palette.every((c) => Math.max(...c) - Math.min(...c) > 60 && Math.hypot(c[0] - palette[0][0], c[1] - palette[0][1], c[2] - palette[0][2]) < 4);
+  const rc = checker || strong ? 1 : Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 200)));
   const closed = morph(morph(m, w, h, rc, true), w, h, rc, false);
   // but a gap between thin parts (legs, spokes, struts) stays open: background
   // that meets the subject at a sharp edge, where a highlight fades in
