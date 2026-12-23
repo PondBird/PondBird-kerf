@@ -26,7 +26,8 @@ export type ShapeType =
   | 'belt'
   | 'pipe'
   | 'loft'
-  | 'profile_sweep';
+  | 'profile_sweep'
+  | 'sculpt';
 
 /**
  * Shapes that can be added directly. A sweep (a cable) is made by Route, along the path it
@@ -34,7 +35,7 @@ export type ShapeType =
  */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
-  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep',
+  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep', 'sculpt',
 ];
 
 /** A pipe's ends: open, sealed flat, or domed. */
@@ -78,6 +79,41 @@ export type HoleHead = 'none' | 'counterbore' | 'countersink';
 export interface EdgeCut { kind: 'bevel' | 'round'; size: number; depth?: number }
 /** An extrusion's edges cut by which way they face in its outline (+y is up). */
 export type EdgeCuts = Partial<Record<'up' | 'down' | 'left' | 'right', EdgeCut>>;
+
+/**
+ * One form of a sculpted body. Forms melt into those before them; a cut takes its form away, keep leaves only what is inside it.
+ * - ball: an egg of `size` (x, y, z). box, cylinder: `size`, edges rounded by `round`, the top `taper` times as wide as the bottom.
+ * - torus: `size` is the ring's outside x and y, and its thickness.
+ * - limb: a round rod along `path` [x, y, z, thickness], thickening and thinning as it goes (arms, tails, necks, horns).
+ * - outline: `rings` seen from the front ([x, z]; a ring inside another is an opening), `depth` front to back; `puff` 0 flat to 1 fully round, or `round` edges.
+ * - views: a body with the outline `front` ([x, z]) from the front, and `side` ([y, z]) from the right and `top` ([x, y]) from above when known,
+ *   its sections oval (`squareness` 0) to nearly square (1).
+ */
+export interface SculptItem {
+  kind: 'ball' | 'box' | 'cylinder' | 'torus' | 'limb' | 'outline' | 'views';
+  op?: 'add' | 'cut' | 'keep';
+  at?: Vec3;
+  /** Degrees about X, Y, Z. */
+  turn?: Vec3;
+  /** Scaled about `at`, along its own axes. */
+  stretch?: Vec3;
+  size?: Vec3;
+  round?: number;
+  taper?: number;
+  path?: number[][];
+  rings?: Vec2[][];
+  depth?: number;
+  puff?: number;
+  front?: Vec2[][];
+  side?: Vec2[][];
+  top?: Vec2[][];
+  squareness?: number;
+  /** How far it melts into the rest, mm. Unset: the body's blend. */
+  blend?: number;
+  /** A copy mirrored across the plane through the body's origin square to this axis. */
+  mirror?: 'x' | 'y' | 'z';
+}
+export const SCULPT_KINDS: SculptItem['kind'][] = ['ball', 'box', 'cylinder', 'torus', 'limb', 'outline', 'views'];
 
 /** Every shape parameter the app understands. Which ones apply depends on the shape. */
 export interface ShapeParams {
@@ -139,6 +175,12 @@ export interface ShapeParams {
   profiles?: LoftProfile[];
   /** Loft: a smooth surface through the sections (else straight between them). Revolve: a smooth curve through the profile's points. */
   smooth?: boolean;
+  /** Sculpt: the forms melted together. */
+  items?: SculptItem[];
+  /** Sculpt: how far forms melt into each other, mm. */
+  blend?: number;
+  /** Sculpt: the size of its grid, mm (0: a ninetieth of its length). Finer shows smaller things and takes longer. */
+  detail?: number;
 }
 
 export type CombineOp = 'union' | 'subtract' | 'intersect';
@@ -266,6 +308,8 @@ export interface CombineNode extends NodeBase {
   op: CombineOp;
   /** children[0] is the target body; the rest are tool bodies. */
   children: string[];
+  /** Leaves out the specks and slivers a cut along a surface leaves beside its main pieces. */
+  tidy?: boolean;
 }
 
 export interface PatternNode extends NodeBase {
@@ -308,6 +352,34 @@ export interface Doc {
   sim?: SimSetup;
   run?: RunSettings;
   physics?: PhysicsSettings;
+  /** Models the assistant wrote as named sizes and parts (see core/program), by name. */
+  models?: Record<string, ModelProgram>;
+  /** Outlines taken from pictures, by name, for those models: in mm, [across, up]. */
+  outlines?: Record<string, SavedOutline>;
+}
+
+/** The camera a picture was taken with, as far as projecting through it needs. */
+export interface SeenFrom {
+  /** The picture's number in the conversation. */
+  picture: number;
+  /** The outline and its openings in that picture's pixels. */
+  rings: Vec2[][];
+  right: Vec3; up: Vec3; toward: Vec3; centre: Vec3;
+  u: number; v: number; s: number; k: number; cx: number; cy: number;
+}
+
+/** An outline with its openings, in mm, and how the picture it came from sees it. */
+export interface SavedOutline { points: Vec2[]; holes: Vec2[][]; seen?: SeenFrom }
+
+/** One part of a model program: plain JSON, where any number may be an expression in the named sizes. */
+export type PartSpec = Record<string, unknown>;
+
+/** A model as named sizes and parts, so it can be rebuilt with a size changed. */
+export interface ModelProgram {
+  vars: Record<string, number | string>;
+  parts: PartSpec[];
+  /** By the part's ref: the bodies it made, what it was made from, and how they were left. */
+  made: Record<string, { ids: string[]; key: string; left: string }>;
 }
 
 /** How one body behaves in Physics mode. */

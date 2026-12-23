@@ -25,6 +25,7 @@ export const ICONS = {
   gear: '<path d="M12 2.8l1.4 2.6 2.9-.6.6 2.9 2.6 1.4-1.4 2.6 1.4 2.6-2.6 1.4-.6 2.9-2.9-.6L12 21.2l-1.4-2.6-2.9.6-.6-2.9L4.5 15l1.4-2.6L4.5 9.7l2.6-1.4.6-2.9 2.9.6z"/><circle cx="12" cy="12" r="2.6"/>',
   extrude: '<path d="M4 18h6v-8h10V6H4z"/><path d="M4 18l3-3M10 18l3-3M20 6l-3 3M4 6"/>',
   pipe: '<path d="M3 17h5a4 4 0 0 0 4-4v-2a4 4 0 0 1 4-4h5"/><path d="M3 21h5a8 8 0 0 0 8-8v-2h5" opacity=".55"/><path d="M3 17v4M21 7v4"/>',
+  sculpt: '<path d="M4 17c-1.5-4 1-7.5 4.5-7.5C10 5 14.5 3 17.5 5.5s2.5 6.5 1 8.5c2 4-1.5 6-4.5 5.5-3.5 1.5-8.5 1-10-2.5z"/><path d="M9 10c1.5.5 3 1.5 3.5 3"/>',
   loft: '<rect x="4" y="16" width="16" height="4.5" rx="1"/><ellipse cx="12" cy="5" rx="4.5" ry="1.8"/><path d="M4 16l3.5-11M20 16l-3.5-11"/>',
   profile_sweep: '<path d="M4 19c5 0 5-8 10-8s4-5 7-5"/><rect x="2" y="16.5" width="4.5" height="5" rx=".6"/><path d="M5 15c5-1 5-8 10-8" opacity=".5"/>',
   belt: '<circle cx="6.5" cy="12" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><path d="M6.5 7h11a5 5 0 0 1 0 10h-11a5 5 0 0 1 0-10z"/>',

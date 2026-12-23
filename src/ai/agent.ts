@@ -4,7 +4,7 @@ import { SYSTEM_PROMPT } from './prompt';
 import { executeTool, modelState, toolDefinitions, type ToolContext } from './tools';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type Effort } from './types';
 import { imageNote } from './images';
-import { pictureRef } from './picture';
+import { pictureRef, type PictureRef } from './picture';
 import { PictureCheck } from './picture-check';
 
 export { AssistantError, type AgentEvents, type Effort };
@@ -25,7 +25,7 @@ export const MODELS = [
 
 type Msg = Anthropic.Beta.BetaMessageParam;
 
-const MAX_STEPS = 40;
+const MAX_STEPS = 60;
 
 /**
  * Runs the conversation with Claude. The tools act directly on the design in the
@@ -40,8 +40,8 @@ export class DesignAssistant implements AssistantBackend {
 
   constructor(private ctx: ToolContext, private settings: () => AISettings, private clientFactory?: (key: string) => Anthropic) {}
 
-  /** Pictures attached in this conversation, for the image tools. */
-  private pictures: ChatImage[] = [];
+  /** Pictures of this conversation, attached or made from one, by number, for the image tools. */
+  private pictures: PictureRef[] = [];
 
   reset() {
     this.messages = [];
@@ -111,7 +111,7 @@ export class DesignAssistant implements AssistantBackend {
     const shared = this.shared();
     const { store, engine } = this.ctx;
     const note = imageNote(images, this.pictures.length + 1);
-    this.pictures.push(...images);
+    this.pictures.push(...images.map(pictureRef));
     this.messages.push({
       role: 'user',
       content: [
@@ -180,7 +180,7 @@ export class DesignAssistant implements AssistantBackend {
 
         const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
         if (toolUses.length === 0) {
-          const remind = message.stop_reason === 'end_turn' && !signal.aborted ? check.reminder(store.doc, hasBodies(), false) : null;
+          const remind = message.stop_reason === 'end_turn' && !signal.aborted ? check.reminder(store.doc, hasBodies()) : null;
           if (!remind) return;
           events.onText('\n\n');
           this.messages.push({ role: 'user', content: [{ type: 'text', text: remind }] });
@@ -206,7 +206,7 @@ export class DesignAssistant implements AssistantBackend {
             results.push({ type: 'tool_result', tool_use_id: t.id, content: 'Not run: the user pressed Stop.', is_error: true });
             continue;
           }
-          const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures.map(pictureRef) }, t.name, t.input, signal);
+          const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures, addPicture: (p) => this.pictures.push(p) }, t.name, t.input, signal);
           events.onToolDone(t.id, t.name, outcome);
           check.ran(t.name, t.input, outcome, store.doc);
           results.push({ type: 'tool_result', tool_use_id: t.id, content: outcome.content, ...(outcome.isError ? { is_error: true } : {}) });

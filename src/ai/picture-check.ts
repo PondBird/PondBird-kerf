@@ -27,6 +27,12 @@ export function outcomeData(outcome: ToolOutcome): Record<string, unknown> | nul
   }
 }
 
+/** Commands that read a picture: a reply using one works from it. */
+const READS_PICTURE = new Set(['trace_image', 'match_camera', 'outline_in_picture', 'measure_in_picture', 'refine_to_image', 'compare_with_image', 'carve_with_image', 'fit_to_image']);
+/** How often a reply is sent back to look again, and how much better it must get each time to go on. */
+const MOST_REMINDERS = 4;
+const LEAST_GAIN = 0.4;
+
 export class PictureCheck {
   /** This reply works from a picture: one is attached, or a picture tool ran. */
   active = false;
@@ -34,7 +40,10 @@ export class PictureCheck {
   private docAtStart: unknown;
   rounds = 0;
   last: LastCompare | null = null;
-  private told = { unchecked: false, failed: false };
+  private reminders = 0;
+  private overlapThen = -1;
+  /** The design as it was when last told to compare: told again only after it changes. */
+  private toldAt: unknown = undefined;
 
   constructor(doc: unknown, hasPictures: boolean) {
     this.docAtStart = doc;
@@ -43,17 +52,17 @@ export class PictureCheck {
 
   /** After each tool runs, with the design as it is now. */
   ran(name: string, input: unknown, outcome: ToolOutcome, doc: unknown) {
-    if (name === 'trace_image') this.active = true;
+    if (READS_PICTURE.has(name)) this.active = true;
     if (name !== 'compare_with_image' || outcome.isError) return;
-    this.active = true;
     const d = outcomeData(outcome);
     if (!d) return;
     this.rounds++;
     this.docAtCompare = doc;
+    const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
     this.last = {
       pass: d.pass === true,
       overlap: typeof d.overlap_percent === 'number' ? d.overlap_percent : 0,
-      differences: Array.isArray(d.differences) ? d.differences.map(String) : [],
+      differences: [...list(d.differences), ...list(d.inside)],
       input: input && typeof input === 'object' ? { ...(input as Record<string, unknown>) } : {},
     };
   }
@@ -63,24 +72,27 @@ export class PictureCheck {
     return this.active && designHasBodies && doc !== this.docAtStart && doc !== this.docAtCompare;
   }
 
-  /** The last comparison failed, nothing changed after it, and there is room for another round. */
+  /** The last comparison failed, nothing changed after it, and going on is worth it: the last round made it better. */
   failedEarly(doc: unknown): boolean {
-    return this.active && !!this.last && !this.last.pass && doc === this.docAtCompare && this.rounds < 2;
+    return this.active && !!this.last && !this.last.pass && doc === this.docAtCompare && this.reminders < MOST_REMINDERS && this.last.overlap >= this.overlapThen + LEAST_GAIN;
   }
 
-  /**
-   * What to tell the assistant before it may finish, or null to let it. Each
-   * reminder is sent once a reply at most, so it cannot loop.
-   */
-  reminder(doc: unknown, designHasBodies: boolean, sample: boolean): string | null {
-    const tool = sample ? 'a compare_with_image step' : 'compare_with_image';
-    if (!this.told.unchecked && this.unchecked(doc, designHasBodies)) {
-      this.told.unchecked = true;
-      return `[Kerf check] You built or changed the design from a picture but have not compared it since. Before you finish, run ${tool} (view auto, or the view that matches the picture) and fix the numbered differences until it passes, then reply.`;
+  /** Notes that the assistant is being sent back once more. */
+  sentBack() {
+    this.reminders++;
+    if (this.last) this.overlapThen = Math.max(this.overlapThen, this.last.overlap);
+  }
+
+  /** What to tell the assistant before it may finish, or null to let it. */
+  reminder(doc: unknown, designHasBodies: boolean): string | null {
+    if (this.reminders < MOST_REMINDERS && doc !== this.toldAt && this.unchecked(doc, designHasBodies)) {
+      this.toldAt = doc;
+      this.sentBack();
+      return '[Kerf check] You built or changed the design from a picture but have not compared it since. Before you finish, run compare_with_image for each picture it is built from, look at the result, fix what differs, then reply.';
     }
-    if (!this.told.failed && this.failedEarly(doc)) {
-      this.told.failed = true;
-      return `[Kerf check] The last comparison did not pass (${this.last!.overlap}% overlap). Fix the numbered differences, largest first, and compare again; if one cannot be fixed (perspective in the photo, a hidden side), say so in your reply.`;
+    if (this.failedEarly(doc)) {
+      this.sentBack();
+      return `[Kerf check] The last comparison did not pass (${this.last!.overlap}% overlap). Look at the picture and the design side by side: fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), add what the picture shows and the design lacks, tune sizes with refine_to_image, and compare again. If what is left cannot be fixed (perspective, a hidden side), say so in your reply.`;
     }
     return null;
   }

@@ -1,0 +1,133 @@
+/**
+ * What the assistant's tools share: the context they run in, how they answer,
+ * and small helpers for numbers, pictures and meshes.
+ */
+import { z } from 'zod';
+import type Anthropic from '@anthropic-ai/sdk';
+import type { Store } from '../core/store';
+import type { GeometryEngine } from '../core/kernel';
+import type { Doc, Vec3 } from '../core/types';
+import type { SimResult } from '../sim/run';
+import type { PrintSettings } from '../core/print/printers';
+import type { PrintItem } from '../core/print/layout';
+import type { PhotoCamera } from './camera';
+import type { PictureRef } from './picture';
+import type { Subject } from './vision';
+
+/** The design as a photo's camera sees it: the part of the picture to show, in its pixels. */
+export interface PhotoShot { camera: PhotoCamera; crop: [number, number, number, number]; width?: number }
+
+export interface ToolContext {
+  store: Store;
+  engine: GeometryEngine;
+  /** A render of the design (a JPEG data URL) from a named view, from a direction [x, y, z] toward the camera, or as a photo's camera sees it. */
+  capture(view: string | Vec3 | PhotoShot, ids?: string[]): string;
+  /** Selects and frames parts so the user can see them. */
+  focus(ids: string[]): void;
+  /** Runs the document's simulation setup and shows the result in the viewport. */
+  simulate(signal?: AbortSignal): Promise<SimResult>;
+  /** Switches the user's view to Run mode, where the motors turn what they drive. */
+  showRun?(): void;
+  /** Switches the user's view to the Simulate tab (real-world physics) and plays it. */
+  showPhysics?(): void;
+  /** Opens the Cost and carbon panel at a batch size. */
+  showCost?(quantity: number): void;
+  /** Opens the 3D print window with these settings and parts. */
+  showPrint?(settings: PrintSettings, items: PrintItem[]): void;
+  /** The print settings the user last chose. */
+  printDefaults?(): Partial<PrintSettings>;
+  /** The pictures attached so far in this conversation, oldest first. */
+  pictures?(): PictureRef[];
+  /** Adds a picture made from one of them (a face straightened), and returns its number. */
+  addPicture?(ref: PictureRef): number;
+  /** Whether tool results may carry images back to Claude (not in the Claude view's steps). */
+  images?: boolean;
+}
+
+type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
+
+export interface ToolOutcome {
+  content: ToolResultContent;
+  isError: boolean;
+  /** One line for the chat transcript. */
+  summary: string;
+  /** Data URL of an image the assistant looked at, for the transcript. */
+  image?: string;
+}
+
+export const num = (d: string) => z.number().describe(d);
+export const vec3 = (d: string) => z.array(z.number()).length(3).describe(d);
+export const vec2 = z.array(z.number()).length(2);
+
+export const r = (v: number, d = 3) => {
+  const x = Number(v.toFixed(d));
+  return Object.is(x, -0) ? 0 : x;
+};
+export const rv = (v: number[]) => v.map((x) => r(x)) as Vec3;
+
+export function worldBox(doc: Doc, engine: GeometryEngine, id: string) {
+  const m = engine.worldSolid(doc, id);
+  if (!m) return null;
+  try {
+    const b = m.boundingBox();
+    return { min: rv(b.min), max: rv(b.max), size: rv([b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]]) };
+  } finally {
+    m.delete();
+  }
+}
+
+export function ok(summary: string, data: unknown, image?: string): ToolOutcome {
+  return { content: JSON.stringify(data), isError: false, summary, image };
+}
+
+export function fail(summary: string, message: string): ToolOutcome {
+  return { content: message, isError: true, summary };
+}
+
+export function meshesOf(engine: GeometryEngine, doc: Doc, ids: string[]) {
+  return ids.flatMap((id) => {
+    const m = engine.worldSolid(doc, id);
+    if (!m) return [];
+    try {
+      const mesh = m.getMesh();
+      const n = mesh.numProp, P = mesh.vertProperties;
+      const positions = new Float32Array((P.length / n) * 3);
+      for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
+      return [{ positions, indices: mesh.triVerts }];
+    } finally {
+      m.delete();
+    }
+  });
+}
+
+export function pickPicture(ctx: ToolContext, index?: number): PictureRef {
+  const list = ctx.pictures?.() ?? [];
+  if (!list.length) throw new Error('No picture has been attached in this conversation. Ask the user to attach one.');
+  const i = index ?? list.length;
+  if (i < 1 || i > list.length) throw new Error(`There ${list.length === 1 ? 'is 1 picture' : `are ${list.length} pictures`} in this conversation; image must be 1 to ${list.length}.`);
+  return list[i - 1];
+}
+
+/** Warnings about how far a trace can be trusted. */
+export function subjectNotes(s: Subject): string[] {
+  const out: string[] = [];
+  if (s.coverage > 0.85) out.push('The subject fills almost the whole picture, so the background may not have been found. Give a region round the subject, or background "light" or "dark".');
+  if (s.touchesEdge) out.push('The subject reaches the edge of the picture (or region), so part of it may be cut off.');
+  if (s.separation < 0.55) out.push('The subject does not stand out clearly from the background: check the trace with show, or give a region or background.');
+  return out;
+}
+export const canDraw = () => typeof document !== 'undefined' && typeof createImageBitmap === 'function';
+
+export function withImage(summary: string, data: unknown, url: string, caption: string): ToolOutcome {
+  return {
+    content: [
+      { type: 'text', text: JSON.stringify(data) },
+      { type: 'text', text: caption },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: url.slice(url.indexOf(',') + 1) } },
+    ],
+    isError: false,
+    summary,
+    image: url,
+  };
+}
+

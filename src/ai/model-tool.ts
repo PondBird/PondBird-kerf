@@ -1,0 +1,97 @@
+/**
+ * build_model: a whole model in one call, written as named sizes and parts
+ * (see core/program). Sending it again with a size or a part changed rebuilds
+ * only what that touches.
+ */
+import { z } from 'zod';
+import { buildProgram, looseBodies } from '../core/program';
+import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
+import type { Doc, ModelProgram, PartSpec } from '../core/types';
+
+export const modelSchemas = {
+  build_model: z.object({
+    model: z.string().describe('A short name for it, such as "chair". The same name again changes that model').optional(),
+    vars: z.record(z.string(), z.union([z.number(), z.string()])).describe('Named sizes in mm, e.g. {"W": 420, "seat_h": 450, "leg": 32, "inner": "W - 2*leg"}').optional(),
+    parts: z.array(z.record(z.string(), z.unknown())).describe('The parts, each an object as described. When changing a model, only the parts that are new or different').optional(),
+    remove: z.array(z.string()).describe('Refs of parts to take out of an existing model').optional(),
+  }),
+};
+
+/** How a part of a model is written: shared by the tool's description and the instructions. */
+export const PART_GUIDE = `Any number may be an expression in the named sizes: "W/2 - t", "20*cos(i*45)" (+ - * / ^, sin cos tan atan2 sqrt abs min max round, degrees). All positions are world coordinates (x right, y back, z up, the front at −y), or the group's own inside a group.
+- Every part: "ref" (its name for later changes), "shape", then the shape's settings, "at" [x,y,z], "turn" [rx,ry,rz], "color" "#rrggbb", "material", "name".
+- box: "size" [x,y,z] centred at "at", or opposite corners "from" and "to"; corner_radius (upright edges), edge_radius, chamfer. Also wedge, pyramid.
+- cylinder, tube (outer_diameter, inner_diameter), cone (bottom_diameter, top_diameter), polygon (sides, diameter), slot, star, hole, gear, torus (major_diameter, minor_diameter): "from" and "to" as the two ends of the axis in any direction (a leg, strut or axle), or "at" with "axis" x, y or z and "span" [from, to] along it. sphere: diameter. ellipsoid: "size" [x,y,z].
+- extrude: "points" (outline), "holes", "plane" front (points are [x, z]), right ([y, z]) or top ([x, y]), "span" [from, to] through its thickness; edge_radius or chamfer softens its faces' edges, corner_radius its corners.
+- revolve: "profile" [[radius, height], ...] from the bottom up at "at", "axis"; smooth; sides for flat sides. A hollow one: draw the wall as a closed outline with "to_axis": false.
+- loft: "sections" [{"z": 0, "kind": "rect", "width": 40, "height": 20, "corner_radius": 5}, {"z": 60, "kind": "ellipse", "width": 30, "height": 18, "offset": [4, 0]}] (circle, ellipse, rect, polygon, points), "axis" or "turn", smooth, wall, open_top.
+- pipe: "path" [[x,y,z], ...], diameter, wall, corners smooth, bend or sharp, ends. sweep: "path" and "section" {"kind": "rect", ...}. text: text, letter_height, height, plane.
+- sculpt, for organic and flowing bodies (animals, figures, handles, cushions, shoes, car bodies, mice): "items" that melt into each other over "blend" mm: {"kind": "ball", "at", "size": [x,y,z]}, {"kind": "limb", "path": [[x,y,z,thickness], ...]} (a tapered, bending arm, leg, tail, neck), box and cylinder {"size", "round", "taper"}, torus {"size": [w,h,thickness]}, {"kind": "outline", "rings": outline as [x,z], "depth", "puff": 0 to 1 (flat sheet to full round body) or "round"}, {"kind": "views", "front": outline [x,z], "side": outline [y,z], "top": outline [x,y]} (a body with those outlines from each side; squareness 0 round to 1 boxy). Each takes "turn", "stretch", "op": "cut" or "keep", its own "blend" (0 for a crisp join), "mirror": "x". "detail" sets the finest size (default 1/90 of the body).
+- inlay, for what lies on another part's surface and follows its curve (a screen, grille, coloured band or panel, window, label, stripe, button plate): "on": the ref of that part (listed before it), "outline": "@name" from outline_in_picture, which lands exactly where that picture shows it, or points with "side" front or back ([x, z]), left or right ([y, z]), top or bottom ([x, y]); "raise": how far it stands out in mm.
+- An outline saved by outline_in_picture or trace_image is "@name", or {"trace": "name", "scale": 1, "move": [a, b], "grow": -2} moved, scaled or grown.
+- "cut": [parts] takes shapes away, "add": [parts] joins them on, "keep": [parts] keeps only what lies inside them; each entry is written like a part, in the same coordinates. "round": 2 or {"size": 2, "which": "top"} and "bevel" work on the finished part's edges.
+- "mirror": "x" (or ["x","y"]) adds the mirrored copy across x = 0 (or "mirror_at"). "repeat": 6 makes copies with i = 0 to 5 in its expressions, {"i": 4, "j": 3} a grid, {"x": [0, 30, 75]} given values; "as_one": true joins them into one body.
+- A group: {"ref": "wheel", "parts": [...], "at": [...], "turn": [...], "repeat", "mirror"} places several parts together, each keeping its colour.`;
+
+export const MODEL_DESCRIPTION = `Builds a whole model in one call from named sizes and a list of parts, each its own body with its colour. The best way to make anything with more than two or three parts, and anything copied from a picture: write every part you can see, with the sizes named, so later corrections are one number. Calling it again with the same model name and only the vars, parts (by ref) or remove that differ rebuilds just those and keeps the rest (send a part with only the settings that change; null drops one). Returns each part's ids and box, parts that failed (the rest are still made), cuts that miss, and bodies left floating.
+
+${PART_GUIDE}
+
+Example: {"model": "stool", "vars": {"H": 450, "R": 160, "t": 30, "splay": 40}, "parts": [{"ref": "seat", "shape": "revolve", "profile": [["R-8", 0], ["R", 8], ["R", "t-8"], ["R-10", "t"], [0, "t-6"]], "at": [0, 0, "H-t"], "color": "#b07a45"}, {"ref": "legs", "shape": "cone", "bottom_diameter": 22, "top_diameter": 32, "from": ["(R-40+splay)*cos(i*90+45)", "(R-40+splay)*sin(i*90+45)", 0], "to": ["(R-40)*cos(i*90+45)", "(R-40)*sin(i*90+45)", "H-t+2"], "repeat": 4, "name": "Leg {i+1}", "color": "#8a5a30"}, {"ref": "ring", "shape": "torus", "major_diameter": "2*(R-40+splay*0.6)", "minor_diameter": 10, "at": [0, 0, "H*0.4"], "color": "#888888"}]}`;
+
+/** The numbers given as text in a list, put right: a whole model or its parts may arrive as JSON text. */
+function asParts(v: unknown): PartSpec[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new Error('parts must be a list of part objects');
+  return v as PartSpec[];
+}
+
+export async function buildModel(ctx: ToolContext, input: Record<string, any>): Promise<ToolOutcome> {
+  const { store, engine } = ctx;
+  const models = Object.keys(store.doc.models ?? {});
+  const name = input.model ?? (input.parts?.some((p: PartSpec) => p.shape || p.parts) ? (models.length ? models[models.length - 1] : 'model') : models[models.length - 1]);
+  if (!name) return fail('Could not build', 'The model has no parts yet: give parts.');
+  if (!store.doc.models?.[name] && !input.parts?.length) return fail('Could not build', `There is no model "${name}" yet${models.length ? ` (there is ${models.join(', ')})` : ''}: give its parts.`);
+  const was = !!store.doc.models?.[name];
+  const rep = store.apply(`${was ? 'Change' : 'Build'} ${name}`, (d: Doc) => buildProgram(d, engine, name, { vars: input.vars, parts: asParts(input.parts), remove: input.remove }));
+  const doc = store.doc;
+  const ids = rep.made.flatMap((m) => m.ids).filter((id) => doc.nodes[id]);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  const boxes = new Map(ids.map((id) => [id, worldBox(doc, engine, id)]));
+  for (const b of boxes.values()) if (b) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.min[k]); hi[k] = Math.max(hi[k], b.max[k]); }
+  const size = Math.max(...hi.map((v, k) => v - lo[k]));
+  const warnings = [...rep.warnings];
+  if (ids.length > 1 && ids.length <= 400) {
+    const loose = looseBodies(doc, engine, ids, Math.max(2, 0.02 * size));
+    for (const l of loose.slice(0, 12)) warnings.push(`${doc.nodes[l.id].name} (${l.id}) touches nothing${l.near ? `: ${r(l.gap, 1)} mm from ${doc.nodes[l.near].name}` : ''}.`);
+    if (loose.length > 12) warnings.push(`${loose.length - 12} more bodies touch nothing.`);
+  }
+  const box = (id: string) => { const b = boxes.get(id); return b ? { from: b.min.map((v) => r(v, 1)), to: b.max.map((v) => r(v, 1)) } : { error: 'no geometry' }; };
+  const parts = rep.made.map((m) => ({
+    ref: m.ref, ...(m.ids.length === 1 ? { id: m.ids[0], ...box(m.ids[0]) } : { ids: m.ids.length > 12 ? [...m.ids.slice(0, 11), `and ${m.ids.length - 11} more`] : m.ids, first: m.ids.length ? box(m.ids[0]) : null }),
+    ...(was && m.changed ? { rebuilt: true } : {}),
+  }));
+  const changed = rep.made.filter((m) => m.changed).length;
+  if (ids.length) ctx.focus(ids);
+  const data = {
+    model: name, id: ids[0], size_mm: hi.map((v, k) => r(v - lo[k], 1)), from: lo.map((v) => r(v, 1)), to: hi.map((v) => r(v, 1)),
+    bodies: ids.length, parts: was && parts.length > 30 ? parts.filter((p) => 'rebuilt' in p) : parts,
+    ...(rep.errors.length ? { failed: rep.errors } : {}), ...(warnings.length ? { warnings } : {}),
+  };
+  const what = was ? `Changed ${name}: ${changed} part${changed === 1 ? '' : 's'} rebuilt` : `Built ${name}: ${ids.length} bod${ids.length === 1 ? 'y' : 'ies'}`;
+  return ok(`${what}${rep.errors.length ? `, ${rep.errors.length} failed` : ''}`, data);
+}
+
+/** The models in a design, short enough to go with every message. */
+export function describeModels(doc: Doc): string {
+  const kept = Object.entries(doc.outlines ?? {}).map(([k, o]) => {
+    const span = (i: number) => r(Math.max(...o.points.map((p) => p[i])) - Math.min(...o.points.map((p) => p[i])), 1);
+    return `@${k} (${o.points.length} points, ${span(0)} × ${span(1)} mm${o.holes?.length ? `, ${o.holes.length} openings` : ''})`;
+  });
+  const outlines = kept.length ? `\nOutlines kept for build_model: ${kept.join(', ')}` : '';
+  const list = Object.entries(doc.models ?? {}).filter(([, m]) => Object.values(m.made).some((x) => x.ids.some((id) => doc.nodes[id])));
+  if (!list.length) return outlines;
+  const short = (m: ModelProgram) => ({ vars: m.vars, parts: m.parts.map((p) => ({ ref: p.ref, ids: (m.made[p.ref as string]?.ids ?? []).slice(0, 4), ...(JSON.stringify(p).length < 260 ? { spec: Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'ref')) } : { shape: p.shape ?? 'group' }) })) });
+  const text = JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, short(m)])));
+  return `\nModels made with build_model (change them there by ref or size): ${text.length > 9000 ? JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, { vars: m.vars, refs: m.parts.map((p) => p.ref) }]))) : text}${outlines}`;
+}

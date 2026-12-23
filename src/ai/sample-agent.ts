@@ -8,8 +8,8 @@ import { getSample, type SampleError, type SampleFn, type SampleTool, type Turn 
 import { buildPrompt } from './prompt';
 import { describeDesign, describeNode, executeTool, modelState, type ToolContext, type ToolOutcome } from './tools';
 import { imageNote } from './images';
-import { dataUrlBlob, pictureRef } from './picture';
-import { PictureCheck } from './picture-check';
+import { dataUrlBlob, pictureRef, type PictureRef } from './picture';
+import { PictureCheck, outcomeData } from './picture-check';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -19,10 +19,15 @@ const DIRECT_OPS = new Set([
   'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'attach_parts', 'align_bodies',
   'add_meshing_gear', 'prepare_print', 'add_belt', 'set_physics', 'slice_parts', 'revolve', 'loft', 'sweep', 'pipe',
   'trace_image', 'compare_with_image', 'carve_with_image', 'fit_to_image', 'inspect_part',
+  'build_model', 'look_at_picture', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'paint_from_image', 'refine_to_image', 'capture_view',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */
-const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image']);
+const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image', 'build_model']);
+/** Steps run only to see something: the reply goes on when they have been seen. */
+const LOOKS = new Set(['look_at_picture', 'capture_view', 'match_camera', 'outline_in_picture', 'inspect_part']);
+/** Steps whose numbers are given again with the next call, which does not see earlier results. */
+const KEEPS = new Set(['match_camera', 'measure_in_picture', 'outline_in_picture', 'trace_image', 'compare_with_image', 'refine_to_image', 'inspect_part', 'build_model', 'look_at_picture']);
 
 /** A tool result goes back to Claude as JSON of at most 32 KB. */
 const RESULT_LIMIT = 30_000;
@@ -30,6 +35,9 @@ const RESULT_LIMIT = 30_000;
 const HISTORY_LIMIT = 120_000;
 
 export const TIER_LABEL: Record<ModelTier, string> = { default: 'Balanced', complex: 'Most capable', quick: 'Quick' };
+
+/** Calls to Claude for one message, at most: it sees its pictures and comparisons between them. */
+const MOST_CALLS = 7;
 
 const RULES = buildPrompt('sample');
 
@@ -128,19 +136,29 @@ export class SampleAssistant implements AssistantBackend {
 
   constructor(private ctx: ToolContext, private tier: () => ModelTier) {}
 
-  /** Pictures attached in this conversation, for the image steps. */
-  private pictures: ChatImage[] = [];
+  /** Pictures of this conversation, attached or made from one, by number, for the image steps. */
+  private pictures: PictureRef[] = [];
+  /** The pictures the user attached last, shown again with each call that goes on with them. */
+  private latestImages: Blob[] = [];
+  /** What steps drew and Claude has not seen yet: a step's result cannot carry a picture here. */
+  private unseen: Array<{ op: string; about: string; url: string }> = [];
+  /** Results worth giving again with the next call. */
+  private facts: string[] = [];
   /** The picture check for the reply in progress. */
   private check: PictureCheck | null = null;
 
   reset() {
     this.turns = [];
     this.pictures = [];
+    this.latestImages = [];
   }
 
-  /** The design tools, with this conversation's pictures; tool results here carry no images. */
+  /** Whether this view can show Claude pictures. */
+  private canShow = false;
+
+  /** The design tools, with this conversation's pictures. What they draw waits in `unseen`. */
   private toolCtx(): ToolContext {
-    return { ...this.ctx, pictures: () => this.pictures.map(pictureRef), images: false };
+    return { ...this.ctx, pictures: () => this.pictures, addPicture: (p) => this.pictures.push(p), images: this.canShow };
   }
 
   async maxImages(): Promise<number> {
@@ -162,7 +180,11 @@ export class SampleAssistant implements AssistantBackend {
       throw new AssistantError('Pictures cannot be sent to Claude in this view. Describe the part in words instead, or remove the picture.', 'other');
     }
     const note = imageNote(images, this.pictures.length + 1);
-    this.pictures.push(...images);
+    this.pictures.push(...images.map(pictureRef));
+    if (images.length) this.latestImages = images.map((i) => i.blob);
+    this.canShow = (limits?.images?.maxCount ?? 0) > 0;
+    this.unseen = [];
+    this.facts = [];
     const latest = `${note ? `${note}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
     const pictures = images.length ? { images: images.map((i) => i.blob) } : {};
     events.onStep();
@@ -186,7 +208,7 @@ export class SampleAssistant implements AssistantBackend {
         reply = result.text;
         applied = result.modelTierApplied;
         if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
-        else if (!signal.aborted) reply += await this.followUp(sample, latest, reply, log, call, events, signal, tier, limits.tools.maxCount, limits.images?.maxCount ?? 0);
+        else if (!signal.aborted) reply += await this.goOn(sample, latest, reply, log, call, events, signal, tier, limits.tools.maxCount, limits.images?.maxCount ?? 0);
       } else {
         reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
       }
@@ -212,61 +234,102 @@ export class SampleAssistant implements AssistantBackend {
   }
 
   /**
-   * When the reply built or changed the design from a picture, compares the two
-   * here (free: it runs in the page). If the reply left that out, or the comparison
-   * does not pass, Claude gets one more call with the comparison picture (the
-   * differences coloured and numbered) to fix them. Returns what it adds to the reply.
+   * Goes on with the reply while there is something to see or fix. A step's
+   * result cannot carry a picture in this view, so what the steps drew (a picture
+   * looked at closer, the design's render, the comparison) is shown to Claude with
+   * another call. A design built from a picture is compared here first when the
+   * reply did not, and Claude is sent back while the match keeps getting better.
+   * Returns what this adds to the reply.
    */
-  private async followUp(
-    sample: SampleFn, latest: string, reply: string, log: string[], call: number, events: AgentEvents,
+  private async goOn(
+    sample: SampleFn, latest: string, first: string, log: string[], call: number, events: AgentEvents,
     signal: AbortSignal, tier: ModelTier, maxTools: number, maxImages: number,
   ): Promise<string> {
-    const check = this.check;
-    const { store } = this.ctx;
-    if (!check?.active) return '';
-    const hasBodies = store.doc.order.some((id) => store.doc.nodes[id]?.visible);
-    const unchecked = check.unchecked(store.doc, hasBodies);
-    if (!unchecked && !check.failedEarly(store.doc)) return '';
-    // the comparison again, here, with its picture
-    const rowId = `${call}.check`;
+    const check = this.check!;
+    const { store, engine } = this.ctx;
+    const turns = this.input(latest);
+    let reply = first, added = '', logged = 0;
+    for (let round = 1; round < MOST_CALLS && !signal.aborted; round++) {
+      const hasBodies = store.doc.order.some((id) => store.doc.nodes[id]?.visible);
+      if (check.unchecked(store.doc, hasBodies)) await this.compareHere(`${call}.check${round}`, events, log, signal);
+      const looked = maxImages > 0 && this.unseen.some((p) => LOOKS.has(p.op));
+      const differs = check.failedEarly(store.doc);
+      if (signal.aborted || (!looked && !differs)) break;
+      if (differs) check.sentBack();
+
+      // the user's own pictures first, then the newest of what was drawn
+      const own = this.latestImages.slice(0, Math.max(1, maxImages - 1));
+      const drawn = maxImages > own.length ? this.unseen.slice(-(maxImages - own.length)) : [];
+      this.unseen = [];
+      const last = check.last;
+      const ask = [
+        '[Kerf] You go on with the same message here: this is the next step of your work, not a new request.',
+        own.length || drawn.length ? `Attached: ${[...own.map((_, i) => `${own.length === 1 ? 'the user\'s picture' : `the user's picture ${i + 1}`}`), ...drawn.map((d) => d.about)].map((t, i) => `(${i + 1}) ${t}`).join('; ')}.` : '',
+        this.facts.length ? `Results of your steps:\n${this.facts.join('\n')}` : '',
+        differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}` : '',
+        differs
+          ? 'Look at the picture and the design side by side. Fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), then add what the picture shows and the design lacks (details, openings, edges, colours), tune sizes with refine_to_image, and end with a compare_with_image step. If what is left cannot be fixed (perspective, a hidden side), say so.'
+          : 'Use what you see, and carry on with run_steps until the request is done.',
+        'The user has read what you wrote so far. While you still work, write one short sentence about what you are doing; when nothing is left to do, write the closing summary.',
+        modelState(store.doc, engine, store.selection),
+      ].filter(Boolean).join('\n\n');
+      this.facts = [];
+      const steps = log.slice(logged);
+      logged = log.length;
+      turns.push({ role: 'assistant', content: (reply.trim() || 'Working on it.') + (steps.length ? `\n\n[Kerf: steps run during this reply: ${steps.join('; ')}]` : '') }, { role: 'user', content: ask });
+      events.onText('\n\n');
+      events.onStep();
+      try {
+        const blobs = [...own, ...drawn.map((d) => dataUrlBlob(d.url))];
+        const more = await sample(turns, {
+          tools: this.tools(call + round / 10, events, log, maxTools),
+          modelTier: tier,
+          cache: false,
+          signal,
+          ...(blobs.length ? { images: blobs } : {}),
+          onText: ({ delta }) => events.onText(delta),
+        });
+        reply = more.text;
+        added += `\n\n${more.text}`;
+        if (more.truncated) { events.onProgress('The reply was cut short. Ask the assistant to continue.'); break; }
+      } catch (e) {
+        // what was done so far stands; only a Stop ends the turn here
+        if (isSampleError(e) && e.code === 'cancelled') throw e;
+        if (isSampleError(e) && e.code === 'rate_limited') events.onProgress(`${errorFor(e).message} The design is as far as it got: ask the assistant to continue later.`);
+        break;
+      }
+    }
+    return added;
+  }
+
+  /** Compares the design with its picture here (free: it runs in the page), when the reply left that out. */
+  private async compareHere(rowId: string, events: AgentEvents, log: string[], signal: AbortSignal): Promise<void> {
+    const check = this.check!;
     events.onToolStart(rowId, 'compare_with_image');
     const asked = check.last?.input ?? {};
-    const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures.map(pictureRef) }, 'compare_with_image', {
-      ...('image' in asked ? { image: asked.image } : {}),
-      ...('focus_ids' in asked ? { focus_ids: asked.focus_ids } : {}),
-      ...('region' in asked ? { region: asked.region } : {}),
-      ...('background' in asked ? { background: asked.background } : {}),
-      view: (asked.view as string | undefined) ?? 'auto', show: true,
-    }, signal);
+    const keep = Object.fromEntries(['image', 'focus_ids', 'region', 'background', 'view'].filter((k) => k in asked).map((k) => [k, asked[k]]));
+    const input = { view: 'auto', ...keep, show: true };
+    const outcome = await executeTool(this.toolCtx(), 'compare_with_image', input, signal);
     events.onToolDone(rowId, 'compare_with_image', outcome);
-    if (outcome.isError) return '';
+    if (outcome.isError) return;
     log.push(outcome.summary);
-    check.ran('compare_with_image', asked, outcome, store.doc);
-    if (!check.last || check.last.pass || signal.aborted) return '';
-    const withPicture = !!outcome.image && maxImages > 0;
-    const ask = [
-      `[Kerf check] Kerf compared your design with the picture: ${check.last.overlap}% overlap, so it does not pass yet (98% and no numbered differences).`,
-      withPicture ? 'The comparison is attached. Left: the user\'s picture, red where it has material your design lacks, blue where your design has material it does not, numbered as below, with your design\'s outline in dark blue. Right: your design from the same view.' : '',
-      `Differences:\n${check.last.differences.join('\n')}`,
-      'Fix them with run_steps, largest first, and end with a compare_with_image step. If one cannot be fixed (perspective in the photo, a hidden side), leave it and say why. The user has already read your last reply: reply in a sentence or two with what you changed.',
-      modelState(store.doc, this.ctx.engine, store.selection),
-    ].filter(Boolean).join('\n\n');
-    const input = [...this.input(latest), { role: 'assistant' as const, content: reply + (log.length ? `\n\n[Kerf: steps run during this reply: ${log.join('; ')}]` : '') }, { role: 'user' as const, content: ask }];
-    events.onText('\n\n');
-    try {
-      const more = await sample(input, {
-        tools: this.tools(call + 0.5, events, log, maxTools),
-        modelTier: tier,
-        cache: false,
-        signal,
-        ...(withPicture ? { images: [dataUrlBlob(outcome.image!)] } : {}),
-        onText: ({ delta }) => events.onText(delta),
-      });
-      return `\n\n${more.text}`;
-    } catch (e) {
-      // the first reply stands; only a Stop ends the turn here
-      if (isSampleError(e) && e.code === 'cancelled') throw e;
-      return '';
+    this.note('compare_with_image', input, outcome);
+  }
+
+  /** Keeps what a step found and drew for the next call. */
+  private note(op: string, input: Record<string, unknown>, outcome: ToolOutcome): void {
+    this.check?.ran(op, input, outcome, this.ctx.store.doc);
+    if (outcome.isError) return;
+    if (outcome.image && this.canShow) {
+      const caption = Array.isArray(outcome.content) ? outcome.content.flatMap((b) => (b.type === 'text' && !b.text.startsWith('{') ? [b.text] : [])).join(' ') : '';
+      // a comparison shows what the steps before it drew, and more; one that passes leaves nothing to look at
+      if (!LOOKS.has(op)) this.unseen = this.unseen.filter((p) => p.op === 'look_at_picture' || p.op === 'capture_view');
+      if (op === 'compare_with_image' && this.check?.last?.pass) this.unseen = [];
+      else this.unseen.push({ op, about: `${op}: ${caption || outcome.summary}`, url: outcome.image });
+    }
+    if (KEEPS.has(op) && op !== 'compare_with_image') {
+      const text = JSON.stringify(outcomeData(outcome) ?? {});
+      this.facts = [...this.facts, `- ${op}: ${text.length > 1600 ? `${text.slice(0, 1600)}…` : text}`].slice(-14);
     }
   }
 
@@ -362,10 +425,12 @@ export class SampleAssistant implements AssistantBackend {
         ? await this.stressTest(input, signal)
         : await executeTool(this.toolCtx(), op, input, signal);
       events.onToolDone(rowId, op, outcome);
-      this.check?.ran(op, input, outcome, this.ctx.store.doc);
+      this.note(op, input, outcome);
       log.push(outcome.summary);
       if (outcome.isError) return failAt(`${op}: ${contentText(outcome)}`);
-      const data = parseData(outcome);
+      const data = outcome.image && this.canShow && Array.isArray(outcome.content)
+        ? { ...(outcomeData(outcome) ?? {}), picture: 'Drawn. You see it when this reply ends: finish with one short sentence, and Kerf shows it to you so you can go on.' }
+        : parseData(outcome);
       const id = MAKES_PART.has(op) && data && typeof data === 'object' ? String((data as { id?: unknown }).id ?? '') || undefined : undefined;
       made[i] = id;
       results.push({ step: stepNo, op, done: outcome.summary, ...(id ? { id } : {}), result: data });

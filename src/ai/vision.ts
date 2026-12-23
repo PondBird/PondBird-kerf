@@ -557,7 +557,34 @@ export function findSubject(px: Pixels, opts: { background?: Background; holes?:
   // close pinholes and the narrow inlets a highlight lets the background into;
   // thin parts stay (a strut a pixel or two wide is still there)
   const rc = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 200)));
-  m = morph(morph(m, w, h, rc, true), w, h, rc, false);
+  const closed = morph(morph(m, w, h, rc, true), w, h, rc, false);
+  // but a gap between thin parts (legs, spokes, struts) stays open: background
+  // that meets the subject at a sharp edge, where a highlight fades in
+  {
+    const filled = new Uint8Array(n);
+    for (let i = 0; i < n; i++) filled[i] = closed[i] && !m[i] ? 1 : 0;
+    const gaps = regions(filled, w, h, 1);
+    const rim = new Float32Array(gaps.sizes.length), sharp = new Float32Array(gaps.sizes.length), plain = new Float32Array(gaps.sizes.length);
+    for (let i = 0; i < n; i++) {
+      const id = gaps.label[i];
+      if (id < 0 || !filled[i]) continue;
+      if (dist[i] < 0.6 * near) plain[id]++;
+      const x = i % w, y = (i / w) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h || !m[yy * w + xx]) continue;
+        rim[id]++;
+        // two pixels in, past the blend at the edge
+        const x3 = x + 3 * dx, y3 = y + 3 * dy, in3 = x3 >= 0 && y3 >= 0 && x3 < w && y3 < h ? dist[y3 * w + x3] : 0;
+        if (Math.max(dist[yy * w + xx], in3) > 2.2 * near) sharp[id]++;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const id = gaps.label[i];
+      if (filled[i] && id >= 0 && gaps.sizes[id] >= 10 && plain[id] > 0.55 * gaps.sizes[id] && sharp[id] > 0.8 * rim[id]) closed[i] = 0;
+    }
+  }
+  m = closed;
   // short spikes and slits a pixel or two wide are specks of noise, not shape
   m = despike(m, w, h, Math.max(4, Math.round(0.025 * Math.max(w, h))));
   const fg = regions(m, w, h, 1);
@@ -1272,4 +1299,19 @@ export function compareSilhouettes(photo: Mask, model: Silhouette, bands = 10): 
     diff: { data: diff, width: W, height: H },
     frame: { photoLeft: offP, photoWidth: P.width },
   };
+}
+
+/** A picture at a smaller size, each pixel the average of those it covers. */
+export function shrinkPixels(px: Pixels, w: number, h: number): Pixels {
+  const out = new Uint8ClampedArray(w * h * 4);
+  const fx = px.width / w, fy = px.height / h;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const x0 = Math.floor(x * fx), x1 = Math.max(x0 + 1, Math.min(px.width, Math.ceil((x + 1) * fx)));
+    const y0 = Math.floor(y * fy), y1 = Math.max(y0 + 1, Math.min(px.height, Math.ceil((y + 1) * fy)));
+    let a = 0, b = 0, c = 0;
+    for (let j = y0; j < y1; j++) for (let i = x0; i < x1; i++) { const k = (j * px.width + i) * 4; a += px.data[k]; b += px.data[k + 1]; c += px.data[k + 2]; }
+    const n = (x1 - x0) * (y1 - y0), k = (y * w + x) * 4;
+    out[k] = a / n; out[k + 1] = b / n; out[k + 2] = c / n; out[k + 3] = 255;
+  }
+  return { data: out, width: w, height: h };
 }

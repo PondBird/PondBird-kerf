@@ -13,7 +13,7 @@ import { componentOptions, getComponent } from '../core/components';
 import { describeHardware, suggestionsFor } from '../core/mount';
 import { CABLES, GAP, cableType, pathLength, routeIsStale } from '../core/route';
 import { centreLine, pathLength as routeLength } from '../core/curves';
-import type { LoftProfile } from '../core/types';
+import type { LoftProfile, SculptItem } from '../core/types';
 import { h, svgIcon } from './dom';
 import { ICONS } from './icons';
 
@@ -27,6 +27,7 @@ const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
   sides: 'Sides', text: 'Text', letter_height: 'Letter height', section: 'Section',
   chamfer: 'Bevel edges', wall: 'Hollow: wall', open_top: 'Open top',
   ends: 'Ends', corners: 'Corners', bend_radius: 'Bend radius', path: 'Route', profiles: 'Sections', smooth: 'Smooth',
+  items: 'Forms', blend: 'Melt together by', detail: 'Detail (0: automatic)',
 };
 
 /** Labels that read better for one shape. */
@@ -169,6 +170,26 @@ function sectionsField(key: string, label: string, profiles: LoftProfile[], comm
     h('div', { class: 'hint' }, 'Each section: a line "z 20" for its height, then one "x, y" point per line'), err);
 }
 
+/** A sculpt's forms, one a line. */
+function formsField(key: string, label: string, items: SculptItem[], commit: (p: SculptItem[]) => void) {
+  const id = `f${++fieldSeq}`;
+  const ta = h('textarea', { id, rows: 8, spellcheck: false, dataset: { key } }, items.map((it) => JSON.stringify(it)).join('\n'));
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  ta.addEventListener('change', () => {
+    try {
+      const out = ta.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l, i) => {
+        try { return JSON.parse(l) as SculptItem; } catch { throw new Error(`Line ${i + 1} is not complete: each line is one form, like {"kind":"ball","at":[0,0,10],"size":[20,20,20]}`); }
+      });
+      err.textContent = '';
+      commit(out);
+    } catch (e) {
+      err.textContent = e instanceof Error ? e.message : String(e);
+    }
+  });
+  return h('div', { class: 'field wide' }, h('label', { for: id }, label), ta,
+    h('div', { class: 'hint' }, 'One form a line: ball, box, cylinder, torus, limb, outline or views, with "op":"cut" to take away'), err);
+}
+
 export function createProperties(app: App) {
   const body = h('div', { class: 'props' });
   const title = h('h2', {}, 'Properties');
@@ -212,6 +233,10 @@ export function createProperties(app: App) {
       }
       if (key === 'profiles') {
         out.push(sectionsField(key, label, (v as LoftProfile[]) ?? [], set));
+        continue;
+      }
+      if (key === 'items') {
+        out.push(formsField(key, label, (v as SculptItem[]) ?? [], set));
         continue;
       }
       if (key === 'open_top') {

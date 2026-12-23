@@ -71,6 +71,7 @@ const GROUPS: Array<{ title: string; items: Item[] }> = [
       { shape: 'pipe', name: 'Pipe', about: 'A round pipe or rod along a route, with its wall, ends and corners. The Pipe tool draws these by clicking (P).', icon: 'pipe' },
       { shape: 'loft', name: 'Loft', about: 'A solid that blends from one cross-section to the next up its height: a square base to a round top, a bottle, a duct.', icon: 'loft' },
       { shape: 'profile_sweep', name: 'Sweep', about: 'Any outline carried along a route: a rail, a frame, a gasket, a handle.', icon: 'profile_sweep' },
+      { shape: 'sculpt', name: 'Sculpt', about: 'Balls, limbs and puffed outlines melted into one smooth body: animals, characters, grips. The assistant makes these from a description or a picture.', icon: 'sculpt' },
     ],
   },
 ];

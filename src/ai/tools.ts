@@ -1,16 +1,20 @@
 import { z } from 'zod';
 import type Anthropic from '@anthropic-ai/sdk';
-import type { Store } from '../core/store';
-import { buildPart, routeOf, type GeometryEngine } from '../core/kernel';
+import { routeOf, type GeometryEngine } from '../core/kernel';
 import type { Doc, EdgeCut, EdgeCuts, LoftProfile, PartNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3 } from '../core/types';
 import { SHAPE_TYPES, isGroup } from '../core/types';
 import {
   addPart, combine as combineNodes, createPattern, deleteNodes, duplicate, getNode, normalizeParams, ungroup, updateNode, worldTransform, SHAPE_KEYS,
 } from '../core/doc';
 import { cleanOutline, pathLength } from '../core/curves';
-import { drawComparison, drawInspect, drawParts, drawTrace, type PictureRef } from './picture';
+import { drawQuad } from './sheet';
+import { drawComparison, drawInspect, drawParts, drawTrace } from './picture';
 import { banded, erodeAlong, evenRunsAt, farness, reshapePart, splitParts, type Band, type PicturePart, type Side as BandSide } from './parts';
-import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels, type Subject } from './vision';
+import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels } from './vision';
+import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas } from './model-tool';
+import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
+import { checkBuilds, colorOf } from '../core/program';
+import { canDraw, fail, meshesOf, num, ok, pickPicture, r, subjectNotes, vec2, vec3, withImage, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import { cleanFitted, fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
 import { profileOutline, type ProfileSpec } from '../core/profile';
 import { MATERIALS } from '../core/materials';
@@ -24,7 +28,7 @@ import { COMPONENTS, getComponent, insertComponent } from '../core/components';
 import {
   applySuggestion, mountComponent, rebuildComponent, suggestionsFor, unmountComponent, type MountReport, type SuggestionResult,
 } from '../core/mount';
-import { verdict, type SimResult } from '../sim/run';
+import { verdict } from '../sim/run';
 import { analyzeMechanism, beltSpeed, solveMechanism } from '../core/mechanism';
 import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
@@ -39,50 +43,11 @@ import { defaultItems, preparePrint } from '../core/print/job';
 import { printableBodies, type PrintItem } from '../core/print/layout';
 import { durationText } from '../core/print/gcode';
 
-export interface ToolContext {
-  store: Store;
-  engine: GeometryEngine;
-  /** Returns a JPEG data URL of the scene from the given view. */
-  /** A render of the design from a named view, or from a direction [x, y, z] toward the camera. */
-  capture(view: string | Vec3, ids?: string[]): string;
-  /** Selects and frames parts so the user can see them. */
-  focus(ids: string[]): void;
-  /** Runs the document's simulation setup and shows the result in the viewport. */
-  simulate(signal?: AbortSignal): Promise<SimResult>;
-  /** Switches the user's view to Run mode, where the motors turn what they drive. */
-  showRun?(): void;
-  /** Switches the user's view to the Simulate tab (real-world physics) and plays it. */
-  showPhysics?(): void;
-  /** Opens the Cost and carbon panel at a batch size. */
-  showCost?(quantity: number): void;
-  /** Opens the 3D print window with these settings and parts. */
-  showPrint?(settings: PrintSettings, items: PrintItem[]): void;
-  /** The print settings the user last chose. */
-  printDefaults?(): Partial<PrintSettings>;
-  /** The pictures attached so far in this conversation, oldest first. */
-  pictures?(): PictureRef[];
-  /** Whether tool results may carry images back to Claude (not in the Claude view's steps). */
-  images?: boolean;
-}
-
-type ToolResultContent = Anthropic.Beta.BetaToolResultBlockParam['content'];
-
-export interface ToolOutcome {
-  content: ToolResultContent;
-  isError: boolean;
-  /** One line for the chat transcript. */
-  summary: string;
-  /** Data URL of an image the assistant looked at, for the transcript. */
-  image?: string;
-}
+export type { ToolContext, ToolOutcome } from './toolkit';
 
 // ---------------------------------------------------------------------------
 // Schemas
 // ---------------------------------------------------------------------------
-
-const num = (d: string) => z.number().describe(d);
-const vec3 = (d: string) => z.array(z.number()).length(3).describe(d);
-const vec2 = z.array(z.number()).length(2);
 
 const ParamsSchema = z.strictObject({
   width: num('box, wedge, pyramid: size along X; slot: width (also the end radius × 2); section: outline width').optional(),
@@ -130,6 +95,7 @@ const FaceSel = z.object({
 });
 
 const MaterialEnum = z.enum(MATERIALS.map((m) => m.id) as [string, ...string[]]);
+const ColorField = z.string().describe('Its colour, "#rrggbb"').optional();
 
 const Section = z.object({
   kind: z.enum(['circle', 'ellipse', 'rect', 'polygon', 'points']).describe('circle (diameter), ellipse (width, height), rect (width, height, corner_radius), polygon (diameter across corners, sides), or points (an [x, y] outline as given)'),
@@ -152,6 +118,7 @@ export const schemas = {
     position: vec3('World position of the part\'s local origin, in mm. Default [0, 0, 0].').optional(),
     rotation: vec3('Rotation in degrees about X, Y, Z (XYZ Euler order). Default [0, 0, 0].').optional(),
     material: MaterialEnum.describe('Material id').optional(),
+    color: ColorField,
   }),
   add_component: z.object({
     component: z.enum(COMPONENTS.map((c) => c.id) as [string, ...string[]]).describe('Component id from the catalogue'),
@@ -167,6 +134,7 @@ export const schemas = {
     position: vec3('New world position (mm)').optional(),
     rotation: vec3('New world rotation (degrees, XYZ)').optional(),
     material: MaterialEnum.optional(),
+    color: ColorField,
     visible: z.boolean().optional(),
     operation: z.enum(['union', 'subtract', 'intersect']).describe('Combined bodies only: change the operation').optional(),
     pattern: z.strictObject({
@@ -213,7 +181,7 @@ export const schemas = {
     max_gap: num('Report clearances smaller than this (mm). Default 5.').optional(),
   }),
   capture_view: z.object({
-    view: z.enum(['iso', 'top', 'bottom', 'front', 'back', 'left', 'right']).describe('front looks along +Y, top looks down -Z, right looks along -X'),
+    view: z.enum(['iso', 'top', 'bottom', 'front', 'back', 'left', 'right', 'all']).describe('front looks along +Y, top looks down -Z, right looks along -X; all: front, right, top and iso in one picture'),
     focus_ids: z.array(z.string()).describe('Frame only these bodies. Omit to frame everything.').optional(),
   }),
   select_parts: z.object({ ids: z.array(z.string()).describe('Parts to select and frame for the user. Empty to clear.') }),
@@ -385,6 +353,7 @@ export const schemas = {
       name: z.string().optional(),
       material: MaterialEnum.optional(),
     }).describe('Make the part straight away from the trace (an extrude for outline, a revolve for revolve), without copying the points back').optional(),
+    save_as: z.string().describe('outline, revolve: keep it under this name, for build_model to use as "@name"').optional(),
     show: z.boolean().describe('Also return the picture with the trace drawn on it, to check it found the right edge (default false)').optional(),
   }),
   compare_with_image: z.object({
@@ -435,6 +404,7 @@ export const schemas = {
     position: vec3('World position of the bottom of the axis. Default [0, 0, 0].').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
+    color: ColorField,
   }),
   loft: z.object({
     sections: z.array(z.object({
@@ -448,6 +418,7 @@ export const schemas = {
     rotation: vec3('Rotation in degrees about X, Y, Z, to lay it on its side (e.g. [0, 90, 0] runs it along X)').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
+    color: ColorField,
   }),
   sweep: z.object({
     path: Route,
@@ -457,6 +428,7 @@ export const schemas = {
     bend_radius: num('With corners "bend": the radius of each bend on the centre line. Default 1.5 × the section size').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
+    color: ColorField,
   }),
   pipe: z.object({
     path: Route,
@@ -467,13 +439,23 @@ export const schemas = {
     bend_radius: num('With corners "bend": the radius of each bend on the centre line, at least diameter / 2. Default 1.5 × diameter').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
+    color: ColorField,
   }),
+  ...modelSchemas,
+  ...pictureSchemas,
 };
 
 export type ToolName = keyof typeof schemas;
 
 
 const DESCRIPTIONS: Record<ToolName, string> = {
+  build_model: MODEL_DESCRIPTION,
+  look_at_picture: 'Shows an attached picture close up with rulers in its pixels, sharper than the copy in the conversation. Use it to see details and to read exact pixel places for the other picture commands. With design it also shows the design there: its lines over the picture and a render from the same camera. With face it straightens a flat face of the object, square on and to a known scale, as a new numbered picture to look at, trace or outline.',
+  match_camera: 'Finds the camera a picture was taken with, so the picture can be measured and the design compared with it exactly, perspective included. Do this first for every picture. Square-on picture or drawing: view and the subject\'s height_mm or width_mm. Picture taken at an angle, of an object with corners: points, each a pixel and where it is on the object, with sizes you do not know listed in solve (6 or more points, at least one real size; read the pixels with look_at_picture). Picture taken at an angle, of something round or organic: turn as your estimate, with height_mm; then build the main shapes and call it again with only the image to line the camera up with them. Shows the world axes on the picture: check they lie along the object.',
+  measure_in_picture: 'Measures places in a picture whose camera is matched: each pixel is put on a plane of the object ({"y": -20}, the front face there) or a line ({"x": 40, "y": -20}, an upright edge), and given back in mm, with the distances between them. Use it for where details sit and how big they are.',
+  outline_in_picture: 'Takes an exact outline from a picture whose camera is matched, in mm on a plane of the object, with perspective taken out, and saves it for build_model ("@name"). Of the whole subject; of a part you outline roughly with pixel points, which are moved onto the real edges; or of the part of one colour round a seed pixel. With profile it gives the [radius, height] profile of a round object. Says when the outline is a plain circle, rectangle or slot, with its size.',
+  paint_from_image: 'Colours each body as the picture shows it, from the camera matched to the picture.',
+  refine_to_image: 'Tunes a build_model model to its pictures: tries many values for the sizes (by name) or parts (by ref) you list until the outline, the lines inside it and the colour areas match best, over every matched picture at once, and rebuilds the model with them. Name what you are unsure of: depths, angles, positions, thicknesses. Run it once the parts are roughly right; it cannot add parts that are missing.',
   get_design: 'Returns the full feature tree with every part\'s id, parameters, world position and rotation, material, and world bounding box. Call this when you need details that the model state in the latest message does not show, or after several changes to re-check positions.',
   create_part: 'Adds a new solid part. Use it for every new feature, including cutting tools (holes, pockets, slots) that you will subtract afterwards. Returns the new id and its world bounding box. Shapes are centred on their local origin except extrude and revolve, whose outline coordinates are used as given.',
   add_component: 'Inserts a ready-made component (DC motor, stepper, servo, bearing, screw, nut, washer, T-slot extrusion, Arduino, Raspberry Pi, fan, battery) at its datasheet size, as one combined body whose parts stay editable. The catalogue in your instructions lists the ids, options and where each component\'s origin is. Returns the new body\'s id and world bounding box.',
@@ -503,7 +485,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   fit_to_image: 'Measures depth from a picture taken at an angle (turned to show an end, or from above as well as the side). Finds the angle the picture was taken from by turning the design until its outline matches the picture\'s, then changes how deep each flat part is (an extrude stood up, or a box) until the outlines match from that angle too, and reports the angle, the overlap before and after, and each depth it changed. Grooves cut in a part\'s faces move with them. Build from a square-on side picture first (or trace the turned picture with trace_image\'s turned option), then fit. A picture almost square on to the side shows no depth, and it says so. Parts hidden from that angle keep their depth. Photos in strong perspective (close up, wide angle) fit less well.',
   inspect_part: 'Looks closely at one part found by trace_image mode "parts", to work out its shape across (end on), which one side view hides: an octagonal barrel and a round one look alike in outline, and only the shading tells them apart. Returns the bands of even shade across it from each edge in to its main face (each one a face at an angle: a bevel, the angled corner of a box, a side of an octagon; one that shades off gradually is a rounded edge), with their widths in mm and how much lighter or darker each is; the shapes that would shade like that, ranked by how well each fits (round, a regular octagon or hexagon, a box with its edges cut as the bands show, a plain box), with what to give create.sections for each; what trace_image would build from it; and in a picture taken at an angle, its depth and section read off the end and top it shows. With show, a close-up of the part with dashed lines where the bands meet and its lightness across drawn beside it, lined up. Use it when a part came out a plain slab or a plain cylinder and the picture shows more, then build it with create.sections. Free to run: it reads the picture in the page.',
   carve_with_image: 'Carves the design with a second picture of the same object from another side (a top view, an end view), for the depth one side view cannot show: traces that picture\'s outline, scales it to the design by the size they share (the length for a top view, the height for an end view), pushes it straight through the design and keeps only what lies inside it, body by body. It sets how deep each part really is from above and gives end-on shapes (an octagonal barrel, a rounded or tapered top) from an end view. Openings in the picture are cut through. With fill (the default for top, bottom and end views) flat parts are first made as deep as the picture allows, so their depth comes from the picture. A body the picture does not cover is left alone and said so. Use it when the user has, or can give, a picture from above or from one end; then compare_with_image with that view.',
-  compare_with_image: 'Checks the design against a picture the user attached: draws the design\'s silhouette from the view that matches best (or the one you give), scales it to the height of the subject in the picture and reports how much they overlap, whether it passes (98% overlap and no real difference left), and each place they differ, numbered and in words: a corner rounded in the picture and square in the design (with the radius), a side sticking out further over a stretch (by how many mm), an opening one has and the other does not. With show (default) it also returns the picture with the differences coloured over it (red: material the picture has and the design lacks; blue: the other way) and numbered, beside a render of the design. Use it after building from a picture and fix the numbered differences until it passes. A picture has no scale and some perspective, so a percent or two is normal.',
+  compare_with_image: 'Checks the design against a picture the user attached. When the picture\'s camera is matched (match_camera), it compares through that camera: the picture, the design from the same place, and the differences side by side, with how thick and where (world mm) each difference in the outline is, parts whose edges sit elsewhere in the picture, and colours that differ. Otherwise it draws the design\'s silhouette from the view that matches best (or the one you give), scales it to the height of the subject in the picture and reports how much they overlap, whether it passes (98% overlap and no real difference left), and each place they differ, numbered and in words: a corner rounded in the picture and square in the design (with the radius), a side sticking out further over a stretch (by how many mm), an opening one has and the other does not. With show (default) it also returns the picture with the differences coloured over it (red: material the picture has and the design lacks; blue: the other way) and numbered, beside a render of the design. Use it after building from a picture and fix the numbered differences until it passes. A picture has no scale and some perspective, so a percent or two is normal.',
   revolve: 'Makes a round part by spinning a side view about an axis, as on a lathe: vases, bottles, cups, knobs, wheels, chess pieces, lamp bases, turned handles. Give the outline of one side as [radius, height] points from the bottom up; the ends are joined to the axis unless to_axis is false. smooth runs a curve through the points, so a few points make an organic shape. For a replica of something round in a photo, trace_image with mode "revolve" measures this profile for you. Returns the id, bounding box, height and largest diameter.',
   loft: 'Makes a solid that blends through cross-sections stacked up its height: a square base to a round top, a bottle or a vase with a changing section, a funnel, a duct transition, a tapered handle, the body of a mouse or a boat hull standing up. Each section is a circle, ellipse, rectangle (with rounded corners), regular polygon or any outline, at its own height and offset. smooth (default) curves through them. Optionally hollow with an open top. Rotate it to lay it along another axis. Returns the id, bounding box and volume.',
   sweep: 'Carries a cross-section along a route: a picture frame moulding, a handrail with a flat or shaped section, a gasket, a curved bracket, a C-channel bent round a corner, a rim. The section is drawn looking along the route where it starts (x to the right, y up) and does not twist along the way. The route is world points; corners can be smooth, bent to a radius or mitred. Fails with a reason if the route bends tighter than the section reaches. Returns the id, bounding box and route length.',
@@ -532,23 +514,6 @@ export function toolDefinitions(): Anthropic.Beta.BetaTool[] {
 // Describing the design for the model
 // ---------------------------------------------------------------------------
 
-const r = (v: number, d = 3) => {
-  const x = Number(v.toFixed(d));
-  return Object.is(x, -0) ? 0 : x;
-};
-const rv = (v: number[]) => v.map((x) => r(x)) as Vec3;
-
-function worldBox(doc: Doc, engine: GeometryEngine, id: string) {
-  const m = engine.worldSolid(doc, id);
-  if (!m) return null;
-  try {
-    const b = m.boundingBox();
-    return { min: rv(b.min), max: rv(b.max), size: rv([b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]]) };
-  } finally {
-    m.delete();
-  }
-}
-
 function errorOf(doc: Doc, engine: GeometryEngine, id: string): string | undefined {
   try {
     const m = engine.localSolid(doc, id);
@@ -560,6 +525,7 @@ function errorOf(doc: Doc, engine: GeometryEngine, id: string): string | undefin
 
 /** A long list of points, shortened for the model state sent with every message (get_design has them all). */
 function brief(key: string, v: unknown): unknown {
+  if (key === 'items' && Array.isArray(v) && JSON.stringify(v).length > 400) return `${v.length} items (get_design lists them)`;
   if (!Array.isArray(v) || v.length <= 16) {
     if (key === 'profiles' && Array.isArray(v) && (v as LoftProfile[]).some((q) => q.points.length > 16)) {
       return (v as LoftProfile[]).map((q) => ({ z: q.z, points: brief('points', q.points) }));
@@ -596,6 +562,7 @@ export function describeNode(doc: Doc, engine: GeometryEngine, id: string, withB
   out.position = t.position;
   if (t.rotation.some((v) => v !== 0)) out.rotation = t.rotation;
   if (!n.parent) out.material = n.material;
+  if (!n.parent && n.color) out.color = n.color;
   if (!n.visible) out.hidden = true;
   if (n.kind === 'part' && n.shape === 'hole' && !n.parent) out.note = 'cutting tool not yet subtracted from anything';
   if (withBox) {
@@ -608,9 +575,17 @@ export function describeNode(doc: Doc, engine: GeometryEngine, id: string, withB
 
 export function describeDesign(doc: Doc, engine: GeometryEngine, opts: { boxes: 'all' | 'top'; compact?: boolean } = { boxes: 'all' }) {
   const nodes: unknown[] = [];
+  // in short, a body made by build_model is told by its model and ref: its sizes are listed with the model
+  const madeBy = new Map<string, string>();
+  if (opts.compact) for (const [model, m] of Object.entries(doc.models ?? {})) for (const [ref, x] of Object.entries(m.made)) x.ids.forEach((id) => madeBy.set(id, `${model}: ${ref}`));
   const walk = (id: string) => {
     const n = doc.nodes[id];
     if (!n) return;
+    if (madeBy.has(id) && !n.parent) {
+      const box = opts.boxes === 'all' || !n.parent ? worldBox(doc, engine, id) : null;
+      nodes.push({ id, name: n.name, made_by: madeBy.get(id), ...(n.color ? { color: n.color } : {}), material: n.material, ...(n.visible ? {} : { hidden: true }), ...(box ? { bbox: [box.min.map((v) => r(v, 1)), box.max.map((v) => r(v, 1))] } : {}) });
+      return;
+    }
     nodes.push(describeNode(doc, engine, id, opts.boxes === 'all' || !n.parent, !!opts.compact));
     if (isGroup(n)) n.children.forEach(walk);
   };
@@ -629,20 +604,12 @@ export function modelState(doc: Doc, engine: GeometryEngine, selection: string[]
   const sim = doc.sim?.body && doc.nodes[doc.sim.body]
     ? `\nStress test setup: body ${doc.sim.body}, ${doc.sim.fixed.length} fixed face(s), loads ${JSON.stringify(doc.sim.loads.map((l) => l.force))} N, ${doc.sim.resolution} resolution`
     : '';
-  return `<model_state>\n${JSON.stringify(design)}${sel}${sim}\n</model_state>`;
+  return `<model_state>\n${JSON.stringify(design)}${describeModels(doc)}${sel}${sim}\n</model_state>`;
 }
 
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
-
-function ok(summary: string, data: unknown, image?: string): ToolOutcome {
-  return { content: JSON.stringify(data), isError: false, summary, image };
-}
-
-function fail(summary: string, message: string): ToolOutcome {
-  return { content: message, isError: true, summary };
-}
 
 /** Builds a shape on its own first, so a shape that cannot be made is explained and nothing is added. */
 function builds(shape: ShapeType, params: ShapeParams): boolean {
@@ -1160,22 +1127,6 @@ function grooveCuts(
 }
 
 /** Each body's mesh in world space, as silhouette() takes them. */
-function meshesOf(engine: GeometryEngine, doc: Doc, ids: string[]) {
-  return ids.flatMap((id) => {
-    const m = engine.worldSolid(doc, id);
-    if (!m) return [];
-    try {
-      const mesh = m.getMesh();
-      const n = mesh.numProp, P = mesh.vertProperties;
-      const positions = new Float32Array((P.length / n) * 3);
-      for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
-      return [{ positions, indices: mesh.triVerts }];
-    } finally {
-      m.delete();
-    }
-  });
-}
-
 /** How deep a part is front to back, for the kinds whose depth one number sets: an extrude stood up, or a box. */
 function depthParam(doc: Doc, id: string): 'height' | 'depth' | null {
   const n = doc.nodes[id];
@@ -1367,33 +1318,6 @@ function fitTurned(
   };
 }
 
-function checkBuilds(shape: ShapeType, params: ShapeParams) {
-  const node: PartNode = {
-    id: 'check', kind: 'part', shape, params, name: 'check', parent: null, position: [0, 0, 0], rotation: [0, 0, 0], visible: true, material: 'pla',
-  };
-  const m = buildPart(node);
-  const empty = m.isEmpty();
-  m.delete();
-  if (empty) throw new Error('That makes no solid: check the sizes and that the outline goes round a space');
-}
-
-function pickPicture(ctx: ToolContext, index?: number): PictureRef {
-  const list = ctx.pictures?.() ?? [];
-  if (!list.length) throw new Error('No picture has been attached in this conversation. Ask the user to attach one.');
-  const i = index ?? list.length;
-  if (i < 1 || i > list.length) throw new Error(`There ${list.length === 1 ? 'is 1 picture' : `are ${list.length} pictures`} in this conversation; image must be 1 to ${list.length}.`);
-  return list[i - 1];
-}
-
-/** Warnings about how far a trace can be trusted. */
-function subjectNotes(s: Subject): string[] {
-  const out: string[] = [];
-  if (s.coverage > 0.85) out.push('The subject fills almost the whole picture, so the background may not have been found. Give a region round the subject, or background "light" or "dark".');
-  if (s.touchesEdge) out.push('The subject reaches the edge of the picture (or region), so part of it may be cut off.');
-  if (s.separation < 0.55) out.push('The subject does not stand out clearly from the background: check the trace with show, or give a region or background.');
-  return out;
-}
-
 /** Sharp corners and curves along a traced edge, in mm, for the assistant. */
 function features(edge: FittedLine, s: number, mmPt: (p: Vec2) => Vec2) {
   return {
@@ -1460,25 +1384,17 @@ function profileFitReport(fit: { all: ProfileFit[]; best: ProfileFit | null }, s
   };
 }
 
-const canDraw = () => typeof document !== 'undefined' && typeof createImageBitmap === 'function';
-
-function withImage(summary: string, data: unknown, url: string, caption: string): ToolOutcome {
-  return {
-    content: [
-      { type: 'text', text: JSON.stringify(data) },
-      { type: 'text', text: caption },
-      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: url.slice(url.indexOf(',') + 1) } },
-    ],
-    isError: false,
-    summary,
-    image: url,
-  };
-}
-
 /** A world route as a position (its first point) and the points relative to it. */
 function relativeRoute(route: Vec3[]): { position: Vec3; path: Vec3[] } {
   const o = route[0];
   return { position: [o[0], o[1], o[2]], path: route.map((q) => [r(q[0] - o[0], 4), r(q[1] - o[1], 4), r(q[2] - o[2], 4)] as Vec3) };
+}
+
+/** Keeps an outline in the design for build_model, and says how to refer to it. */
+function saveOutline(store: ToolContext['store'], name: string, points: Vec2[], holes: Vec2[][]): string {
+  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) throw new Error('save_as must be a short name of letters, digits, _ or -');
+  store.apply(`Save the outline ${name}`, (d) => { d.outlines = { ...(d.outlines ?? {}), [name]: { points, holes } }; });
+  return `@${name}`;
 }
 
 function names(doc: Doc, ids: string[]) {
@@ -1497,6 +1413,12 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
     };
   }
   const input = parsed.data as any;
+  // a region may be given in pixels as well as in fractions
+  if (Array.isArray(input.region) && ctx.pictures?.().length && !(name in PICTURE_TOOLS)) {
+    const list = ctx.pictures();
+    const pic = list[(input.image ?? list.length) - 1];
+    if (pic) input.region = regionOf(input.region, pic);
+  }
   const { store, engine } = ctx;
   /** The new part's description, with its volume. */
   const madeInfo = (id: string) => {
@@ -1506,6 +1428,8 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
     return info;
   };
   try {
+    if (name === 'build_model') return await buildModel(ctx, input);
+    if (name in PICTURE_TOOLS) return await PICTURE_TOOLS[name](ctx, input, signal);
     switch (name as ToolName) {
       case 'get_design':
         return ok('Read the design', describeDesign(store.doc, engine));
@@ -1513,7 +1437,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
       case 'create_part': {
         const id = store.apply(`Add ${input.name ?? input.shape}`, (d) => addPart(d, {
           shape: input.shape, params: input.params as ShapeParams, name: input.name,
-          position: input.position as Vec3, rotation: input.rotation as Vec3, material: input.material,
+          position: input.position as Vec3, rotation: input.rotation as Vec3, material: input.material, color: colorOf(input.color),
         }));
         const info = describeNode(store.doc, engine, id, true);
         return ok(`Added ${store.doc.nodes[id].name}`, info);
@@ -1532,6 +1456,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         store.apply(`Edit ${before}`, (d) => updateNode(d, input.id, {
           name: input.name, params: input.params, position: input.position, rotation: input.rotation,
           material: input.material, visible: input.visible, op: input.operation, pattern: input.pattern as Partial<PatternSpec>,
+          ...(input.color !== undefined ? { color: colorOf(input.color) } : {}),
         }));
         return ok(`Changed ${store.doc.nodes[input.id].name}`, describeNode(store.doc, engine, input.id, true));
       }
@@ -1617,7 +1542,9 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
       }
 
       case 'capture_view': {
-        const url = ctx.capture(input.view, input.focus_ids);
+        const url = input.view === 'all' && canDraw()
+          ? await drawQuad(['front', 'right', 'top', 'iso'].map((v) => ({ title: v, url: ctx.capture(v, input.focus_ids) })))
+          : ctx.capture(input.view === 'all' ? 'iso' : input.view, input.focus_ids);
         const data = url.slice(url.indexOf(',') + 1);
         return {
           content: [
@@ -1903,6 +1830,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             notes,
           };
           summary = `Traced the side profile in ${pic.name}`;
+          if (input.save_as) data.saved_as = saveOutline(store, input.save_as, profile, []);
           if (input.create) {
             const name = input.create.name ?? 'Traced turned part';
             const base = (input.create.position as Vec3 | undefined) ?? [0, 0, 0];
@@ -1976,6 +1904,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             next: 'An extrude with params.points = points and params.holes = holes is centred on its position, with this outline in its XY plane; rotate it [90, 0, 0] to stand it up facing the front.',
           };
           summary = `Traced the outline in ${pic.name}`;
+          if (input.save_as) data.saved_as = saveOutline(store, input.save_as, points, openings);
           if (input.create) {
             const thickness = input.create.thickness;
             if (!(thickness > 0)) throw new Error('create needs thickness: how thick to make the traced part');
@@ -2276,6 +2205,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
 
       case 'compare_with_image': {
         const pic = pickPicture(ctx, input.image);
+        if (pic.camera && (input.view ?? 'auto') === 'auto') return await compareThrough(ctx, input);
         const full = await pic.pixels(512);
         const { px, x: ox, y: oy } = cropPixels(full, input.region);
         // openings through the subject count: a missing hole is a difference
@@ -2375,7 +2305,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         checkBuilds('revolve', params);
         const rotation: Vec3 = input.axis === 'x' ? [0, 90, 0] : input.axis === 'y' ? [-90, 0, 0] : [0, 0, 0];
         const id = store.apply(`Add ${input.name ?? 'turned part'}`, (d) => addPart(d, {
-          shape: 'revolve', params, name: input.name ?? 'Turned part', position: input.position as Vec3, rotation, material: input.material,
+          shape: 'revolve', params, name: input.name ?? 'Turned part', position: input.position as Vec3, rotation, material: input.material, color: colorOf(input.color),
         }));
         const info = madeInfo(id);
         const zs = pts.map((p) => p[1]);
@@ -2393,7 +2323,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const params = normalizeParams('loft', { profiles, smooth: input.smooth ?? true, wall: input.wall ?? 0, open_top: !!input.open_top });
         checkBuilds('loft', params);
         const id = store.apply(`Add ${input.name ?? 'loft'}`, (d) => addPart(d, {
-          shape: 'loft', params, name: input.name ?? 'Loft', position: input.position as Vec3, rotation: input.rotation as Vec3, material: input.material,
+          shape: 'loft', params, name: input.name ?? 'Loft', position: input.position as Vec3, rotation: input.rotation as Vec3, material: input.material, color: colorOf(input.color),
         }));
         return ok(`Added ${store.doc.nodes[id].name}`, madeInfo(id));
       }
@@ -2407,7 +2337,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         });
         checkBuilds('profile_sweep', params);
         const id = store.apply(`Add ${input.name ?? 'sweep'}`, (d) => addPart(d, {
-          shape: 'profile_sweep', params, name: input.name ?? 'Sweep', position, material: input.material,
+          shape: 'profile_sweep', params, name: input.name ?? 'Sweep', position, material: input.material, color: colorOf(input.color),
         }));
         const info = madeInfo(id);
         info.route_length_mm = r(pathLength(routeOf(params, size).path), 1);
@@ -2423,7 +2353,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         });
         checkBuilds('pipe', params);
         const id = store.apply(`Add ${input.name ?? (solid ? 'rod' : 'pipe')}`, (d) => addPart(d, {
-          shape: 'pipe', params, name: input.name ?? (solid ? 'Rod' : 'Pipe'), position, material: input.material,
+          shape: 'pipe', params, name: input.name ?? (solid ? 'Rod' : 'Pipe'), position, material: input.material, color: colorOf(input.color),
         }));
         const info = madeInfo(id);
         const line = routeOf(params, d0);

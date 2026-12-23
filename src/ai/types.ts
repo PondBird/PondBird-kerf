@@ -43,6 +43,8 @@ export interface ChatImage {
   name: string;
   width: number;
   height: number;
+  /** The picture nearer its own size (up to 3000 px), for looking closer and measuring; kept in the page. */
+  full?: Blob;
 }
 
 /** One way of running the assistant: the Anthropic API with the user's key, or the viewer's Claude account. */

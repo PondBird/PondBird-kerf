@@ -282,19 +282,25 @@ describe('measuring every time', () => {
     const before = {}, after = {};
     const check = new PictureCheck(before, true);
     // nothing built: nothing to compare
-    expect(check.reminder(before, true, false)).toBeNull();
-    expect(check.reminder(after, true, false)).toMatch(/have not compared it since/);
-    // once only
-    expect(check.reminder(after, true, false)).toBeNull();
+    expect(check.reminder(before, true)).toBeNull();
+    expect(check.reminder(after, true)).toMatch(/have not compared it since/);
+    // once only, for the same design
+    expect(check.reminder(after, true)).toBeNull();
     // a comparison that fails straight after is sent back once to fix
     check.ran('compare_with_image', { view: 'front' }, outcome({ pass: false, overlap_percent: 91, differences: ['1. x'] }), after);
-    expect(check.reminder(after, true, false)).toMatch(/did not pass \(91% overlap\)/);
-    expect(check.reminder(after, true, false)).toBeNull();
+    expect(check.reminder(after, true)).toMatch(/did not pass \(91% overlap\)/);
+    // and again only while each round makes it better
+    expect(check.reminder(after, true)).toBeNull();
+    const better = {};
+    check.ran('compare_with_image', { view: 'front' }, outcome({ pass: false, overlap_percent: 95, differences: ['1. y'] }), better);
+    expect(check.reminder(better, true)).toMatch(/95% overlap/);
+    check.ran('compare_with_image', { view: 'front' }, outcome({ pass: false, overlap_percent: 95.1 }), better);
+    expect(check.reminder(better, true)).toBeNull();
     // a reply with no picture is left alone
-    expect(new PictureCheck(before, false).reminder(after, true, false)).toBeNull();
+    expect(new PictureCheck(before, false).reminder(after, true)).toBeNull();
     const passed = new PictureCheck(before, true);
     passed.ran('compare_with_image', {}, outcome({ pass: true, overlap_percent: 99 }), after);
-    expect(passed.reminder(after, true, false)).toBeNull();
+    expect(passed.reminder(after, true)).toBeNull();
   });
 
   it('the assistant with an API key compares before it finishes', async () => {

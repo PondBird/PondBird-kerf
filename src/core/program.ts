@@ -1,0 +1,745 @@
+/**
+ * Models written as a program: named sizes, and parts whose numbers may be
+ * expressions in them. One call builds a whole model (repeats, groups, mirrored
+ * halves, cuts, colours), and changing a size or a part rebuilds only what
+ * depends on it. The assistant writes these, and the picture fitting tunes
+ * their sizes.
+ */
+import { Matrix4, Quaternion, Vector3 } from 'three';
+import type { Doc, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
+import { SHAPE_TYPES } from './types';
+import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams } from './doc';
+import { buildPart, offsetOutline, type GeometryEngine } from './kernel';
+import { evalWith } from './expr';
+import { profileOutline, type ProfileSpec } from './profile';
+import { roundEdges, type EdgeRule } from './build';
+
+/** A part with every number worked out and its repeats spelled out. */
+export type Concrete = Record<string, any>;
+
+// ---------------------------------------------------------------- numbers
+
+/** Settings that hold words, not expressions. */
+const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'side']);
+const NESTED = ['add', 'cut', 'keep', 'parts'] as const;
+/** The most bodies one model may hold. */
+const MOST = 1500;
+
+/** The named sizes as numbers; one may be written in terms of others. */
+export function resolveVars(vars: Record<string, number | string>): Record<string, number> {
+  const out: Record<string, number> = {};
+  const busy = new Set<string>();
+  const get = (k: string): number => {
+    if (k in out) return out[k];
+    if (busy.has(k)) throw new Error(`vars.${k} depends on itself`);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`"${k}" is not a usable name for a size: use letters, digits and _`);
+    busy.add(k);
+    const v = vars[k];
+    if (typeof v === 'number') out[k] = v;
+    else {
+      const needs: Record<string, number> = {};
+      for (const w of String(v).match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) if (w !== k && Object.prototype.hasOwnProperty.call(vars, w)) needs[w] = get(w);
+      if (new RegExp(`\\b${k}\\b`).test(String(v))) throw new Error(`vars.${k} depends on itself`);
+      out[k] = evalWith(String(v).replace(/^=/, ''), needs);
+    }
+    busy.delete(k);
+    return out[k];
+  };
+  for (const k of Object.keys(vars)) get(k);
+  return out;
+}
+
+/** "Leg {i+1}" with the loop's values put in. */
+const fillName = (t: string, vars: Record<string, number>) =>
+  t.replace(/\{([^{}]+)\}/g, (_, e: string) => { try { return String(Math.round(evalWith(e, vars) * 100) / 100); } catch { return `{${e}}`; } });
+
+interface Resolver { outlines: Record<string, SavedOutline> }
+
+function savedOutline(res: Resolver, name: string): SavedOutline {
+  const o = res.outlines[name];
+  if (!o) throw new Error(`there is no saved outline "${name}"${Object.keys(res.outlines).length ? ` (saved: ${Object.keys(res.outlines).join(', ')})` : ': save one first with outline_in_picture or trace_image save_as'}`);
+  return o;
+}
+
+/** An outline asked for by name, moved, scaled or grown: its rings, the outside first. */
+function traceRings(res: Resolver, spec: { trace: string; scale?: number | Vec2; move?: Vec2; grow?: number }): Vec2[][] {
+  const o = savedOutline(res, spec.trace);
+  const [sx, sy] = Array.isArray(spec.scale) ? spec.scale : [spec.scale ?? 1, spec.scale ?? 1];
+  const [dx, dy] = spec.move ?? [0, 0];
+  let rings = [o.points, ...o.holes];
+  if (spec.grow) rings = offsetOutline(rings, spec.grow);
+  return rings.map((r) => r.map(([x, y]) => [x * sx + dx, y * sy + dy] as Vec2));
+}
+
+function evalValue(v: unknown, key: string, vars: Record<string, number>, res: Resolver, where: string): unknown {
+  if (typeof v === 'string') {
+    // a sculpt's "side" is an outline; an inlay's is a word
+    if (TEXT.has(key) && !(key === 'side' && v.startsWith('@'))) return key === 'name' || key === 'text' ? fillName(v, vars) : v;
+    if (v.startsWith('@')) {
+      // a saved outline by name: its points, its holes, or (for sculpts) its rings
+      const o = savedOutline(res, v.slice(1));
+      if (key === 'outline') return { rings: [o.points, ...o.holes], ...(o.seen ? { seen: o.seen } : {}) };
+      return key === 'holes' ? o.holes : key === 'points' || key === 'profile' ? o.points : [o.points];
+    }
+    if (key === 'size' && /^(M\d+(\.\d+)?|CUSTOM)$/i.test(v)) return v.toUpperCase();
+    if (/^(true|false)$/.test(v)) return v === 'true';
+    try {
+      return evalWith(v.replace(/^=/, ''), vars);
+    } catch (e) {
+      throw new Error(`${where}: ${(e as Error).message}`);
+    }
+  }
+  if (Array.isArray(v)) return v.map((x, i) => evalValue(x, key, vars, res, `${where}[${i}]`));
+  if (v && typeof v === 'object') {
+    const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, evalValue(x, k, vars, res, `${where}.${k}`)]));
+    if (typeof (v as any).trace === 'string') {
+      const rings = traceRings(res, o as any);
+      if (key === 'outline') return { rings };
+      return key === 'holes' ? rings.slice(1) : key === 'points' || key === 'profile' ? rings[0] : [rings[0]];
+    }
+    return o;
+  }
+  return v;
+}
+
+/** The loops of a repeat: {"i": 4, "x": [0, 12, 30]} runs through every pairing. */
+function loops(raw: unknown, vars: Record<string, number>, res: Resolver, where: string): Record<string, number>[] {
+  if (raw === undefined || raw === null) return [vars];
+  const spec = typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : { i: raw };
+  let out: Record<string, number>[] = [vars];
+  for (const [k, n] of Object.entries(spec)) {
+    const next: Record<string, number>[] = [];
+    for (const v of out) {
+      const got = evalValue(n, 'repeat', v, res, `${where}.repeat.${k}`);
+      const values = Array.isArray(got) ? got as number[] : Array.from({ length: Math.max(0, Math.round(got as number)) }, (_, i) => i);
+      for (const x of values) next.push({ ...v, [k]: x });
+      if (next.length > MOST) throw new Error(`${where}: that repeats more than ${MOST} times`);
+    }
+    out = next;
+  }
+  return out;
+}
+
+/** A part spec with its numbers worked out: one for each repeat. */
+export function resolvePart(raw: PartSpec, vars: Record<string, number>, outlines: Record<string, SavedOutline>, where = ''): Concrete[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where || 'a part'} must be an object`);
+  const res = { outlines };
+  const at = where || String(raw.ref ?? raw.name ?? raw.shape ?? 'part');
+  const list = loops(raw.repeat, vars, res, at);
+  return list.map((v) => {
+    const out: Concrete = {};
+    for (const [k, x] of Object.entries(raw)) {
+      if (k === 'repeat' || x === undefined || x === null) continue;
+      if ((NESTED as readonly string[]).includes(k)) {
+        const kids = Array.isArray(x) ? x : [x];
+        out[k] = kids.flatMap((c, i) => resolvePart(c as PartSpec, v, outlines, `${at}.${k}[${i}]`));
+      } else out[k] = evalValue(x, k, v, res, `${at}.${k}`);
+    }
+    if (list.length > 1) out.repeated = true;
+    return out;
+  });
+}
+
+// ---------------------------------------------------------------- shapes
+
+const COMMON = ['ref', 'name', 'shape', 'at', 'position', 'turn', 'rotation', 'color', 'material', 'mirror', 'mirror_at', 'add', 'cut', 'keep', 'round', 'bevel', 'as_one', 'repeated', 'params', 'plane', 'axis', 'spin', 'span', 'from', 'to'];
+const EXTRA: Record<string, string[]> = {
+  revolve: ['profile', 'to_axis', 'sides'], loft: ['sections'], sweep: ['section', 'holes', 'corners', 'bend_radius'], sculpt: [], box: ['size'], wedge: ['size'], pyramid: ['size'],
+  cylinder: ['radius'], sphere: ['radius'], polygon: ['radius'], ellipsoid: ['size'],
+};
+/** The setting that holds how long a shape is along its own Z. */
+const LONG: Partial<Record<string, keyof ShapeParams>> = {
+  cylinder: 'height', tube: 'height', cone: 'height', slot: 'height', polygon: 'height', star: 'height', extrude: 'height', text: 'height', hole: 'depth', gear: 'thickness', box: 'height', wedge: 'height', pyramid: 'height',
+};
+const D2R = Math.PI / 180;
+const rot = (x: number, y: number, z: number) => composeMatrix([0, 0, 0], [x, y, z]);
+/** The part's XY plane turned to face each way, reading left to right as seen from there. */
+const PLANES: Record<string, () => Matrix4> = {
+  top: () => new Matrix4(), bottom: () => rot(180, 0, 0), front: () => rot(90, 0, 0), back: () => rot(90, 0, 0).premultiply(rot(0, 0, 180)),
+  right: () => rot(90, 0, 0).premultiply(rot(0, 0, 90)), left: () => rot(90, 0, 0).premultiply(rot(0, 0, -90)),
+};
+/** The part's Z turned to run along an axis. */
+const AXES: Record<string, () => Matrix4> = {
+  z: () => new Matrix4(), '-z': () => rot(180, 0, 0), x: () => rot(0, 90, 0), '-x': () => rot(0, -90, 0), y: () => rot(-90, 0, 0), '-y': () => rot(90, 0, 0),
+};
+
+const isVec3 = (v: unknown): v is Vec3 => Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+function vec(name: string, v: unknown): Vec3 {
+  if (!isVec3(v)) throw new Error(`${name} must be [x, y, z] numbers`);
+  return v;
+}
+
+/** An ellipsoid as rings of an ellipse from the bottom up. */
+function ellipsoid([w, d, h]: Vec3): { shape: ShapeType; params: ShapeParams } {
+  const n = 22;
+  if (Math.abs(w - d) < 1e-6) {
+    const points = Array.from({ length: n + 1 }, (_, i) => { const a = -Math.PI / 2 + (Math.PI * i) / n; return [(w / 2) * Math.max(0, Math.cos(a)), (h / 2) * Math.sin(a)] as Vec2; });
+    points[0][0] = 0; points[n][0] = 0;
+    return { shape: 'revolve', params: { points, angle: 360, smooth: false } };
+  }
+  const profiles = Array.from({ length: n + 1 }, (_, i) => {
+    const a = -Math.PI / 2 + (Math.PI * i) / n, c = Math.max(0.02, Math.cos(a));
+    return { z: (h / 2) * Math.sin(a), points: Array.from({ length: 48 }, (_, k) => [(w / 2) * c * Math.cos((k * Math.PI) / 24), (d / 2) * c * Math.sin((k * Math.PI) / 24)] as Vec2) };
+  });
+  return { shape: 'loft', params: { profiles, smooth: false } };
+}
+
+/** What a part starts as: its shape, settings and place, before anything is cut or added. */
+function baseOf(c: Concrete): { shape: ShapeType; params: ShapeParams; place: Matrix4 } {
+  let shape = String(c.shape ?? '');
+  const given = { ...(c.params ?? {}), ...c } as Concrete;
+  delete given.params;
+  if (shape === 'profile_sweep') shape = 'sweep';
+  if (shape === 'ellipsoid' ? false : !SHAPE_TYPES.includes(shape as ShapeType) && shape !== 'sweep') {
+    throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep' && t !== 'belt').join(', ')}, sweep, ellipsoid, inlay, or a group with parts`);
+  }
+  const keys = shape === 'ellipsoid' ? [] : (SHAPE_KEYS[(shape === 'sweep' ? 'profile_sweep' : shape) as ShapeType] as string[]);
+  const known = new Set([...COMMON, ...keys, ...(EXTRA[shape] ?? [])]);
+  const odd = Object.keys(given).filter((k) => !known.has(k));
+  if (odd.length) throw new Error(`${shape} has no "${odd[0]}": it takes ${[...keys, ...(EXTRA[shape] ?? [])].join(', ')}, and the settings every part has`);
+
+  const p: ShapeParams = {};
+  for (const k of keys) if (given[k] !== undefined) (p as any)[k] = given[k];
+  if (given.radius !== undefined) p.diameter = 2 * given.radius;
+  let out: ShapeType = shape as ShapeType;
+  const shift = new Vector3();
+  if (given.size !== undefined && ['box', 'wedge', 'pyramid'].includes(shape)) {
+    const [w, d, h] = vec('size', given.size);
+    Object.assign(p, { width: w, depth: d, height: h });
+  }
+  if (shape === 'ellipsoid') { const e = ellipsoid(vec('size', given.size)); out = e.shape; Object.assign(p, e.params); }
+  if (shape === 'revolve') {
+    let pts = ((given.profile ?? given.points) as Vec2[] | undefined)?.map(([a, z]) => [Math.max(0, a), z] as Vec2);
+    if (!Array.isArray(pts) || pts.length < 2) throw new Error('revolve needs a profile of [radius, height] points');
+    if (given.to_axis !== false && given.profile) {
+      if (pts[0][0] > 0) pts = [[0, pts[0][1]], ...pts];
+      if (pts[pts.length - 1][0] > 0) pts = [...pts, [0, pts[pts.length - 1][1]]];
+    }
+    p.points = pts;
+    if (p.sides && p.sides >= 3) p.sides_turn = (90 + 180 / p.sides) % (360 / p.sides);
+    p.angle ??= 360;
+  }
+  if (shape === 'loft' && given.sections) p.profiles = (given.sections as Array<{ z: number; section?: ProfileSpec } & ProfileSpec>).map((s) => ({ z: s.z, points: profileOutline((s.section ?? s) as ProfileSpec) }));
+  if (shape === 'loft') p.smooth ??= true;
+  if (shape === 'pipe' || shape === 'sweep') {
+    const path = given.path as Vec3[];
+    if (!Array.isArray(path) || path.length < 2 || !path.every(isVec3)) throw new Error('path must be a list of at least 2 [x, y, z] points');
+    shift.set(...path[0]);
+    p.path = path.map((q) => [q[0] - path[0][0], q[1] - path[0][1], q[2] - path[0][2]] as Vec3);
+    if (shape === 'sweep') {
+      if (!given.section) throw new Error('sweep needs a section, such as {"kind": "rect", "width": 20, "height": 4}');
+      out = 'profile_sweep';
+      p.points = profileOutline(given.section as ProfileSpec);
+      p.holes ??= [];
+      p.bend_radius ??= 3 * Math.max(...p.points.map(([x, y]) => Math.hypot(x, y)));
+    } else {
+      p.wall ??= 0;
+      p.ends ??= 'open';
+      p.bend_radius ??= 1.5 * (p.diameter ?? 1);
+    }
+    p.corners ??= 'smooth';
+  }
+  if (shape === 'sculpt') p.items = (given.items as SculptItem[]) ?? [];
+  if (shape === 'extrude') p.holes ??= [];
+
+  // which way it faces, then where it goes
+  const turn = new Matrix4();
+  const spinning = given.spin ? new Matrix4().makeRotationZ(given.spin * D2R) : null;
+  let at = new Vector3(...vec('at', given.at ?? given.position ?? [0, 0, 0]));
+  const long = LONG[shape];
+  if (given.from !== undefined || given.to !== undefined) {
+    const a = vec('from', given.from), b = vec('to', given.to);
+    if (['box', 'wedge', 'pyramid'].includes(shape)) {
+      // opposite corners
+      Object.assign(p, { width: Math.abs(b[0] - a[0]), depth: Math.abs(b[1] - a[1]), height: Math.abs(b[2] - a[2]) });
+    } else if (long && long !== 'height' || ['cylinder', 'tube', 'cone', 'slot', 'polygon', 'star'].includes(shape)) {
+      // the two ends of its axis
+      const v = new Vector3(...b).sub(new Vector3(...a));
+      const len = v.length();
+      if (!(len > 1e-6)) throw new Error('from and to are the same point');
+      (p as any)[long!] = len;
+      v.divideScalar(len);
+      const main = (['x', 'y', 'z'] as const).find((_, i) => Math.abs(v.getComponent(i)) > 0.99999);
+      if (main) turn.copy(AXES[v.dot(new Vector3(main === 'x' ? 1 : 0, main === 'y' ? 1 : 0, main === 'z' ? 1 : 0)) > 0 ? main : `-${main}`]());
+      else turn.makeRotationFromQuaternion(new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), v));
+    } else throw new Error(`${shape} takes at, not from and to`);
+    at = at.add(new Vector3((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2));
+  } else {
+    if (given.plane) {
+      if (!PLANES[given.plane]) throw new Error('plane must be front, back, left, right, top or bottom');
+      turn.copy(PLANES[given.plane]());
+    } else if (given.axis) {
+      if (!AXES[given.axis]) throw new Error('axis must be x, y, z, -x, -y or -z');
+      turn.copy(AXES[given.axis]());
+    }
+    if (given.span !== undefined) {
+      // how far it reaches along its own length, in the model's coordinates
+      const s = given.span as [number, number];
+      if (!long) throw new Error(`${shape} takes no span: its height is in its own settings`);
+      if (!Array.isArray(s) || s.length !== 2 || !(s[1] !== s[0])) throw new Error('span must be [from, to] along its length');
+      (p as any)[long] = Math.abs(s[1] - s[0]);
+      const along = new Vector3(0, 0, 1).applyMatrix4(turn);
+      const k = [0, 1, 2].reduce((m, i) => (Math.abs(along.getComponent(i)) > Math.abs(along.getComponent(m)) ? i : m), 0);
+      at.setComponent(k, at.getComponent(k) + (s[0] + s[1]) / 2);
+    }
+  }
+  if (spinning) turn.multiply(spinning);
+  const more = given.turn ?? given.rotation;
+  if (more) turn.premultiply(composeMatrix([0, 0, 0], vec('turn', more)));
+  // a route is turned about its own origin with the rest
+  if (shift.lengthSq()) at.add(shift.applyMatrix4(more ? composeMatrix([0, 0, 0], more) : new Matrix4()));
+  return { shape: out, params: normalizeParams(out, p), place: turn.setPosition(at) };
+}
+
+const NAMED: Record<string, string> = {
+  black: '#1c1c1e', white: '#f4f4f2', red: '#c62828', green: '#2e7d32', blue: '#1565c0', yellow: '#f9c80e', orange: '#ef6c00', brown: '#6d4c33', grey: '#8a8d91', gray: '#8a8d91',
+  silver: '#c0c4c8', gold: '#c9a227', purple: '#6a3fa0', pink: '#e88fa8', beige: '#d9c7a3', cream: '#f1e7d0', tan: '#c8a273', navy: '#1b2a4a', copper: '#b87333', brass: '#b5a042',
+};
+export function colorOf(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) return `#${[...s.slice(1)].map((x) => x + x).join('')}`;
+  if (NAMED[s]) return NAMED[s];
+  throw new Error(`color must be like "#8a4b2a" (or ${Object.keys(NAMED).join(', ')})`);
+}
+
+export interface Maker {
+  engine: GeometryEngine;
+  warnings: string[];
+  /** Coarser smooth bodies, for quick tries. */
+  coarse?: boolean;
+  /** The bodies an earlier part of the model made, for the parts laid on it. */
+  bodies?: (ref: string) => string[] | undefined;
+}
+
+const SIDES: Record<string, { plane: 'front' | 'right' | 'top'; dir: Vec3 }> = {
+  front: { plane: 'front', dir: [0, -1, 0] }, back: { plane: 'front', dir: [0, 1, 0] }, right: { plane: 'right', dir: [1, 0, 0] }, left: { plane: 'right', dir: [-1, 0, 0] },
+  top: { plane: 'top', dir: [0, 0, 1] }, bottom: { plane: 'top', dir: [0, 0, -1] },
+};
+
+/**
+ * A patch of other bodies' surface: what an outline covers of it, seen from one
+ * side or through the camera of the picture the outline was taken from, standing
+ * out by a little. Follows any curve, so screens, grilles, bands and labels sit on
+ * a moulded body as they should.
+ */
+function inlay(doc: Doc, m: Maker, c: Concrete): string {
+  const odd = Object.keys(c).find((k) => !COMMON.includes(k) && !['on', 'outline', 'points', 'holes', 'side', 'raise'].includes(k));
+  if (odd) throw new Error(`inlay has no "${odd}": it takes on, outline, side and raise, and the settings every part has`);
+  const refs = (Array.isArray(c.on) ? c.on : [c.on]) as string[];
+  if (!refs.length || refs.some((q) => typeof q !== 'string')) throw new Error('inlay needs "on": the ref of the part whose surface it covers');
+  const under = refs.flatMap((ref) => {
+    const ids = m.bodies?.(ref)?.filter((id) => doc.nodes[id]);
+    if (!ids?.length) throw new Error(`there is no part "${ref}" before it to lie on`);
+    return ids;
+  });
+  const given = c.outline ?? (c.points ? [c.points, ...(c.holes ?? [])] : undefined);
+  const spec = (Array.isArray(given) ? { rings: typeof given[0]?.[0] === 'number' ? [given] : given } : given) as { rings?: Vec2[][]; seen?: SeenFrom } | undefined;
+  const rings = spec?.rings;
+  if (!rings?.length || rings[0].length < 3) throw new Error('inlay needs "outline": "@name", or points round it');
+  const lo = new Vector3(Infinity, Infinity, Infinity), hi = new Vector3(-Infinity, -Infinity, -Infinity);
+  for (const id of under) {
+    const s = m.engine.worldSolid(doc, id);
+    if (!s) continue;
+    const b = s.boundingBox();
+    s.delete();
+    lo.min(new Vector3(...b.min)); hi.max(new Vector3(...b.max));
+  }
+  const size = hi.clone().sub(lo), mid = hi.clone().add(lo).multiplyScalar(0.5), most = Math.max(size.x, size.y, size.z);
+  const raise = c.raise ?? Math.max(0.3, 0.004 * most);
+  if (!(raise > 0)) throw new Error('raise must be more than 0: how far it stands out, in mm. To sink something in, cut the part itself');
+  const made: string[] = [];
+  let dir: Vector3;
+  const seen = c.side ? undefined : spec!.seen;
+  if (seen) {
+    // the cone from the camera through the outline
+    dir = new Vector3(...seen.toward);
+    const far = 0.9 * size.length() / 2 + 2 * raise, about = mid.clone().sub(new Vector3(...seen.centre)).dot(dir);
+    const near = Math.min(about + far, seen.k > 0 ? 0.92 / seen.k : Infinity);
+    const frame = new Matrix4().makeBasis(new Vector3(...seen.right), new Vector3(...seen.up), dir).setPosition(...seen.centre);
+    const t = decompose(frame);
+    const cone = (ring: Vec2[]) => {
+      const at = (Z: number) => { const f = 1 - seen.k * Z; return ring.map(([x, y]) => [((x - seen.cx) * f - (seen.u - seen.cx)) / seen.s, (-(y - seen.cy) * f + (seen.v - seen.cy)) / seen.s] as Vec2); };
+      const back = at(about - far), front = at(near);
+      const turnOver = area2(back) < 0;
+      const id = addPart(doc, { shape: 'loft', params: normalizeParams('loft', { profiles: [{ z: about - far, points: turnOver ? back.reverse() : back }, { z: near, points: turnOver ? front.reverse() : front }], smooth: false }), position: t.position, rotation: t.rotation });
+      solidOr(doc, m, id);
+      return id;
+    };
+    made.push(...seen.rings.map(cone));
+  } else {
+    const side = SIDES[c.side ?? 'front'];
+    if (!side) throw new Error('side must be front, back, left, right, top or bottom: where it is seen from');
+    dir = new Vector3(...side.dir);
+    const k = [0, 1, 2].find((i) => side.dir[i])!;
+    const span = [lo.getComponent(k) - 2 * raise, hi.getComponent(k) + 2 * raise];
+    const b = baseOf({ shape: 'extrude', plane: side.plane, points: rings[0], holes: rings.slice(1), span });
+    const t = decompose(b.place);
+    made.push(addPart(doc, { shape: b.shape, params: b.params, position: t.position, rotation: t.rotation }));
+    solidOr(doc, m, made[0]);
+  }
+  const region = made.length > 1 ? cutInto(doc, made[0], made.slice(1)) : made[0];
+  const join = (offset: Vec3) => { const ids = under.map((id) => duplicate(doc, id, offset)); return ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1)) : ids[0]; };
+  const lifted = join([dir.x * raise, dir.y * raise, dir.z * raise]), inPlace = join([0, 0, 0]);
+  const patch = combine(doc, 'intersect', region, [lifted]);
+  const id = combine(doc, 'subtract', patch, [inPlace], c.name ?? (c.ref ? sentence(String(c.ref)) : 'Inlay'));
+  (doc.nodes[id] as { tidy?: boolean }).tidy = true;
+  const s = m.engine.localSolid(doc, id);
+  if (!s) throw new Error(`the outline covers nothing of ${refs.join(' or ')} from there: check where it is and which side it is on`);
+  const n = doc.nodes[id];
+  n.color = colorOf(c.color);
+  if (c.material) n.material = c.material;
+  return id;
+}
+
+const area2 = (ring: Vec2[]) => ring.reduce((s, [x, y], i) => { const [a, b] = ring[(i + 1) % ring.length]; return s + x * b - a * y; }, 0);
+
+/** The parts a part is laid on. */
+function laidOn(p: PartSpec): string[] {
+  const own = p.shape === 'inlay' ? (Array.isArray(p.on) ? p.on : [p.on]).filter((x): x is string => typeof x === 'string') : [];
+  return [...own, ...NESTED.flatMap((k) => (Array.isArray(p[k]) ? (p[k] as PartSpec[]).flatMap(laidOn) : []))];
+}
+
+/** A part without anything laid on others: that changes no outline, so quick tries leave it out. */
+export function withoutInlays(p: PartSpec): PartSpec | null {
+  if (p.shape === 'inlay') return null;
+  if (!laidOn(p).length) return p;
+  const out = { ...p };
+  for (const k of NESTED) if (Array.isArray(out[k])) out[k] = (out[k] as PartSpec[]).map(withoutInlays).filter(Boolean);
+  return Array.isArray(out.parts) && !(out.parts as unknown[]).length ? null : out;
+}
+
+/** What a part is made from, to tell whether it must be made again. */
+function partKey(program: ModelProgram, p: PartSpec, list: Concrete[]): string {
+  const on = laidOn(p);
+  return JSON.stringify(list) + (on.length ? JSON.stringify(on.map((ref) => [ref, program.made[ref]?.key ?? '', program.made[ref]?.left ?? ''])) : '');
+}
+
+const MIRROR_PLANE: Record<string, 'yz' | 'xz' | 'xy'> = { x: 'yz', y: 'xz', z: 'xy' };
+
+/** Builds a shape on its own, so one that cannot be made is explained in the kernel's words. */
+export function checkBuilds(shape: ShapeType, params: ShapeParams): void {
+  const m = buildPart({ id: 'check', kind: 'part', shape, params, name: 'check', parent: null, position: [0, 0, 0], rotation: [0, 0, 0], visible: true, material: 'pla' });
+  const empty = m.isEmpty();
+  m.delete();
+  if (empty) throw new Error('That makes no solid: check the sizes and that the outline goes round a space');
+}
+
+/** A route that bends too tightly for what follows it gets the corners it can have. */
+function eased(b: { shape: ShapeType; params: ShapeParams }, m: Maker, label: string): void {
+  const tryIt = (p: ShapeParams) => { try { checkBuilds(b.shape, p); return true; } catch { return false; } };
+  if (tryIt(b.params)) return;
+  const d = b.params.diameter ?? 0;
+  const ways: ShapeParams[] = [
+    { ...b.params, corners: 'bend', bend_radius: Math.max(0.55 * d, 0.5) },
+    { ...b.params, corners: 'sharp' },
+  ];
+  const got = ways.find(tryIt);
+  if (!got) return;
+  b.params = got;
+  m.warnings.push(`${label}: its route turns too tightly for smooth corners, so it has ${got.corners === 'bend' ? 'tight bends' : 'sharp corners'} instead. Spread the points out or make it thinner for smooth ones.`);
+}
+
+function solidOr(doc: Doc, m: Maker, id: string) {
+  const s = m.engine.localSolid(doc, id);
+  const n = doc.nodes[id];
+  // the kernel's own words say what is wrong with a shape
+  if (!s && n.kind === 'part') checkBuilds(n.shape, n.params);
+  if (!s) throw new Error('that makes no solid: check its sizes, and that its outline goes round a space');
+  return s;
+}
+
+function apart(doc: Doc, m: Maker, a: string, b: string): boolean {
+  const x = m.engine.worldSolid(doc, a), y = m.engine.worldSolid(doc, b);
+  try {
+    if (!x || !y) return true;
+    const p = x.boundingBox(), q = y.boundingBox();
+    if ([0, 1, 2].some((k) => p.min[k] > q.max[k] + 1e-3 || q.min[k] > p.max[k] + 1e-3)) return true;
+    return x.minGap(y, 0.01) > 1e-3;
+  } finally { x?.delete(); y?.delete(); }
+}
+
+/** Makes a worked-out part in the document. A group makes several bodies unless as_one. */
+export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] {
+  const label = where || String(c.ref ?? c.name ?? c.shape ?? 'part');
+  const inside = (list: Concrete[], what: string) => list.flatMap((k, i) => {
+    try {
+      return makePart(doc, m, k, `${label}, ${what} ${i + 1}`);
+    } catch (e) {
+      const msg = (e as Error).message;
+      throw new Error(/, (cut|add|keep|part) \d/.test(msg) ? msg : `${what} ${i + 1}: ${msg}`);
+    }
+  });
+  let ids: string[];
+  const color = colorOf(c.color);
+  if (c.parts) {
+    if (c.shape && c.shape !== 'group') throw new Error('a group has parts instead of a shape');
+    ids = inside(c.parts, 'part');
+    if (!ids.length) throw new Error('the group has no parts');
+    if (c.as_one && ids.length > 1) ids = [combine(doc, 'union', ids[0], ids.slice(1), c.name)];
+    if (color) ids.forEach((id) => { doc.nodes[id].color ??= color; });
+  } else if (c.shape === 'inlay') {
+    ids = [inlay(doc, m, c)];
+  } else {
+    if (!c.shape) throw new Error('needs a shape, or parts for a group');
+    if (c.shape === 'sculpt' && m.coarse) c = { ...c, detail: Math.max(c.detail ?? 0, reach(c.items ?? []) / 24) };
+    const b = baseOf(c);
+    const t = decompose(b.place);
+    if (b.shape === 'pipe' || b.shape === 'profile_sweep') eased(b, m, label);
+    const id = addPart(doc, { shape: b.shape, params: b.params, name: c.name ?? (c.ref ? sentence(String(c.ref)) : undefined), position: t.position, rotation: t.rotation, material: c.material, color });
+    solidOr(doc, m, id);
+    ids = [id];
+  }
+  const each = (fn: (id: string) => string) => { ids = ids.map(fn); };
+  const keepLook = (made: string, from: string) => { const n = doc.nodes[made], o = doc.nodes[from]; n.color = o.color ?? null; n.material = o.material; return made; };
+  if (c.add?.length) each((id) => { const name = doc.nodes[id].name; const tools = inside(c.add, 'add'); const made = keepLook(combine(doc, 'union', id, tools), id); doc.nodes[made].name = name; return made; });
+  if (c.cut?.length) each((id) => {
+    const tools = inside(c.cut, 'cut');
+    if (!m.coarse) for (const [i, t] of tools.entries()) if (apart(doc, m, id, t)) m.warnings.push(`${label}: cut ${i + 1} does not reach it, so it cuts nothing away.`);
+    const name = doc.nodes[id].name;
+    const made = keepLook(cutInto(doc, id, tools), id);
+    doc.nodes[made].name = name;
+    return made;
+  });
+  if (c.keep?.length) each((id) => { const name = doc.nodes[id].name; const made = keepLook(combine(doc, 'intersect', id, inside(c.keep, 'keep')), id); doc.nodes[made].name = name; return made; });
+  if (c.add?.length || c.cut?.length || c.keep?.length || c.as_one) ids.forEach((id) => solidOr(doc, m, id));
+  for (const kind of ['round', 'bevel'] as const) {
+    if (!c[kind] || m.coarse) continue;
+    const spec = typeof c[kind] === 'number' ? { size: c[kind] } : c[kind];
+    for (const id of ids) {
+      let done = false;
+      for (const f of [1, 0.6, 0.35]) {
+        const before = JSON.stringify(doc.nodes[id]);
+        try {
+          roundEdges(doc, m.engine, id, (spec.which ?? 'all') as EdgeRule, kind === 'bevel' ? 'chamfer' : 'round', spec.size * f);
+          solidOr(doc, m, id);
+          done = true;
+          if (f < 1) m.warnings.push(`${label}: its edges only take a ${kind} of ${Math.round(spec.size * f * 100) / 100} mm, not ${spec.size}.`);
+          break;
+        } catch { doc.nodes[id] = JSON.parse(before); }
+      }
+      if (!done) m.warnings.push(`${label}: its edges could not be ${kind === 'round' ? 'rounded' : 'bevelled'}, so they are sharp.`);
+    }
+  }
+  // a group is moved as a whole; a part went to its place already
+  if (c.parts && (c.at || c.position || c.turn || c.rotation)) {
+    const g = composeMatrix(vec('at', c.at ?? c.position ?? [0, 0, 0]), vec('turn', c.turn ?? c.rotation ?? [0, 0, 0]));
+    for (const id of ids) {
+      const n = getNode(doc, id);
+      const t = decompose(g.clone().multiply(localMatrix(n)));
+      n.position = t.position; n.rotation = t.rotation;
+    }
+  }
+  if (c.mirror) {
+    for (const axis of (Array.isArray(c.mirror) ? c.mirror : [c.mirror]) as string[]) {
+      if (!MIRROR_PLANE[axis]) throw new Error('mirror must be "x", "y" or "z": the direction it is flipped along');
+      const o: Vec3 = [0, 0, 0];
+      o['xyz'.indexOf(axis)] = Array.isArray(c.mirror_at) ? c.mirror_at['xyz'.indexOf(axis)] : c.mirror_at ?? 0;
+      each((id) => { const name = doc.nodes[id].name; const made = keepLook(createPattern(doc, [id], { type: 'mirror', plane: MIRROR_PLANE[axis] }, o), id); doc.nodes[made].name = name; return made; });
+    }
+    ids.forEach((id) => solidOr(doc, m, id));
+  }
+  return ids;
+}
+
+const sentence = (s: string) => { const t = s.replace(/_/g, ' ').trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
+
+/** Roughly how far a sculpt reaches, for a coarse grid. */
+function reach(items: SculptItem[]): number {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  const add = (x: number, y: number, z: number, r = 0) => [x, y, z].forEach((v, k) => { lo[k] = Math.min(lo[k], v - r); hi[k] = Math.max(hi[k], v + r); });
+  for (const it of items) {
+    const [ax, ay, az] = it.at ?? [0, 0, 0];
+    for (const p of it.path ?? []) add(ax + p[0], ay + p[1], az + p[2], p[3] / 2);
+    if (it.size) add(ax, ay, az, Math.max(...it.size) / 2);
+    const rings = (r: unknown) => (Array.isArray(r) ? (Array.isArray(r[0]) && typeof r[0][0] === 'number' ? [r] : r) : []) as Vec2[][];
+    for (const g of [...rings(it.rings), ...rings(it.front)]) for (const [x, z] of g) add(ax + x, ay, az + z);
+    for (const g of rings(it.side)) for (const [y, z] of g) add(ax, ay + y, az + z);
+  }
+  return Math.max(1, ...lo.map((v, k) => hi[k] - v).filter(Number.isFinite));
+}
+
+// ---------------------------------------------------------------- models
+
+export interface ModelChange {
+  vars?: Record<string, number | string>;
+  parts?: PartSpec[];
+  remove?: string[];
+}
+export interface ModelReport {
+  made: Array<{ ref: string; ids: string[]; changed: boolean }>;
+  errors: string[];
+  warnings: string[];
+  vars: Record<string, number>;
+}
+
+/** The parts with a ref each: given ones kept, the rest named from their name or shape. */
+function withRefs(parts: PartSpec[], taken: Set<string>): PartSpec[] {
+  return parts.map((p, i) => {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`parts[${i}] must be an object with a shape`);
+    let ref = typeof p.ref === 'string' && p.ref ? p.ref : '';
+    if (!ref) {
+      const base = String(p.name ?? p.shape ?? 'group').replace(/\{[^}]*\}/g, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'part';
+      ref = base;
+      for (let n = 2; taken.has(ref); n++) ref = `${base}_${n}`;
+    }
+    taken.add(ref);
+    return { ...p, ref };
+  });
+}
+
+/** A program with changes put in: sizes set, parts replaced by ref or added, parts removed. */
+export function changeProgram(old: ModelProgram | undefined, ch: ModelChange): { program: ModelProgram; sent: Set<string>; gone: string[] } {
+  const program: ModelProgram = old ? structuredClone(old) : { vars: {}, parts: [], made: {} };
+  Object.assign(program.vars, ch.vars ?? {});
+  const gone = (ch.remove ?? []).filter((ref) => program.parts.some((p) => p.ref === ref));
+  for (const ref of ch.remove ?? []) if (!gone.includes(ref)) throw new Error(`remove: the model has no part "${ref}" (it has ${program.parts.map((p) => p.ref).join(', ') || 'none'})`);
+  program.parts = program.parts.filter((p) => !gone.includes(p.ref as string));
+  const parts = withRefs(ch.parts ?? [], new Set(program.parts.map((p) => p.ref as string)));
+  const seen = new Set<string>();
+  for (const p of parts) {
+    const ref = p.ref as string;
+    if (seen.has(ref)) throw new Error(`two parts are called "${ref}": give each its own ref`);
+    seen.add(ref);
+    const i = program.parts.findIndex((q) => q.ref === ref);
+    if (i < 0) program.parts.push(p);
+    // a part sent again with only some settings keeps the rest
+    else program.parts[i] = p.shape || p.parts ? p : Object.fromEntries(Object.entries({ ...program.parts[i], ...p }).filter(([, v]) => v !== null));
+  }
+  return { program, sent: seen, gone };
+}
+
+/** How a body was left, to tell later whether the person changed it by hand. */
+function leftAs(doc: Doc, ids: string[]): string {
+  let h = 5381;
+  for (const id of ids) {
+    const n = doc.nodes[id];
+    if (!n) return 'gone';
+    const t = JSON.stringify([n.position, n.rotation, n.color ?? null, n.kind === 'part' ? n.params : n.children, n.edges ?? null]);
+    for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36);
+}
+
+/** Notes that a part's bodies now are what the model says, after both were changed the same way. */
+export function asBuilt(doc: Doc, program: ModelProgram, ref: string): void {
+  const p = program.parts.find((q) => q.ref === ref), was = program.made[ref];
+  if (!p || !was) return;
+  try { was.key = partKey(program, p, resolvePart(p, resolveVars(program.vars), doc.outlines ?? {})); } catch { was.key = ''; }
+  was.left = leftAs(doc, was.ids);
+}
+
+function renameNode(doc: Doc, from: string, to: string) {
+  if (from === to || doc.nodes[to]) return;
+  const n = doc.nodes[from];
+  delete doc.nodes[from];
+  n.id = to;
+  doc.nodes[to] = n;
+  doc.order = doc.order.map((o) => (o === from ? to : o));
+  if (n.kind !== 'part') for (const k of n.children) doc.nodes[k].parent = to;
+}
+
+/**
+ * Builds a model, or rebuilds what a change to it touches, in the given draft.
+ * A part that cannot be made is reported and the rest still are.
+ */
+export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch: ModelChange): ModelReport {
+  const old = doc.models?.[name];
+  const { program, sent, gone } = changeProgram(old, ch);
+  if (!program.parts.length) throw new Error('the model has no parts: give parts');
+  const vars = resolveVars(program.vars);
+  const m: Maker = { engine, warnings: [], bodies: (ref) => program.made[ref]?.ids };
+  const errors: string[] = [];
+  const made: ModelReport['made'] = [];
+  const first = doc.order.findIndex((id) => Object.values(old?.made ?? {}).some((x) => x.ids.includes(id)));
+  for (const ref of gone) { deleteNodes(doc, (old?.made[ref]?.ids ?? []).filter((id) => doc.nodes[id])); delete program.made[ref]; }
+  for (const p of program.parts) {
+    const ref = p.ref as string;
+    const was = program.made[ref];
+    try {
+      const list = resolvePart(p, vars, doc.outlines ?? {});
+      const key = partKey(program, p, list);
+      if (was && was.key === key && !(sent.has(ref) && was.ids.some((id) => !doc.nodes[id]))) { made.push({ ref, ids: was.ids.filter((id) => doc.nodes[id]), changed: false }); continue; }
+      const nodesBefore = new Set(Object.keys(doc.nodes));
+      let ids: string[] = [];
+      try {
+        ids = list.flatMap((c) => makePart(doc, m, c));
+        if (p.as_one && !p.parts && ids.length > 1) { const nm = doc.nodes[ids[0]].name; const look = doc.nodes[ids[0]]; const one = combine(doc, 'union', ids[0], ids.slice(1)); Object.assign(doc.nodes[one], { name: nm, color: look.color ?? null, material: look.material }); ids = [one]; }
+      } catch (e) {
+        deleteNodes(doc, Object.keys(doc.nodes).filter((id) => !nodesBefore.has(id)));
+        throw e;
+      }
+      if (was) {
+        const there = was.ids.filter((id) => doc.nodes[id]);
+        if (there.length && leftAs(doc, was.ids) !== was.left) m.warnings.push(`${ref} had been changed by hand since it was made; it was made again from the model, so that change is gone.`);
+        const names = there.map((id) => doc.nodes[id].name);
+        deleteNodes(doc, there);
+        if (was.ids.length === ids.length) { ids.forEach((id, i) => renameNode(doc, id, was.ids[i])); ids = was.ids.map((id, i) => (doc.nodes[id] ? id : ids[i])); }
+        // "Seat 2" while the old one was still there
+        if (names.length === ids.length) ids.forEach((id, i) => { if (doc.nodes[id].name.replace(/ \d+$/, '') === names[i].replace(/ \d+$/, '')) doc.nodes[id].name = names[i]; });
+      }
+      program.made[ref] = { ids, key, left: leftAs(doc, ids) };
+      made.push({ ref, ids, changed: true });
+    } catch (e) {
+      errors.push(`${ref}: ${(e as Error).message}${was ? ' (left as it was)' : ''}`);
+      if (was) made.push({ ref, ids: was.ids.filter((id) => doc.nodes[id]), changed: false });
+    }
+  }
+  if (errors.length && !made.some((x) => x.changed) && !gone.length) throw new Error(errors.join('; '));
+  // the model's bodies together, in the order it lists them
+  const all = made.flatMap((x) => x.ids);
+  const rest = doc.order.filter((id) => !all.includes(id));
+  const at = first < 0 ? rest.length : Math.min(first, rest.length);
+  doc.order = [...rest.slice(0, at), ...all.filter((id) => doc.nodes[id]?.parent === null), ...rest.slice(at)];
+  doc.models = { ...(doc.models ?? {}), [name]: program };
+  return { made, errors, warnings: m.warnings, vars };
+}
+
+/** Which of a model's named sizes each part uses, directly or through other sizes. */
+export function varsUsed(program: ModelProgram): Set<string> {
+  const used = new Set<string>();
+  const words = (v: unknown): void => {
+    if (typeof v === 'string') for (const w of v.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) { if (w in program.vars && !used.has(w)) { used.add(w); words(program.vars[w]); } }
+    else if (Array.isArray(v)) v.forEach(words);
+    else if (v && typeof v === 'object') Object.values(v).forEach(words);
+  };
+  program.parts.forEach(words);
+  return used;
+}
+
+/** Bodies that touch nothing else in the list: how far each is from its nearest neighbour. */
+export function looseBodies(doc: Doc, engine: GeometryEngine, ids: string[], reachMm: number): Array<{ id: string; near: string | null; gap: number }> {
+  const solids = ids.map((id) => ({ id, s: engine.worldSolid(doc, id) })).filter((x) => x.s) as Array<{ id: string; s: NonNullable<ReturnType<GeometryEngine['worldSolid']>> }>;
+  try {
+    if (solids.length < 2) return [];
+    const box = solids.map((x) => x.s.boundingBox());
+    const group = solids.map((_, i) => i);
+    const root = (i: number): number => (group[i] === i ? i : (group[i] = root(group[i])));
+    const close = (i: number, j: number, by: number) => [0, 1, 2].every((k) => box[i].min[k] <= box[j].max[k] + by && box[j].min[k] <= box[i].max[k] + by);
+    for (let i = 0; i < solids.length; i++) for (let j = i + 1; j < solids.length; j++) {
+      if (root(i) === root(j) || !close(i, j, 0.06)) continue;
+      if (solids[i].s.minGap(solids[j].s, 0.06) <= 0.05) group[root(i)] = root(j);
+    }
+    const vol = new Map<number, number>();
+    solids.forEach((x, i) => vol.set(root(i), (vol.get(root(i)) ?? 0) + x.s.volume()));
+    const main = [...vol].sort((a, b) => b[1] - a[1])[0][0];
+    const out: Array<{ id: string; near: string | null; gap: number }> = [];
+    const told = new Set<number>();
+    for (let i = 0; i < solids.length; i++) {
+      const g = root(i);
+      if (g === main || told.has(g)) continue;
+      told.add(g);
+      let best = { near: null as string | null, gap: Infinity };
+      // between their boxes first, then exactly for the nearest when that is quick
+      const apartBy = (j: number) => Math.hypot(...[0, 1, 2].map((k) => Math.max(0, box[i].min[k] - box[j].max[k], box[j].min[k] - box[i].max[k])));
+      for (let j = 0; j < solids.length; j++) if (root(j) !== g && apartBy(j) < best.gap) best = { near: solids[j].id, gap: apartBy(j) };
+      const j = solids.findIndex((x) => x.id === best.near);
+      if (j >= 0 && best.gap < reachMm && solids[i].s.numTri() * solids[j].s.numTri() < 4e7) best.gap = solids[i].s.minGap(solids[j].s, reachMm);
+      out.push({ id: solids[i].id, ...best });
+    }
+    return out;
+  } finally { solids.forEach((x) => x.s.delete()); }
+}
+
+export const shapeWord = (shape: string) => SHAPE_LABEL[shape as ShapeType] ?? shape;

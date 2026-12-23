@@ -191,7 +191,9 @@ export class App {
       {
         store: this.store,
         engine: this.engine,
-        capture: (view, ids) => this.viewport.capture({ view: view as never, ids }),
+        capture: (view, ids) => (typeof view === 'object' && 'camera' in view
+          ? this.viewport.capturePhoto(view.camera, view.crop, view.width, ids)
+          : this.viewport.capture({ view: view as never, ids })),
         focus: (ids) => {
           this.store.select(ids);
           if (ids.length) this.viewport.fitSelection();

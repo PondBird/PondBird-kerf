@@ -49,6 +49,23 @@ describe('cleaner traced outlines', () => {
     expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(1);
   });
 
+  it('leaves the gap between two legs open, and closes what a highlight eats into', () => {
+    const w = 400, h = 300, paint = (at: (x: number, y: number) => number) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; data[i] = data[i + 1] = data[i + 2] = at(x + 0.5, y + 0.5); data[i + 3] = 255; }
+      return { data, width: w, height: h };
+    };
+    // two dark legs from one top, leaning apart: the gap starts at nothing and widens slowly
+    const gap = (y: number) => 0.06 * (y - 80);
+    const legs = findSubject(paint((x, y) => (y > 50 && y < 270 && Math.abs(x - 200) < 30 + gap(y) && Math.abs(x - 200) > gap(y) ? 40 : 240)));
+    // four pixels wide at y = 113 and seven at y = 138: both narrower than what is closed
+    for (const y of [138, 160, 200, 260]) expect(legs.mask.data[y * w + 200], `gap at ${y}`).toBe(0);
+    expect(legs.mask.data[70 * w + 200]).toBe(1);
+    // a slit into a grey block where the light fades to the background's own white
+    const shiny = findSubject(paint((x, y) => (y > 60 && y < 240 && x > 100 && x < 300 ? Math.max(150, 240 - 22 * Math.max(Math.abs(x - 200) - 0.5, (y - 100) / 6, 0)) : 240)));
+    expect(shiny.mask.data[90 * w + 200]).toBe(1);
+  });
+
   it('a plain background is no checkerboard', () => {
     const data = new Uint8ClampedArray(200 * 100 * 4).fill(240);
     expect(detectChecker({ data, width: 200, height: 100 })).toBeNull();

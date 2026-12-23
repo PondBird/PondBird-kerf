@@ -3,20 +3,27 @@
  * decoded to pixels, and the images it sends back to Claude (a trace drawn over
  * the picture; the picture with the design's outline beside a render of it).
  */
-import type { Vec2 } from '../core/types';
+import type { Vec2, Vec3 } from '../core/types';
 import type { ChatImage } from './types';
-import type { Pixels } from './vision';
+import { shrinkPixels, type Pixels } from './vision';
+import type { PhotoCamera } from './camera';
 
 /** An attached picture the image tools can read. */
 export interface PictureRef {
   name: string;
   width: number;
   height: number;
-  /** The picture's pixels, scaled to at most `maxSide` on the longer side. */
+  /** The picture's pixels, scaled to at most `maxSide` on the longer side (from the finest copy kept). */
   pixels(maxSide: number): Promise<Pixels>;
+  /** The camera it was taken with, once match_camera has found it. */
+  camera?: PhotoCamera;
+  /** The direction the assistant judged it to be taken from: weighed against how well rough shapes fit. */
+  judged?: Vec3;
+  /** A face straightened from another picture: what it shows, and mm per pixel. */
+  face?: { of: string; plane: { axis: 'x' | 'y' | 'z'; at: number }; mm: number };
 }
 
-function canvas(w: number, h: number): { el: HTMLCanvasElement | OffscreenCanvas; g: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D } {
+export function canvas(w: number, h: number): { el: HTMLCanvasElement | OffscreenCanvas; g: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D } {
   const el = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
   const g = el.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
   if (!g) throw new Error('This browser cannot read pictures here.');
@@ -38,7 +45,7 @@ export function pictureRef(img: ChatImage): PictureRef {
       let p = cache.get(maxSide);
       if (!p) {
         p = (async () => {
-          const bmp = await createImageBitmap(img.blob);
+          const bmp = await createImageBitmap(img.full && maxSide > Math.max(img.width, img.height) ? img.full : img.blob);
           const s = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
           const w = Math.max(1, Math.round(bmp.width * s)), h = Math.max(1, Math.round(bmp.height * s));
           const { g } = canvas(w, h);
@@ -56,15 +63,30 @@ export function pictureRef(img: ChatImage): PictureRef {
   return ref;
 }
 
+/** A picture made in the page (a face straightened, a part cut out), for the picture tools. */
+export function madePicture(name: string, px: Pixels, extra: Partial<PictureRef> = {}): PictureRef {
+  const cache = new Map<number, Pixels>();
+  return {
+    name, width: px.width, height: px.height, ...extra,
+    async pixels(maxSide) {
+      const s = Math.min(1, maxSide / Math.max(px.width, px.height));
+      if (s >= 1) return px;
+      let small = cache.get(maxSide);
+      if (!small) { small = shrinkPixels(px, Math.max(1, Math.round(px.width * s)), Math.max(1, Math.round(px.height * s))); cache.set(maxSide, small); }
+      return small;
+    },
+  };
+}
+
 /** Pixels onto a canvas, through an ImageData. */
-function put(px: Pixels): HTMLCanvasElement | OffscreenCanvas {
+export function put(px: Pixels): HTMLCanvasElement | OffscreenCanvas {
   const { el, g } = canvas(px.width, px.height);
   const data = new ImageData(new Uint8ClampedArray(px.data), px.width, px.height);
   g.putImageData(data, 0, 0);
   return el;
 }
 
-async function toDataUrl(el: HTMLCanvasElement | OffscreenCanvas): Promise<string> {
+export async function toDataUrl(el: HTMLCanvasElement | OffscreenCanvas): Promise<string> {
   if ('convertToBlob' in el) {
     const blob = await el.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
     return new Promise((resolve, reject) => {
@@ -211,7 +233,7 @@ export async function drawInspect(px: Pixels, box: { x0: number; y0: number; x1:
   return toDataUrl(el);
 }
 
-async function loadImage(url: string): Promise<ImageBitmap> {
+export async function loadImage(url: string): Promise<ImageBitmap> {
   const blob = await (await fetch(url)).blob();
   return createImageBitmap(blob);
 }

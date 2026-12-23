@@ -1,5 +1,5 @@
 import {
-  AmbientLight, Box3, BufferGeometry, Color, DirectionalLight, EdgesGeometry, Float32BufferAttribute, Group, HemisphereLight,
+  AmbientLight, Box3, BufferGeometry, Camera, Color, DirectionalLight, EdgesGeometry, Float32BufferAttribute, Group, HemisphereLight,
   LineBasicMaterial, LineSegments, Material, Matrix4, Mesh, MeshStandardMaterial, NeutralToneMapping, Object3D,
   OrthographicCamera, PCFShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Raycaster, Scene, ShadowMaterial,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, MeshBasicMaterial, Euler, MathUtils, SRGBColorSpace,
@@ -13,7 +13,7 @@ import type { Store } from '../core/store';
 import type { EvalResult, GeometryEngine } from '../core/kernel';
 import type { DocNode, Vec3 } from '../core/types';
 import { getMaterial } from '../core/materials';
-import { worldMatrix, worldTransform, setWorldTransform, getNode, topLevelOf } from '../core/doc';
+import { descendants, worldMatrix, worldTransform, setWorldTransform, getNode, topLevelOf } from '../core/doc';
 import { applyPushPull, findPushPull, findRound, pushPullLabel, resetDoc, snapPushPull, type PushPull } from '../core/pushpull';
 import type { Doc } from '../core/types';
 import { toBufferGeometry } from '../core/analysis';
@@ -27,6 +27,7 @@ import { PhysicsView } from './physicsview';
 import type { PhysicsModel } from '../physics/model';
 import type { PhysicsWorld } from '../physics/world';
 import type { WorkPlane } from '../core/workplane';
+import type { PhotoCamera } from '../ai/camera';
 
 /** A point clicked on a body while routing a cable, with the face's outward normal (world space). */
 export interface RoutePoint {
@@ -283,11 +284,11 @@ export class Viewport {
     this.scene.add(this.minorGrid, this.majorGrid, axisLines);
   }
 
-  private geometryFor(key: string, solid: import('manifold-3d').Manifold): GeoEntry {
+  private geometryFor(key: string, solid: import('manifold-3d').Manifold, soft = false): GeoEntry {
     let e = this.geoCache.get(key);
     if (!e) {
       const geometry = toBufferGeometry(solid);
-      const edges = new EdgesGeometry(geometry, 24);
+      const edges = new EdgesGeometry(geometry, soft ? 55 : 24);
       e = { geometry, edges, used: true };
       this.geoCache.set(key, e);
     }
@@ -318,7 +319,9 @@ export class Viewport {
       if (!n || !solid) continue;
       seen.add(id);
       const key = result.keys.get(id)!;
-      const geo = this.geometryFor(key, solid);
+      // the surface of a sculpted body is many small facets: only its real creases get a line
+      const soft = [id, ...descendants(doc, id)].some((k) => { const q = doc.nodes[k]; return q.kind === 'part' && q.shape === 'sculpt'; });
+      const geo = this.geometryFor(key, solid, soft);
       const isCutter = n.kind === 'part' && n.shape === 'hole';
       let b = this.bodies.get(id);
       if (!b) {
@@ -413,6 +416,22 @@ export class Viewport {
   }
 
   // ---------------------------------------------------------------- selection
+
+  /** Takes the selection's tint and outlines off for a picture of the design; returns what puts them back. */
+  private withoutTint(): () => void {
+    const back: Array<() => void> = [];
+    for (const b of this.bodies.values()) {
+      if (b.isCutter) continue;
+      const line = b.edges.material as LineBasicMaterial, m = b.mesh.material as MeshStandardMaterial;
+      const color = line.color.clone(), opacity = line.opacity, glow = m.emissiveIntensity;
+      line.color.copy(COLORS.ink);
+      line.opacity = 0.85;
+      if (!this.simMode) m.emissiveIntensity = 0;
+      back.push(() => { line.color.copy(color); line.opacity = opacity; m.emissiveIntensity = glow; });
+    }
+    if (this.ghost) { const g = this.ghost, was = g.visible; g.visible = false; back.push(() => { g.visible = was; }); }
+    return () => back.forEach((f) => f());
+  }
 
   refreshSelection() {
     const doc = this.store.doc;
@@ -1820,6 +1839,7 @@ export class Viewport {
     this.gizmo.getHelper().visible = false;
     const marksVisible = this.dfmGroup.visible;
     this.dfmGroup.visible = false;
+    const tint = this.withoutTint();
     try {
       if (opts.view && opts.view !== 'current') {
         const box = opts.ids?.length ? this.sceneBounds(opts.ids) : this.sceneBounds();
@@ -1847,6 +1867,7 @@ export class Viewport {
       ctx.drawImage(el, 0, 0, width, height);
       return out.toDataURL('image/jpeg', 0.86);
     } finally {
+      tint();
       this.gizmo.getHelper().visible = gizmoVisible;
       this.dfmGroup.visible = marksVisible;
       this.camera.position.copy(saved.pos);
@@ -1856,6 +1877,57 @@ export class Viewport {
       this.controls.target.copy(saved.target);
       this.camera.lookAt(saved.target);
       this.controls.update();
+      this.invalidate();
+    }
+  }
+
+  /**
+   * The bodies as a photo's camera sees them, over the part `crop` ([x0, y0, x1, y1], its pixels) of
+   * its picture, on plain white: no grid, marks or shadows, so it can be set beside the picture.
+   */
+  capturePhoto(cam: PhotoCamera, crop: [number, number, number, number], width = 900, ids?: string[]): string {
+    const [x0, y0, x1, y1] = crop;
+    const el = this.renderer.domElement;
+    const aspect = el.width / Math.max(1, el.height), want = (x1 - x0) / (y1 - y0);
+    // the whole canvas shows the crop with room beside it; the crop is cut out of it after
+    const w = want > aspect ? x1 - x0 : (y1 - y0) * aspect, h = w / aspect;
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    const L = mx - w / 2, R = mx + w / 2, T = my - h / 2, B = my + h / 2;
+    const [r, u, t] = [cam.right, cam.up, cam.toward].map((v) => new Vector3(...v));
+    const box = this.sceneBounds(ids);
+    const reach = box.isEmpty() ? 500 : box.getSize(new Vector3()).length() + box.getCenter(new Vector3()).distanceTo(new Vector3(...cam.centre));
+    const view = new Camera();
+    const c = new Vector3(...cam.centre);
+    if (cam.k > 1e-7) {
+      const D = 1 / cam.k, f = cam.s * D;
+      view.position.copy(c).addScaledVector(r, -(cam.u - cam.cx) / cam.s).addScaledVector(u, (cam.v - cam.cy) / cam.s).addScaledVector(t, D);
+      const near = Math.max(0.02 * D, D - reach), far = D + reach;
+      view.projectionMatrix.makePerspective(((L - cam.cx) * near) / f, ((R - cam.cx) * near) / f, (-(T - cam.cy) * near) / f, (-(B - cam.cy) * near) / f, near, far);
+    } else {
+      view.position.copy(c).addScaledVector(t, 2 * reach);
+      view.projectionMatrix.makeOrthographic((L - cam.u) / cam.s, (R - cam.u) / cam.s, -(T - cam.v) / cam.s, -(B - cam.v) / cam.s, 0.01 * reach, 4 * reach);
+    }
+    view.projectionMatrixInverse.copy(view.projectionMatrix).invert();
+    view.quaternion.setFromRotationMatrix(new Matrix4().makeBasis(r, u, t));
+    view.updateMatrixWorld(true);
+    const hide = [this.gizmo.getHelper(), this.ground, this.minorGrid, this.majorGrid, this.axisLines, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup,
+      ...[...this.bodies].filter(([id]) => ids && !ids.includes(id)).map(([, b]) => b.mesh)];
+    const shown = hide.map((o) => o.visible);
+    hide.forEach((o) => { o.visible = false; });
+    const tint = this.withoutTint();
+    try {
+      this.renderer.render(this.scene, view);
+      const out = document.createElement('canvas');
+      out.width = Math.round(width);
+      out.height = Math.max(1, Math.round((width * (y1 - y0)) / (x1 - x0)));
+      const g = out.getContext('2d')!;
+      g.fillStyle = '#ffffff';
+      g.fillRect(0, 0, out.width, out.height);
+      g.drawImage(el, ((x0 - L) / w) * el.width, ((y0 - T) / h) * el.height, ((x1 - x0) / w) * el.width, ((y1 - y0) / h) * el.height, 0, 0, out.width, out.height);
+      return out.toDataURL('image/jpeg', 0.88);
+    } finally {
+      tint();
+      hide.forEach((o, i) => { o.visible = shown[i]; });
       this.invalidate();
     }
   }

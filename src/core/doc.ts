@@ -1,8 +1,8 @@
 import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
 import type { EdgeCuts,
-  CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3,
+  CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, SculptItem, ShapeParams, ShapeType, Vec2, Vec3,
 } from './types';
-import { PATH_CORNERS, PIPE_ENDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
+import { PATH_CORNERS, PIPE_ENDS, SCULPT_KINDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
 import { cleanPath, pathLength, signedArea2 } from './curves';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
 import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
@@ -16,7 +16,7 @@ export const SHAPE_LABEL: Record<ShapeType, string> = {
   box: 'Box', cylinder: 'Cylinder', tube: 'Tube', cone: 'Cone', sphere: 'Sphere', torus: 'Torus',
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
   wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
-  pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep',
+  pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep', sculpt: 'Sculpt',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -53,6 +53,14 @@ export function defaultParams(shape: ShapeType): ShapeParams {
       smooth: true, wall: 0, open_top: false,
     };
     case 'profile_sweep': return { points: [[-6, -3], [6, -3], [6, 3], [-6, 3]], holes: [], path: [[0, 0, 0], [40, 0, 0], [70, 30, 0], [70, 60, 15]], corners: 'smooth', bend_radius: 15 };
+    case 'sculpt': return {
+      items: [
+        { kind: 'ball', at: [0, 0, 16], size: [46, 32, 32] },
+        { kind: 'ball', at: [17, 0, 38], size: [24, 22, 22] },
+        { kind: 'limb', path: [[-16, 0, 18, 14], [-26, 0, 28, 8], [-32, 0, 40, 4]] },
+      ],
+      blend: 8, detail: 0,
+    };
   }
 }
 
@@ -88,6 +96,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   pipe: ['diameter', 'wall', 'ends', 'corners', 'bend_radius', 'path'],
   loft: ['profiles', 'smooth', 'wall', 'open_top'],
   profile_sweep: ['points', 'holes', 'corners', 'bend_radius', 'path'],
+  sculpt: ['items', 'blend', 'detail'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -369,6 +378,17 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       }
       break;
     }
+    case 'sculpt': {
+      const list = p.items;
+      if (!Array.isArray(list) || !list.length) throw new Error('items must be a list of at least 1 form, each { kind, ... }');
+      if (list.length > 200) throw new Error(`A sculpt takes at most 200 items (got ${list.length}): make it in several bodies`);
+      out.items = list.map((it, i) => sculptItem(`items[${i}]`, it));
+      if ((out.items[0].op ?? 'add') !== 'add') throw new Error('items[0] must add material: there is nothing to cut yet');
+      out.blend = nonNeg('blend', p.blend);
+      out.detail = nonNeg('detail', p.detail);
+      if (out.detail > 0 && out.detail < 0.05) throw new Error('detail must be at least 0.05 mm (or 0 to choose it by the size)');
+      break;
+    }
     case 'belt': {
       out.width = pos('width', p.width);
       out.thickness = pos('thickness', p.thickness);
@@ -405,6 +425,72 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
   return out;
 }
 
+/** One form of a sculpt, checked: only the settings its kind uses are kept. */
+function sculptItem(name: string, it: SculptItem): SculptItem {
+  if (!it || typeof it !== 'object') throw new Error(`${name} must be an object with a kind`);
+  const out: SculptItem = { kind: oneOf(`${name}.kind`, it.kind, SCULPT_KINDS) };
+  const triple = (key: string, v: unknown, above?: number): Vec3 => {
+    if (!Array.isArray(v) || v.length !== 3 || !v.every((c) => typeof c === 'number' && Number.isFinite(c))) throw new Error(`${name}.${key} must be [x, y, z] numbers`);
+    if (above !== undefined && v.some((c) => c <= above)) throw new Error(`${name}.${key} must be greater than ${above}`);
+    return [v[0], v[1], v[2]];
+  };
+  const rings = (key: string, v: unknown): Vec2[][] => {
+    // one outline may be given bare
+    const list = Array.isArray(v) && Array.isArray(v[0]) && typeof v[0][0] === 'number' ? [v] : v;
+    if (!Array.isArray(list) || !list.length) throw new Error(`${name}.${key} must be a list of outlines, each a list of points`);
+    return list.map((r, k) => {
+      const pts = polygon(`${name}.${key}[${k}]`, r);
+      if (pts.length > 600) throw new Error(`${name}.${key}[${k}] has ${pts.length} points; use at most 600`);
+      hasArea(`${name}.${key}[${k}]`, pts);
+      return pts;
+    });
+  };
+  if (it.op && it.op !== 'add') out.op = oneOf(`${name}.op`, it.op, ['add', 'cut', 'keep'] as const);
+  if (it.at) out.at = triple('at', it.at);
+  if (it.turn?.some((v) => v)) out.turn = triple('turn', it.turn);
+  if (it.stretch?.some((v) => v !== 1)) out.stretch = triple('stretch', it.stretch, 0);
+  if (it.blend !== undefined && it.blend !== null) out.blend = nonNeg(`${name}.blend`, it.blend);
+  if (it.mirror) out.mirror = oneOf(`${name}.mirror`, it.mirror, ['x', 'y', 'z'] as const);
+  switch (out.kind) {
+    case 'torus':
+      out.size = triple('size', it.size, 0);
+      if (out.size[2] * 2 >= Math.min(out.size[0], out.size[1])) throw new Error(`${name}.size: the ring's thickness must be less than half its width`);
+      break;
+    case 'box':
+    case 'cylinder':
+      if (it.round) out.round = nonNeg(`${name}.round`, it.round);
+      if (it.taper !== undefined && it.taper !== 1) out.taper = Math.max(0.02, nonNeg(`${name}.taper`, it.taper));
+      out.size = triple('size', it.size, 0);
+      break;
+    case 'ball':
+      out.size = triple('size', it.size, 0);
+      break;
+    case 'limb': {
+      const path = it.path;
+      if (!Array.isArray(path) || path.length < 2) throw new Error(`${name}.path must be a list of at least 2 [x, y, z, thickness] points`);
+      out.path = path.map((q, k) => {
+        if (!Array.isArray(q) || q.length !== 4 || !q.every((c) => typeof c === 'number' && Number.isFinite(c)) || q[3] <= 0) throw new Error(`${name}.path[${k}] must be [x, y, z, thickness], with a thickness over 0`);
+        return [q[0], q[1], q[2], q[3]];
+      });
+      break;
+    }
+    case 'outline':
+      out.rings = rings('rings', it.rings);
+      out.depth = pos(`${name}.depth`, it.depth);
+      if (it.puff) out.puff = Math.min(1, nonNeg(`${name}.puff`, it.puff));
+      else if (it.round) out.round = nonNeg(`${name}.round`, it.round);
+      break;
+    case 'views':
+      out.front = rings('front', it.front);
+      if (it.side) out.side = rings('side', it.side);
+      if (it.top) out.top = rings('top', it.top);
+      if (!it.side && !it.top) out.depth = pos(`${name}.depth`, it.depth);
+      if (it.squareness !== undefined) out.squareness = Math.min(1, nonNeg(`${name}.squareness`, it.squareness));
+      break;
+  }
+  return out;
+}
+
 const fmtMm = (v: number) => String(Math.round(v * 100) / 100);
 
 function stripUndefined<T extends object>(o: T): Partial<T> {
@@ -424,7 +510,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
   gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
-  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp',
+  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu',
 };
 
 export function newId(doc: Doc, kind: string): string {

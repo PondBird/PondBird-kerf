@@ -16,11 +16,11 @@ type Call = { input: { role: string; content: string }[]; opts: { tools?: Sample
  * A stand-in for the Claude runtime whose `sample` runs the given steps through run_steps.
  * Kerf looks the capability up once, so one stand-in is installed and each test swaps its script.
  */
-let current: { rounds: unknown[][]; tools?: boolean; images?: boolean; error?: unknown; calls: Call[]; results: string[] };
+let current: { rounds: unknown[][]; byCall?: unknown[][][]; tools?: boolean; images?: boolean; error?: unknown; calls: Call[]; results: string[] };
 const sample = Object.assign(async (input: Call['input'], o: Call['opts'] & { onText?: (u: { text: string; delta: string }) => void }) => {
   current.calls.push({ input, opts: o });
   if (current.error) throw current.error;
-  for (const steps of current.rounds) {
+  for (const steps of current.byCall ? current.byCall[current.calls.length - 1] ?? [] : current.rounds) {
     const tool = o.tools!.find((t) => t.name === 'run_steps')!;
     try {
       current.results.push(String(await tool.execute({ steps }, { signal: new AbortController().signal })));
@@ -40,7 +40,7 @@ const sample = Object.assign(async (input: Call['input'], o: Call['opts'] & { on
 });
 (globalThis as { window?: unknown }).window = { claude: { use: async (name: string) => (name === 'sample' ? sample : null) } };
 
-function fakeClaude(rounds: unknown[][], opts: { tools?: boolean; images?: boolean; error?: unknown } = {}) {
+function fakeClaude(rounds: unknown[][], opts: { byCall?: unknown[][][]; tools?: boolean; images?: boolean; error?: unknown } = {}) {
   current = { rounds, ...opts, calls: [], results: [] };
   return current;
 }
@@ -55,7 +55,7 @@ function setup() {
   };
   const ctx = {
     store, engine,
-    capture: () => '',
+    capture: () => 'data:image/jpeg;base64,eA==',
     focus: (ids: string[]) => store.select(ids),
     simulate: (signal?: AbortSignal) => runSimulation(store.doc, engine, undefined, signal),
   };
@@ -240,6 +240,36 @@ describe('pictures for the assistant inside Claude', () => {
     await assistant.send('Make it thicker', events, new AbortController().signal);
     expect(calls[1].opts.images).toBeUndefined();
     expect(calls[1].input.some((t) => t.role === 'user' && t.content.includes('bracket.jpg'))).toBe(true);
+  });
+
+  it('shows Claude what its steps drew with another call, and goes on from there', async () => {
+    const { calls, results } = fakeClaude([], {
+      images: true,
+      byCall: [
+        [[{ op: 'build_model', model: 'bracket', vars: { t: 6 }, parts: [{ ref: 'base', shape: 'box', size: [80, 60, 't'], at: [0, 0, 't/2'] }] }, { op: 'capture_view', view: 'iso' }]],
+        [[{ op: 'build_model', vars: { t: 8 } }]],
+        [],
+      ],
+    });
+    const { store, events, assistant } = setup();
+    const img = picture();
+    await assistant.send('Make this bracket', events, new AbortController().signal, [img]);
+    // the step says the render comes later, and carries no picture data
+    expect(results[0]).toContain('You see it when this reply ends');
+    expect(results[0]).not.toContain('base64');
+    // the second call has the user's picture and the render, and the numbers of the first
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(calls[1].opts.images).toHaveLength(2);
+    expect(calls[1].opts.images![0]).toBe(img.blob);
+    const ask = calls[1].input.at(-1)!.content;
+    expect(ask).toContain("(1) the user's picture; (2) capture_view");
+    expect(ask).toContain('- build_model: {"model":"bracket"');
+    expect(calls[1].input.at(-2)!.content).toContain('[Kerf: steps run during this reply: Built bracket');
+    // the model kept its size by name, so one number changed it
+    expect(store.doc.models!.bracket.vars.t).toBe(8);
+    // and it is all one message in the conversation
+    await assistant.send('Thanks', events, new AbortController().signal);
+    expect(calls.at(-1)!.input.filter((t) => t.role === 'assistant')).toHaveLength(1);
   });
 
   it('says plainly when this view cannot send pictures', async () => {

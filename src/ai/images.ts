@@ -7,6 +7,8 @@ import type { ChatImage } from './types';
 
 const MAX_SIDE = 1568;
 const MAX_PIXELS = 1_150_000;
+/** The copy kept in the page to look closer at and to measure. */
+const FULL_SIDE = 3000;
 /** Bigger files than this are refused before decoding. */
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
@@ -37,22 +39,26 @@ export async function prepareImage(file: Blob, name = 'picture'): Promise<ChatIm
   } catch {
     throw new Error(`${name} could not be opened. Use a JPEG, PNG, WebP or GIF (iPhone HEIC photos: export as JPEG first).`);
   }
-  const s = fitScale(bmp.width, bmp.height);
-  const w = Math.max(1, Math.round(bmp.width * s));
-  const h = Math.max(1, Math.round(bmp.height * s));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const g = canvas.getContext('2d')!;
-  // transparent drawings go on white, as on paper
-  g.fillStyle = '#fff';
-  g.fillRect(0, 0, w, h);
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(bmp, 0, 0, w, h);
+  const draw = (s: number, quality: number): Promise<{ blob: Blob; w: number; h: number }> => {
+    const w = Math.max(1, Math.round(bmp.width * s));
+    const h = Math.max(1, Math.round(bmp.height * s));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const g = canvas.getContext('2d')!;
+    // transparent drawings go on white, as on paper
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, w, h);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(bmp, 0, 0, w, h);
+    return new Promise((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve({ blob: b, w, h }) : reject(new Error(`${name} could not be prepared.`))), 'image/jpeg', quality));
+  };
+  const s = fitScale(bmp.width, bmp.height), big = Math.min(1, FULL_SIDE / Math.max(bmp.width, bmp.height));
+  const { blob, w, h } = await draw(s, 0.88);
+  const full = big > 1.15 * s ? (await draw(big, 0.92).catch(() => null))?.blob : undefined;
   bmp.close();
-  const blob = await new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error(`${name} could not be prepared.`))), 'image/jpeg', 0.88));
-  return { blob, mediaType: 'image/jpeg', base64: await blobToBase64(blob), url: URL.createObjectURL(blob), name, width: w, height: h };
+  return { blob, mediaType: 'image/jpeg', base64: await blobToBase64(blob), url: URL.createObjectURL(blob), name, width: w, height: h, ...(full ? { full } : {}) };
 }
 
 /**
@@ -63,5 +69,5 @@ export async function prepareImage(file: Blob, name = 'picture'): Promise<ChatIm
 export function imageNote(images: ChatImage[], first = 1): string {
   if (!images.length) return '';
   const names = images.map((i, k) => `picture ${first + k} (${i.name}, ${i.width}×${i.height} px)`).join(', ');
-  return `[The user attached ${images.length === 1 ? 'a picture' : `${images.length} pictures`} with this message: ${names}. trace_image and compare_with_image take the picture's number.]`;
+  return `[The user attached ${images.length === 1 ? 'a picture' : `${images.length} pictures`} with this message: ${names}. The picture commands take a picture's number, and places in it as pixels of that size.]`;
 }

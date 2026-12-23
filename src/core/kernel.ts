@@ -6,6 +6,7 @@ import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
+import { sculptSolid } from './sculpt';
 import {
   alignOutline, centreLine, cleanOutline, cross3, dot3, extendPath, pathFrames, resampleOutline, sharpestTurn, smoothProfile, trimPath, unit3,
 } from './curves';
@@ -339,6 +340,17 @@ export function sectionOutline(kind: string, w: number, h: number, t: number): M
   }
 }
 
+/** An outline and its openings (the outside first) grown by some mm, or shrunk by a negative amount. */
+export function offsetOutline(rings: Vec2[][], by: number): Vec2[][] {
+  const { CrossSection: CS } = kernel();
+  return scratch((keep) => {
+    const out = keep(keep(new CS(rings as MVec2[][], 'EvenOdd')).offset(by, 'Round')).toPolygons().map((p) => p.map((q) => [q[0], q[1]] as Vec2));
+    if (!out.length) throw new Error('grow makes the outline vanish');
+    const area = (p: Vec2[]) => Math.abs(p.reduce((n, [x, y], i) => { const [a, b] = p[(i + 1) % p.length]; return n + x * b - a * y; }, 0));
+    return out.sort((a, b) => area(b) - area(a));
+  });
+}
+
 export function buildPart(node: PartNode): Manifold {
   const { Manifold: M, CrossSection: CS } = kernel();
   const p = node.params;
@@ -480,6 +492,8 @@ export function buildPart(node: PartNode): Manifold {
         return profileSweepSolid(p);
       case 'loft':
         return loftSolid(p, keep);
+      case 'sculpt':
+        return sculptSolid(kernel(), p.items!, p.blend ?? 0, p.detail ?? 0);
       case 'belt': {
         // a band round the pulleys: its inside is the hull of their circles, its outside that grown by the thickness
         const inner = keep(CS.hull(p.pulleys!.map(([x, y, r]) => keep(keep(CS.circle(r, Math.max(48, Math.ceil(r * 3)))).translate([x, y])))));
@@ -891,6 +905,16 @@ function partKey(n: PartNode): string {
   return `part:${n.shape}:${JSON.stringify(n.params)}`;
 }
 
+/** The pieces of a body that matter: not the specks and slivers beside them. */
+function mainPieces(m: Manifold, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const parts = m.decompose().map((q) => keep(q));
+  if (parts.length < 2) return m.translate(0, 0, 0);
+  const size = parts.map((q) => ({ q, v: q.volume(), thick: (2 * q.volume()) / Math.max(1e-9, q.surfaceArea()) }));
+  const big = size.reduce((a, b) => (b.v > a.v ? b : a));
+  const kept = size.filter((x) => x.v >= 0.004 * big.v && x.thick >= 0.25 * big.thick).map((x) => x.q);
+  return kernel().Manifold.compose(kept);
+}
+
 /**
  * Evaluates the feature tree. Solids are cached by a structural key, so moving a
  * top-level body or renaming anything never recomputes geometry, and changing
@@ -909,7 +933,7 @@ export class GeometryEngine {
     if (n.kind === 'part') key = partKey(n);
     else {
       const kids = n.children.map((c) => `${this.innerKey(doc, c, memo)}@${JSON.stringify([getNode(doc, c).position, getNode(doc, c).rotation])}`);
-      key = n.kind === 'combine' ? `combine:${n.op}(${kids.join('|')})` : `pattern:${JSON.stringify(n.pattern)}(${kids.join('|')})`;
+      key = n.kind === 'combine' ? `combine:${n.op}${n.tidy ? ',tidy' : ''}(${kids.join('|')})` : `pattern:${JSON.stringify(n.pattern)}(${kids.join('|')})`;
     }
     if (n.edges?.length) key += `|edges:${JSON.stringify(n.edges)}`;
     memo.set(id, key);
@@ -975,7 +999,7 @@ export class GeometryEngine {
         const validTools = tools.filter((t): t is Manifold => !!t);
         if (validTools.length === 0) return target.translate(0, 0, 0);
         if (n.op === 'union') return M.union([target, ...validTools]);
-        if (n.op === 'subtract') return M.difference([target, ...validTools]);
+        if (n.op === 'subtract') return n.tidy ? mainPieces(keep(M.difference([target, ...validTools])), keep) : M.difference([target, ...validTools]);
         return M.intersection([target, ...validTools]);
       }
       const solids = placed.filter((p): p is Manifold => !!p);
