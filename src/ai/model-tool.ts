@@ -5,15 +5,17 @@
  */
 import { z } from 'zod';
 import { buildProgram, looseBodies } from '../core/program';
+import { sayJoint } from '../core/joints';
 import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
-import type { Doc, ModelProgram, PartSpec } from '../core/types';
+import type { Doc, Joint, ModelProgram, PartSpec } from '../core/types';
 
 export const modelSchemas = {
   build_model: z.object({
     model: z.string().describe('A short name for it, such as "chair". The same name again changes that model').optional(),
     vars: z.record(z.string(), z.union([z.number(), z.string()])).describe('Named sizes in mm, e.g. {"W": 420, "seat_h": 450, "leg": 32, "inner": "W - 2*leg"}').optional(),
     parts: z.array(z.record(z.string(), z.unknown())).describe('The parts, each an object as described. When changing a model, only the parts that are new or different').optional(),
-    remove: z.array(z.string()).describe('Refs of parts to take out of an existing model').optional(),
+    joints: z.array(z.record(z.string(), z.unknown())).describe('How its parts move, each an object as described (wheels, propellers, hinges, pistons, arms). When changing a model, only the joints that are new or different; an empty list takes them all away').optional(),
+    remove: z.array(z.string()).describe('Refs of parts or joints to take out of an existing model').optional(),
   }),
 };
 
@@ -33,13 +35,27 @@ export const PART_GUIDE = `Any number may be an expression in the named sizes: "
 - An outline saved by outline_in_picture or trace_image is "@name", or {"trace": "name", "scale": 1, "move": [a, b], "grow": -2} moved, scaled or grown.
 - "cut": [parts] takes shapes away, "add": [parts] joins them on, "keep": [parts] keeps only what lies inside them; each entry is written like a part, in the same coordinates. "round": 2 or {"size": 2, "which": "top"} and "bevel" work on the finished part's edges.
 - "mirror": "x" (or ["x","y"]) adds the mirrored copy across x = 0 (or "mirror_at"). "repeat": 6 makes copies with i = 0 to 5 in its expressions, {"i": 4, "j": 3} a grid, {"x": [0, 30, 75]} given values; "as_one": true joins them into one body.
-- A group: {"ref": "wheel", "parts": [...], "at": [...], "turn": [...], "repeat", "mirror"} places several parts together, each keeping its colour.`;
+- A group: {"ref": "wheel", "parts": [...], "at": [...], "turn": [...], "repeat", "mirror"} places several parts together, each keeping its colour.
+- "weighs": what one copy of the part (or group) really weighs in kg, for Simulate, when it is drawn solid but the real thing is hollow (a car body 900, a drone's shell 0.2).`;
+
+/** How a joint is written: shared by build_model, add_joints and the instructions. */
+export const JOINT_GUIDE = `Each joint is an object: "part" (what moves: a ref, or a list that moves together) and one of "turns_on", "slides_on" or "fixed_to" (the ref of what carries it, or "ground"). Everything else in the model is fixed to what carries the moving parts by itself, so trim, lights and seats stay on without being merged into the body.
+- turns_on: wheels, propellers, gears, cranks, doors, arms, levers. A round part (or a repeated or mirrored one, each copy getting its own joint) needs nothing more: its axle is its own axis through its own middle. Anything else needs "axis" (x, y, z, -x, -y, -z or a direction) and "at" [x, y, z], a point on its hinge line.
+- slides_on: pistons, drawers, lifts, plungers. Needs "axis", the way it goes.
+- fixed_to: only for a part that belongs to another than the main body (a lamp on a moving arm), or to hold a stand to the "ground". What touches only a moving part goes with it without being told.
+- What drives it: "rpm" (turning) or "mm_s" (sliding), negative the other way, runs it all the time; with "swing": true it goes back and forth over its "range" [from, to] (degrees or mm from where it is drawn); with "to": 40 it goes there and stays; with "keys": ["q", "a"] the user moves it by holding those keys. No drive leaves it free. Its strength is worked out from the weight it moves; give "torque" (N·m) or "force" (N) only to set a real one.
+- Wheels: "toward": "-y" (the way the vehicle goes, usually its front) with "rpm" on the driven ones: this rolls them the right way whichever way their axles point, and lets the arrow keys drive. "steer": 30 on the ones that steer, degrees each way. Speed in mm/s = rpm × π × diameter / 60, so 500 rpm on a 650 mm wheel is 17 m/s; start with 1 to 5 of its own lengths a second.
+- "follows": "minute_hand", "ratio": -0.0833 turns with an earlier joint as if geared. "range" also limits a free joint. "loose": true with "part" leaves it unattached (a load, a ball). "repeat": 6 makes six joints with i = 0 to 5 for a repeated part whose copies need their own "at" or "axis".`;
 
 export const MODEL_DESCRIPTION = `Builds a whole model in one call from named sizes and a list of parts, each its own body with its colour. The best way to make anything with more than two or three parts, and anything copied from a picture: write every part you can see, with the sizes named, so later corrections are one number. Calling it again with the same model name and only the vars, parts (by ref) or remove that differ rebuilds just those and keeps the rest (send a part with only the settings that change; null drops one). Returns each part's ids and box, parts that failed (the rest are still made), cuts that miss, and bodies left floating.
 
 ${PART_GUIDE}
 
-Example: {"model": "stool", "vars": {"H": 450, "R": 160, "t": 30, "splay": 40}, "parts": [{"ref": "seat", "shape": "revolve", "profile": [["R-8", 0], ["R", 8], ["R", "t-8"], ["R-10", "t"], [0, "t-6"]], "at": [0, 0, "H-t"], "color": "#b07a45"}, {"ref": "legs", "shape": "cone", "bottom_diameter": 22, "top_diameter": 32, "from": ["(R-40+splay)*cos(i*90+45)", "(R-40+splay)*sin(i*90+45)", 0], "to": ["(R-40)*cos(i*90+45)", "(R-40)*sin(i*90+45)", "H-t+2"], "repeat": 4, "name": "Leg {i+1}", "color": "#8a5a30"}, {"ref": "ring", "shape": "torus", "major_diameter": "2*(R-40+splay*0.6)", "minor_diameter": 10, "at": [0, 0, "H*0.4"], "color": "#888888"}]}`;
+"joints" make a machine of it: which parts move, on what, and what drives them. They work in Simulate, and test_motion tries them out.
+${JOINT_GUIDE}
+
+Example: {"model": "stool", "vars": {"H": 450, "R": 160, "t": 30, "splay": 40}, "parts": [{"ref": "seat", "shape": "revolve", "profile": [["R-8", 0], ["R", 8], ["R", "t-8"], ["R-10", "t"], [0, "t-6"]], "at": [0, 0, "H-t"], "color": "#b07a45"}, {"ref": "legs", "shape": "cone", "bottom_diameter": 22, "top_diameter": 32, "from": ["(R-40+splay)*cos(i*90+45)", "(R-40+splay)*sin(i*90+45)", 0], "to": ["(R-40)*cos(i*90+45)", "(R-40)*sin(i*90+45)", "H-t+2"], "repeat": 4, "name": "Leg {i+1}", "color": "#8a5a30"}, {"ref": "ring", "shape": "torus", "major_diameter": "2*(R-40+splay*0.6)", "minor_diameter": 10, "at": [0, 0, "H*0.4"], "color": "#888888"}]}
+Example of a car's joints: "joints": [{"part": "front_wheel", "turns_on": "body", "steer": 30}, {"part": "rear_wheel", "turns_on": "body", "rpm": 300, "toward": "-y"}]`;
 
 /** The numbers given as text in a list, put right: a whole model or its parts may arrive as JSON text. */
 function asParts(v: unknown): PartSpec[] | undefined {
@@ -53,9 +69,10 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const models = Object.keys(store.doc.models ?? {});
   const name = input.model ?? (input.parts?.some((p: PartSpec) => p.shape || p.parts) ? (models.length ? models[models.length - 1] : 'model') : models[models.length - 1]);
   if (!name) return fail('Could not build', 'The model has no parts yet: give parts.');
+  const jointsOnly = input.joints !== undefined && !input.parts?.length;
   if (!store.doc.models?.[name] && !input.parts?.length) return fail('Could not build', `There is no model "${name}" yet${models.length ? ` (there is ${models.join(', ')})` : ''}: give its parts.`);
   const was = !!store.doc.models?.[name];
-  const rep = store.apply(`${was ? 'Change' : 'Build'} ${name}`, (d: Doc) => buildProgram(d, engine, name, { vars: input.vars, parts: asParts(input.parts), remove: input.remove }));
+  const rep = store.apply(`${was ? 'Change' : 'Build'} ${name}`, (d: Doc) => buildProgram(d, engine, name, { vars: input.vars, parts: asParts(input.parts), joints: input.joints, remove: input.remove }));
   const doc = store.doc;
   const ids = rep.made.flatMap((m) => m.ids).filter((id) => doc.nodes[id]);
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
@@ -64,7 +81,9 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const size = Math.max(...hi.map((v, k) => v - lo[k]));
   const warnings = [...rep.warnings];
   if (ids.length > 1 && ids.length <= 400) {
-    const loose = looseBodies(doc, engine, ids, Math.max(2, 0.02 * size));
+    // what joints hold need not touch: a wheel stands clear of its arch
+    const held = new Set((doc.joints ?? []).flatMap((j) => [...j.parts, ...(j.on ? [j.on] : [])]));
+    const loose = looseBodies(doc, engine, ids, Math.max(2, 0.02 * size)).filter((l) => !held.has(l.id));
     for (const l of loose.slice(0, 12)) warnings.push(`${doc.nodes[l.id].name} (${l.id}) touches nothing${l.near ? `: ${r(l.gap, 1)} mm from ${doc.nodes[l.near].name}` : ''}.`);
     if (loose.length > 12) warnings.push(`${loose.length - 12} more bodies touch nothing.`);
   }
@@ -78,10 +97,23 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const data = {
     model: name, id: ids[0], size_mm: hi.map((v, k) => r(v - lo[k], 1)), from: lo.map((v) => r(v, 1)), to: hi.map((v) => r(v, 1)),
     bodies: ids.length, parts: was && parts.length > 30 ? parts.filter((p) => 'rebuilt' in p) : parts,
+    ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), try_it: 'Run test_motion to see that it really moves.' } : {}),
     ...(rep.notes.length ? { laid_out: rep.notes } : {}), ...(rep.errors.length ? { failed: rep.errors } : {}), ...(warnings.length ? { warnings } : {}),
   };
-  const what = was ? `Changed ${name}: ${changed} part${changed === 1 ? '' : 's'} rebuilt` : `Built ${name}: ${ids.length} bod${ids.length === 1 ? 'y' : 'ies'}`;
+  const moving = rep.joints.filter((j) => j.kind !== 'fixed').length;
+  const what = was && jointsOnly && !changed ? `${name}: ${moving} moving joint${moving === 1 ? '' : 's'}` : was ? `Changed ${name}: ${changed} part${changed === 1 ? '' : 's'} rebuilt` : `Built ${name}: ${ids.length} bod${ids.length === 1 ? 'y' : 'ies'}`;
   return ok(`${what}${rep.errors.length ? `, ${rep.errors.length} failed` : ''}`, data);
+}
+
+/** Joints in words, those that say the same told once. */
+export function saidJoints(doc: Doc, joints: Joint[]): string[] {
+  const lines = new Map<string, string[]>();
+  for (const j of joints) {
+    const say = sayJoint(doc, j);
+    lines.set(say, [...(lines.get(say) ?? []), j.kind === 'fixed' ? (j.parts.length > 3 ? `${j.parts.length} parts` : j.parts.map((p) => doc.nodes[p]?.name ?? p).join(', ')) : `${j.name} (${j.id})`]);
+  }
+  const all = [...lines].map(([say, who]) => `${who.length > 8 ? `${who.slice(0, 7).join(', ')} and ${who.length - 7} more` : who.join(', ')}: ${say}`);
+  return all.length > 40 ? [...all.slice(0, 40), `${all.length - 40} more`] : all;
 }
 
 /** The models in a design, short enough to go with every message. */
@@ -92,8 +124,10 @@ export function describeModels(doc: Doc): string {
   });
   const outlines = kept.length ? `\nOutlines kept for build_model: ${kept.join(', ')}` : '';
   const list = Object.entries(doc.models ?? {}).filter(([, m]) => Object.values(m.made).some((x) => x.ids.some((id) => doc.nodes[id])));
-  if (!list.length) return outlines;
-  const short = (m: ModelProgram) => ({ vars: m.vars, parts: m.parts.map((p) => ({ ref: p.ref, ids: (m.made[p.ref as string]?.ids ?? []).slice(0, 4), ...(JSON.stringify(p).length < 260 ? { spec: Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'ref')) } : { shape: p.shape ?? 'group' }) })) });
+  const loose = (doc.joints ?? []).filter((j) => !j.from);
+  const moves = loose.length ? `\nJoints: ${saidJoints(doc, loose).join('; ')}` : '';
+  if (!list.length) return moves + outlines;
+  const short = (m: ModelProgram) => ({ vars: m.vars, ...(m.joints ? { joints: m.joints } : {}), parts: m.parts.map((p) => ({ ref: p.ref, ids: (m.made[p.ref as string]?.ids ?? []).slice(0, 4), ...(JSON.stringify(p).length < 260 ? { spec: Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'ref')) } : { shape: p.shape ?? 'group' }) })) });
   const text = JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, short(m)])));
-  return `\nModels made with build_model (change them there by ref or size): ${text.length > 9000 ? JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, { vars: m.vars, refs: m.parts.map((p) => p.ref) }]))) : text}${outlines}`;
+  return `\nModels made with build_model (change them there by ref or size): ${text.length > 9000 ? JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, { vars: m.vars, refs: m.parts.map((p) => p.ref), ...(m.joints ? { joints: m.joints } : {}) }]))) : text}${moves}${outlines}`;
 }

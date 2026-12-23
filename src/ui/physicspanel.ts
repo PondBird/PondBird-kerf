@@ -1,5 +1,6 @@
 import type { App } from '../app';
-import type { PhysicsBodySetting } from '../core/types';
+import type { Joint, JointSpec, PhysicsBodySetting } from '../core/types';
+import { sayJoint } from '../core/joints';
 import { getMaterial, SOFT_E } from '../core/materials';
 import { componentOf } from '../core/components';
 import { topLevelOf } from '../core/doc';
@@ -15,6 +16,9 @@ const DIR_NAME: Record<(typeof DIRS)[number], string> = {
   '+x': 'Along +X', '-x': 'Along −X', '+y': 'Along +Y', '-y': 'Along −Y', '+z': 'Up (+Z)', '-z': 'Down (−Z)',
 };
 
+/** Letters for joints moved by hand: above and below each other on a keyboard. */
+const KEY_PAIRS: [string, string][] = [['q', 'a'], ['w', 's'], ['e', 'd'], ['r', 'f'], ['t', 'g'], ['y', 'h'], ['u', 'j'], ['i', 'k'], ['o', 'l']];
+
 const gText = (g: number) => `${Number(g.toFixed(2))} m/s²`;
 const speedText = (mms: number) => (mms >= 1000 ? `${Number((mms / 1000).toFixed(2))} m/s` : `${Math.round(mms)} mm/s`);
 
@@ -28,6 +32,10 @@ export function createPhysicsPanel(app: App) {
   /** Live figures for the selected part, filled in as the physics runs. */
   let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; belt?: { index: number; el: HTMLElement } } | null = null;
   let behind: HTMLElement | null = null;
+  /** What each joint is doing, filled in as the physics runs. */
+  let liveJoints: { id: string; turn: boolean; driven: boolean; el: HTMLElement }[] = [];
+  /** The "make it move" form being filled in, for one part. */
+  let making: { id: string; how: 'turns_on' | 'slides_on' | 'fixed_to'; on: string; axis: string; at: string } | null = null;
   let lastTick = 0;
 
   const fig = (label: string, value: HTMLElement | string) => h('div', { class: 'rn-fig' }, h('dt', {}, label), h('dd', {}, value));
@@ -73,7 +81,7 @@ export function createPhysicsPanel(app: App) {
       id: 'ph-hold',
       onchange: () => app.setPhysicsBody(id, { hold: sel.value === 'auto' ? undefined : (sel.value as PhysicsBodySetting['hold']) }),
     },
-    h('option', { value: 'auto', selected: !s.hold || s.hold === 'auto' }, 'Joined to the parts it touches'),
+    h('option', { value: 'auto', selected: !s.hold || s.hold === 'auto' }, (app.store.doc.joints ?? []).some((j) => j.parts.includes(id) || j.on === id) ? 'By its joints' : 'Joined to the parts it touches'),
     h('option', { value: 'loose', selected: s.hold === 'loose' }, 'Loose: rests on and knocks into parts'),
     h('option', { value: 'fixed', selected: s.hold === 'fixed' }, 'Fixed in place, like a clamped part'));
     return h('div', { class: 'field' }, h('label', { for: 'ph-hold' }, 'Held'), sel);
@@ -107,6 +115,124 @@ export function createPhysicsPanel(app: App) {
     ];
   }
 
+  /** Joints made together (the four wheels of a car) are shown and set together. */
+  function jointGroups(): Joint[][] {
+    const groups = new Map<string, Joint[]>();
+    for (const j of app.store.doc.joints ?? []) {
+      if (j.kind === 'fixed') continue;
+      const key = j.from ? `${j.from.model}/${j.from.ref}` : j.id.replace(/:\d+$/, '');
+      groups.set(key, [...(groups.get(key) ?? []), j]);
+    }
+    return [...groups.values()];
+  }
+
+  /** Two letters no other joint is moved with. */
+  function freeKeys(): [string, string] {
+    const used = new Set((app.store.doc.joints ?? []).flatMap((j) => j.drive?.keys ?? []));
+    return KEY_PAIRS.find((p) => !p.some((k) => used.has(k))) ?? KEY_PAIRS[0];
+  }
+
+  function jointCard(group: Joint[], i: number) {
+    const doc = app.store.doc, j = group[0], turn = j.kind === 'turn', d = j.drive;
+    const ids = group.map((x) => x.id);
+    const name = group.length > 1 ? `${j.name.replace(/ \d+$/, '')} (${group.length})` : j.name;
+    const now = h('span', { class: 'rn-speed' }, '–');
+    liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, el: now });
+    const unit = turn ? 'rpm' : 'mm/s', place = turn ? '°' : 'mm';
+    const span: [number, number] = turn ? [-45, 45] : [0, 50];
+    const mode = h('select', {
+      id: `ph-drive-${i}`,
+      onchange: () => app.setJoints(ids, `Change what drives ${j.name}`, (x) => {
+        const m = mode.value;
+        if (m === 'free') { delete x.drive; return; }
+        const keys = m === 'keys' ? x.drive?.keys ?? freeKeys() : undefined;
+        x.drive = { speed: x.drive?.speed ?? (turn ? 30 : 50), ...(x.drive?.force ? { force: x.drive.force } : {}), mode: m as 'run', ...(m === 'run' && x.drive?.rolls ? { rolls: true } : {}), ...(keys ? { keys } : {}), ...(m === 'to' ? { to: x.drive?.to ?? x.range?.[1] ?? span[1] } : {}) };
+        if (m === 'swing') x.range ??= [...span];
+      }),
+    },
+    ([['free', 'Nothing: it moves freely'], ['run', d?.rolls ? 'All the time, or the arrow keys' : 'Runs all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as const)
+      .map(([v, label]) => h('option', { value: v, selected: (d?.mode ?? 'free') === v }, label)));
+    const ranged = d?.mode === 'swing' || !!j.range;
+    const range = j.range ?? span;
+    return h('article', { class: 'rn-card ph-joint', 'aria-current': String(group.some((x) => x.parts.some((p) => app.store.selection.includes(p)))) },
+      h('div', { class: 'rn-card-head' },
+        h('button', { class: 'rn-name', type: 'button', title: 'Select it', onclick: () => app.store.select(group.flatMap((x) => x.parts)) }, name), now),
+      h('p', { class: 'rn-kind' }, `${sayJoint(doc, j).replace(/^./, (c) => c.toUpperCase())}.`),
+      h('div', { class: 'field' }, h('label', { for: `ph-drive-${i}` }, 'Driven by'), mode),
+      d ? h('div', { class: 'ph-pair' },
+        numberField(`ph-jspeed-${i}`, `Speed (${unit})`, Number(Math.abs(d.speed).toFixed(2)), turn ? 10 : 5, 100000, (v) => {
+          if (v) app.setJoints(ids, `Change the speed of ${j.name}`, (x) => { if (x.drive) x.drive.speed = Math.sign(x.drive.speed || 1) * v; });
+        }),
+        d.mode === 'to' ? numberField(`ph-jto-${i}`, `Goes to (${place})`, d.to ?? 0, turn ? 5 : 1, 100000, (v) => app.setJoints(ids, `Change where ${j.name} goes`, (x) => { if (x.drive) x.drive.to = v; }))
+          : h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Direction'), h('button', { class: 'btn small', type: 'button', onclick: () => app.setJoints(ids, `Turn ${j.name} the other way`, (x) => { if (x.drive) x.drive.speed *= -1; }) }, 'Reverse'))) : null,
+      ranged ? h('div', { class: 'ph-pair' },
+        ([0, 1] as const).map((k) => numberField(`ph-jrange-${i}-${k}`, `${k ? 'To' : 'From'} (${place})`, range[k], turn ? 5 : 1, turn ? 175 : 100000, (v) => app.setJoints(ids, `Change how far ${j.name} goes`, (x) => {
+          const r = [...(x.range ?? range)] as [number, number];
+          r[k] = v;
+          x.range = [Math.min(...r), Math.max(...r)];
+        })))) : null,
+      j.steer ? numberField(`ph-jsteer-${i}`, 'Steers (degrees each way)', j.steer, 5, 60, (v) => app.setJoints(ids, `Change how far ${j.name} steers`, (x) => { if (Math.abs(v) >= 1) x.steer = Math.abs(v); })) : null,
+      h('div', { class: 'btn-row' },
+        ranged ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.setJoints(ids, `Let ${j.name} go all the way`, (x) => { delete x.range; if (x.drive?.mode === 'swing') x.drive.mode = 'run'; }) }, 'No limits')
+          : h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.setJoints(ids, `Limit ${j.name}`, (x) => { x.range = [...span]; }) }, 'Limit how far'),
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.removeJoints(ids) }, 'Remove')));
+  }
+
+  /** Makes the selected part turn or slide on another. */
+  function moveForm(id: string) {
+    const doc = app.store.doc, n = doc.nodes[id];
+    const others = doc.order.filter((o) => o !== id && doc.nodes[o].visible);
+    if (making?.id !== id) {
+      if (!others.length) return null;
+      return h('button', { class: 'btn', type: 'button', onclick: () => { making = { id, how: 'turns_on', on: nearestTo(id, others), axis: 'own', at: 'centre' }; render(); } }, svgIcon(ICONS.orbit, 14), 'Make it turn or slide');
+    }
+    const m = making;
+    const pick = (key: 'how' | 'on' | 'axis' | 'at', label: string, options: [string, string][]) => {
+      const sel = h('select', { id: `ph-make-${key}`, onchange: () => { (m as Record<string, string>)[key] = sel.value; if (key === 'how' && m.how === 'slides_on' && m.axis === 'own') m.axis = 'z'; render(); } },
+        options.map(([v, text]) => h('option', { value: v, selected: m[key] === v }, text)));
+      return h('div', { class: 'field' }, h('label', { for: `ph-make-${key}` }, label), sel);
+    };
+    const add = () => {
+      const spec: JointSpec = { part: id, [m.how]: m.on };
+      if (m.how !== 'fixed_to') {
+        if (m.axis !== 'own') spec.axis = m.axis;
+        if (m.how === 'turns_on' && m.at !== 'centre') {
+          const b = app.viewport.sceneBounds([id]);
+          const c = [(b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2];
+          const k = 'xyz'.indexOf(m.at[1]);
+          c[k] = m.at[0] === '-' ? b.min.getComponent(k) : b.max.getComponent(k);
+          spec.at = c;
+        } else if (m.how === 'turns_on' && m.axis !== 'own') {
+          const b = app.viewport.sceneBounds([id]);
+          spec.at = [(b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2];
+        }
+        if (m.how === 'turns_on') spec.rpm = 30; else Object.assign(spec, { mm_s: 50, swing: true, range: [0, 50] });
+      }
+      making = null;
+      app.addJoint(spec);
+      render();
+    };
+    return h('div', { class: 'ph-make' },
+      h('h3', { class: 'rn-sub' }, `How ${n.name} moves`),
+      pick('how', 'It', [['turns_on', 'turns, like a wheel or a door'], ['slides_on', 'slides, like a drawer or a piston'], ['fixed_to', 'is fixed, like a lamp on a car']]),
+      pick('on', 'On', [...others.map((o): [string, string] => [o, doc.nodes[o].name]), ['ground', 'The ground']]),
+      m.how === 'fixed_to' ? null : pick('axis', m.how === 'turns_on' ? 'About' : 'Along',
+        [...(m.how === 'turns_on' ? [['own', 'its own axle (round parts)'] as [string, string]] : []), ['x', 'X, left to right'], ['y', 'Y, front to back'], ['z', 'Z, straight up']]),
+      m.how === 'turns_on' && m.axis !== 'own' ? pick('at', 'Hinged at', [['centre', 'its middle'], ['-x', 'its left side'], ['+x', 'its right side'], ['-y', 'its front'], ['+y', 'its back'], ['-z', 'its bottom'], ['+z', 'its top']]) : null,
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn small primary', type: 'button', onclick: add }, 'Make it move'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { making = null; render(); } }, 'Cancel')));
+  }
+
+  /** The body a part most likely moves on: the biggest of those whose box meets its own. */
+  function nearestTo(id: string, others: string[]): string {
+    const mine = app.viewport.sceneBounds([id]);
+    const near = mine.clone().expandByScalar(0.05 * mine.max.distanceTo(mine.min));
+    const size = (o: string) => { const b = app.viewport.sceneBounds([o]); return (b.max.x - b.min.x) * (b.max.y - b.min.y) * (b.max.z - b.min.z); };
+    const touching = others.filter((o) => app.viewport.sceneBounds([o]).intersectsBox(near));
+    return (touching.length ? touching : others).sort((a, b) => size(b) - size(a))[0];
+  }
+
   function partCard(id: string) {
     const doc = app.store.doc;
     const n = doc.nodes[id];
@@ -118,6 +244,7 @@ export function createPhysicsPanel(app: App) {
     const belt = beltIndex >= 0 ? model!.belts[beltIndex] : null;
     const index = model ? model.bodies.findIndex((b) => b.bodies.includes(id)) : -1;
     const mb = index >= 0 ? model!.bodies[index] : null;
+    const jointed = !!model && (doc.joints ?? []).some((j) => j.kind !== 'fixed' && (j.parts[0] === id || j.parts.includes(id)));
     const m = getMaterial(n.material);
     const speed = h('span', {}, '–'), spin = h('span', {}, '–'), height = h('span', {}, '–');
     const beltNow = h('span', {}, '–');
@@ -135,6 +262,8 @@ export function createPhysicsPanel(app: App) {
         fig('Mass', mb.mass.mass >= 1 ? `${Number(mb.mass.mass.toFixed(2))} kg` : `${Number((mb.mass.mass * 1000).toFixed(1))} g`)) : null,
       how && !beltPart ? h('p', { class: 'rn-kind' }, how) : null,
       holdField(id, set, conveyor, beltPart),
+      conveyor || beltPart ? null : numberField('ph-mass', 'Really weighs (kg, 0 for solid)', Number((set.mass ?? 0).toFixed(3)), 0.1, 1e6, (v) => app.setPhysicsBody(id, { mass: v > 0 ? v : undefined })),
+      conveyor || beltPart || jointed ? null : moveForm(id),
       belt?.drive ? h('p', { class: 'muted small' }, `${driver} turns it: the belt goes as fast as that roller's rim.`)
         : conveyor || beltPart
           ? numberField('ph-belt', beltPart ? 'Belt speed with no motor (mm/s, negative runs it back)' : 'Belt speed (mm/s, negative runs it back)',
@@ -147,20 +276,25 @@ export function createPhysicsPanel(app: App) {
     const p = app.physics;
     const doc = app.store.doc;
     live = null;
+    liveJoints = [];
     behind = h('p', { class: 'muted small ph-behind', hidden: true });
     const parts: (HTMLElement | null)[] = [];
     if (p.error) parts.push(h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, p.error)));
     else if (!p.engine) parts.push(h('p', { class: 'ph-loading' }, 'Loading the physics engine…'));
     parts.push(
-      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Rubber and foam bend. Motors, gears, pins, belts and conveyors work. Drag a part to pull it about.'),
-      gravityField(), ...worldFields(), behind);
+      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Rubber and foam bend. Motors, gears, pins, belts and conveyors work. Drag a part to pull it about.'));
+    const groups = jointGroups();
+    const world = [gravityField(), ...worldFields(), behind];
+    // a machine is worked by its moving parts, so they come before the world they are in
+    if (!groups.length) parts.push(...world);
     if (!doc.order.length) {
       parts.push(h('p', { class: 'rn-empty' }, 'Add some parts in Design to see them move.'));
     } else {
       const sel = [...new Set(app.store.selection.filter((id) => doc.nodes[id]).map((id) => topLevelOf(doc, id)))];
       if (sel.length === 1) parts.push(partCard(sel[0]));
-      else parts.push(h('p', { class: 'muted small' }, 'Click a part to see its speed and set how it starts: spinning, launched, loose or held in place.'));
+      else parts.push(h('p', { class: 'muted small' }, 'Click a part to see its speed, make it turn or slide on another, and set how it starts: spinning, launched, loose or held in place.'));
     }
+    if (groups.length) parts.push(h('h3', { class: 'rn-sub' }, 'Moving parts'), ...groups.map(jointCard), h('h3', { class: 'rn-sub' }, 'The world'), ...world);
     const notes = p.model?.notes ?? [];
     if (notes.length) {
       parts.push(h('h3', { class: 'rn-sub' }, 'Check these'),
@@ -182,6 +316,11 @@ export function createPhysicsPanel(app: App) {
       const slow = !!w && app.physics.playing && w.keptUp < 0.9;
       behind.hidden = !slow;
       if (slow) behind.textContent = `Running at ${Math.round(w!.keptUp * 100)}% of the speed asked for: this design takes a lot of working out.`;
+    }
+    if (w) for (const j of liveJoints) {
+      const r = w.jointReadout(j.id);
+      if (!r) continue;
+      j.el.textContent = j.driven ? (j.turn ? `${Math.round(Math.abs(r.speed)).toLocaleString('en')} rpm` : speedText(Math.abs(r.speed))) : `${Math.round(r.place)}${j.turn ? '°' : ' mm'}`;
     }
     if (live && w) {
       const r = w.readout(live.index);

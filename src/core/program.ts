@@ -6,15 +6,17 @@
  * their sizes.
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
-import type { Doc, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
+import type { Doc, Joint, JointSpec, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { SHAPE_TYPES } from './types';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
-import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams } from './doc';
+import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams, uniqueName } from './doc';
 import { buildPart, kernel, offsetOutline, type GeometryEngine } from './kernel';
 import { evalWith } from './expr';
 import { profileOutline, type ProfileSpec } from './profile';
 import { roundEdges, type EdgeRule } from './build';
 import { TriangleBVH } from './bvh';
+import { makeJoints } from './joints';
+import { turnsAlready } from './mechanism';
 import { MOST_PLACES, layOut, type Layout, type Spot } from './surface';
 
 /** A part with every number worked out and its repeats spelled out. */
@@ -164,7 +166,7 @@ export function resolvePart(raw: PartSpec, vars: Record<string, number>, outline
 
 // ---------------------------------------------------------------- shapes
 
-const COMMON = ['ref', 'name', 'shape', 'at', 'position', 'turn', 'rotation', 'color', 'material', 'mirror', 'mirror_at', 'add', 'cut', 'keep', 'round', 'bevel', 'as_one', 'repeated', 'params', 'plane', 'axis', 'spin', 'span', 'from', 'to'];
+const COMMON = ['ref', 'name', 'shape', 'at', 'position', 'turn', 'rotation', 'color', 'material', 'mirror', 'mirror_at', 'add', 'cut', 'keep', 'round', 'bevel', 'as_one', 'weighs', 'repeated', 'params', 'plane', 'axis', 'spin', 'span', 'from', 'to'];
 const EXTRA: Record<string, string[]> = {
   revolve: ['profile', 'to_axis', 'sides'], loft: ['sections'], sweep: ['section', 'holes', 'corners', 'bend_radius'], sculpt: [], box: ['size'], wedge: ['size'], pyramid: ['size'],
   cylinder: ['radius'], sphere: ['radius'], polygon: ['radius'], ellipsoid: ['size'],
@@ -337,6 +339,10 @@ export interface Maker {
   self?: string;
   /** What was laid out, in words. */
   notes?: string[];
+  /** Refs of parts that move on joints. */
+  moves?: Set<string>;
+  /** How many separate copies the part just made is. */
+  copies?: number;
 }
 
 const SIDES: Record<string, { plane: 'front' | 'right' | 'top'; dir: Vec3 }> = {
@@ -718,7 +724,22 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
       n.position = t.position; n.rotation = t.rotation;
     }
   }
-  if (c.mirror) {
+  if (c.mirror && m.moves?.has(String(c.ref ?? ''))) {
+    // a part that moves on a joint is two parts when mirrored, each turning by itself
+    for (const axis of (Array.isArray(c.mirror) ? c.mirror : [c.mirror]) as string[]) {
+      if (!MIRROR_PLANE[axis]) throw new Error('mirror must be "x", "y" or "z": the direction it is flipped along');
+      const o: Vec3 = [0, 0, 0];
+      o['xyz'.indexOf(axis)] = Array.isArray(c.mirror_at) ? c.mirror_at['xyz'.indexOf(axis)] : c.mirror_at ?? 0;
+      m.copies = (m.copies ?? 1) * 2;
+      ids = [...ids, ...ids.map((id) => {
+        const name = doc.nodes[id].name;
+        const made = keepLook(createPattern(doc, [duplicate(doc, id)], { type: 'mirror', plane: MIRROR_PLANE[axis], alone: true }, o), id);
+        doc.nodes[made].name = uniqueName(doc, name);
+        return made;
+      })];
+    }
+    ids.forEach((id) => solidOr(doc, m, id));
+  } else if (c.mirror) {
     for (const axis of (Array.isArray(c.mirror) ? c.mirror : [c.mirror]) as string[]) {
       if (!MIRROR_PLANE[axis]) throw new Error('mirror must be "x", "y" or "z": the direction it is flipped along');
       const o: Vec3 = [0, 0, 0];
@@ -750,6 +771,8 @@ function reach(items: SculptItem[]): number {
 // ---------------------------------------------------------------- models
 
 export interface ModelChange {
+  /** Joints, by ref: those given replace the ones with the same ref; an empty list takes them all away. */
+  joints?: JointSpec[];
   vars?: Record<string, number | string>;
   parts?: PartSpec[];
   remove?: string[];
@@ -761,7 +784,12 @@ export interface ModelReport {
   vars: Record<string, number>;
   /** What was laid on surfaces: how many, and the room each has. */
   notes: string[];
+  /** How its parts move, when it has joints. */
+  joints: Joint[];
 }
+
+/** What a joint is called: its ref, or the part it moves. */
+export const jointRef = (j: JointSpec) => String(j.ref ?? j.name ?? [j.part ?? j.parts].flat()[0] ?? 'joint');
 
 /** The parts with a ref each: given ones kept, the rest named from their name or shape. */
 function withRefs(parts: PartSpec[], taken: Set<string>): PartSpec[] {
@@ -783,7 +811,15 @@ export function changeProgram(old: ModelProgram | undefined, ch: ModelChange): {
   const program: ModelProgram = old ? structuredClone(old) : { vars: {}, parts: [], made: {} };
   Object.assign(program.vars, ch.vars ?? {});
   const gone = (ch.remove ?? []).filter((ref) => program.parts.some((p) => p.ref === ref));
-  for (const ref of ch.remove ?? []) if (!gone.includes(ref)) throw new Error(`remove: the model has no part "${ref}" (it has ${program.parts.map((p) => p.ref).join(', ') || 'none'})`);
+  const dropped = (ch.remove ?? []).filter((ref) => !gone.includes(ref) && program.joints?.some((j) => jointRef(j) === ref));
+  if (dropped.length) program.joints = program.joints!.filter((j) => !dropped.includes(jointRef(j)));
+  if (ch.joints) {
+    if (!Array.isArray(ch.joints) || ch.joints.some((j) => !j || typeof j !== 'object' || Array.isArray(j))) throw new Error('joints must be a list of objects such as {"part": "wheel", "turns_on": "body"}');
+    const sent = new Set(ch.joints.map(jointRef));
+    program.joints = ch.joints.length ? [...(program.joints ?? []).filter((j) => !sent.has(jointRef(j))), ...ch.joints] : [];
+  }
+  if (!program.joints?.length) delete program.joints;
+  for (const ref of ch.remove ?? []) if (!gone.includes(ref) && !dropped.includes(ref)) throw new Error(`remove: the model has no part "${ref}" (it has ${program.parts.map((p) => p.ref).join(', ') || 'none'})`);
   program.parts = program.parts.filter((p) => !gone.includes(p.ref as string));
   const parts = withRefs(ch.parts ?? [], new Set(program.parts.map((p) => p.ref as string)));
   const seen = new Set<string>();
@@ -842,19 +878,26 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   const errors: string[] = [];
   const made: ModelReport['made'] = [];
   const first = doc.order.findIndex((id) => Object.values(old?.made ?? {}).some((x) => x.ids.includes(id)));
+  // parts on joints: a mirrored one is made as two parts
+  m.moves = new Set((program.joints ?? []).flatMap((j) => (j.fixed_to === undefined ? [j.part ?? j.parts].flat().map(String) : [])));
   for (const ref of gone) { deleteNodes(doc, (old?.made[ref]?.ids ?? []).filter((id) => doc.nodes[id])); delete program.made[ref]; }
   for (const p of program.parts) {
     const ref = p.ref as string;
     const was = program.made[ref];
     try {
       const list = resolvePart(p, vars, doc.outlines ?? {});
-      const key = partKey(program, p, list);
+      const key = partKey(program, p, list) + (p.mirror && m.moves.has(ref) ? 'apart' : '');
       if (was && was.key === key && !(sent.has(ref) && was.ids.some((id) => !doc.nodes[id]))) { made.push({ ref, ids: was.ids.filter((id) => doc.nodes[id]), changed: false }); continue; }
       const nodesBefore = new Set(Object.keys(doc.nodes));
-      let ids: string[] = [];
+      let ids: string[] = [], each: number[] = [];
       try {
-        ids = list.flatMap((c) => makePart(doc, m, c));
-        if (p.as_one && !p.parts && ids.length > 1) { const nm = doc.nodes[ids[0]].name; const look = doc.nodes[ids[0]]; const one = combine(doc, 'union', ids[0], ids.slice(1)); Object.assign(doc.nodes[one], { name: nm, color: look.color ?? null, material: look.material }); ids = [one]; }
+        ids = list.flatMap((c) => {
+          m.copies = 1;
+          const got = makePart(doc, m, c);
+          each.push(...Array.from({ length: m.copies }, () => got.length / m.copies!));
+          return got;
+        });
+        if (p.as_one && !p.parts && ids.length > 1) { const nm = doc.nodes[ids[0]].name; const look = doc.nodes[ids[0]]; const one = combine(doc, 'union', ids[0], ids.slice(1)); Object.assign(doc.nodes[one], { name: nm, color: look.color ?? null, material: look.material }); ids = [one]; each = [1]; }
       } catch (e) {
         deleteNodes(doc, Object.keys(doc.nodes).filter((id) => !nodesBefore.has(id)));
         throw e;
@@ -868,7 +911,7 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
         // "Seat 2" while the old one was still there
         if (names.length === ids.length) ids.forEach((id, i) => { if (doc.nodes[id].name.replace(/ \d+$/, '') === names[i].replace(/ \d+$/, '')) doc.nodes[id].name = names[i]; });
       }
-      program.made[ref] = { ids, key, left: leftAs(doc, ids) };
+      program.made[ref] = { ids, key, left: leftAs(doc, ids), ...(each.length > 1 || each[0] !== ids.length ? { each } : {}) };
       made.push({ ref, ids, changed: true });
     } catch (e) {
       errors.push(`${ref}: ${(e as Error).message}${was ? ' (left as it was)' : ''}`);
@@ -882,7 +925,93 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   const at = first < 0 ? rest.length : Math.min(first, rest.length);
   doc.order = [...rest.slice(0, at), ...all.filter((id) => doc.nodes[id]?.parent === null), ...rest.slice(at)];
   doc.models = { ...(doc.models ?? {}), [name]: program };
-  return { made, errors, warnings: m.warnings, vars, notes: m.notes ?? [] };
+  for (const p of program.parts) {
+    if (p.weighs === undefined || p.weighs === null || !made.some((x) => x.ref === p.ref && x.changed)) continue;
+    try {
+      const kg = evalValue(p.weighs, '#', vars, { outlines: {} }, `${p.ref}.weighs`) as number;
+      if (typeof kg !== 'number' || !(kg > 0)) throw new Error(`${p.ref}: weighs must be a weight in kg, above 0`);
+      const ids = (program.made[p.ref as string]?.ids ?? []).filter((id) => doc.nodes[id]);
+      const each = copiesOf(program, p.ref as string)?.length ?? 1;
+      // a group's weight is shared out over its bodies by their size
+      const size = ids.map((id) => { const s = engine.worldSolid(doc, id); const v = s?.volume() ?? 0; s?.delete(); return v; });
+      const sum = size.reduce((a, b) => a + b, 0);
+      doc.physics = { gravity: 9.81, floor: true, speed: 1, ...doc.physics, bodies: { ...(doc.physics?.bodies ?? {}) } };
+      ids.forEach((id, i) => { doc.physics!.bodies[id] = { ...doc.physics!.bodies[id], mass: (kg * each * size[i]) / Math.max(1e-9, sum) }; });
+    } catch (e) { errors.push((e as Error).message); }
+  }
+  const joints = modelJoints(doc, engine, name, program, vars, errors, m.warnings);
+  return { made, errors, warnings: m.warnings, vars, notes: m.notes ?? [], joints };
+}
+
+/** Settings of a joint that hold words. */
+const JOINT_WORDS = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'follows', 'keys']);
+
+/** The bodies of a model's part, one list for each of its copies. */
+export function copiesOf(program: ModelProgram, ref: string): string[][] | null {
+  const made = program.made[ref];
+  if (!made) return null;
+  let at = 0;
+  return made.each ? made.each.map((n) => made.ids.slice(at, (at += n))) : [made.ids];
+}
+
+/** Makes a model's joints again from what it says, keeping speeds and ranges the person set since. */
+function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: ModelProgram, vars: Record<string, number>, errors: string[], warnings: string[]): Joint[] {
+  const was = (doc.joints ?? []).filter((j) => j.from?.model === name);
+  const others = (doc.joints ?? []).filter((j) => j.from?.model !== name);
+  const put = (list: Joint[]) => { if (list.length) doc.joints = list; else delete doc.joints; };
+  if (!program.joints?.length) { if (was.length) put(others); return []; }
+  const res: Resolver = { outlines: doc.outlines ?? {} };
+  const specs: JointSpec[] = [];
+  const refOf: string[] = [];
+  for (const raw of program.joints) {
+    const label = jointRef(raw);
+    try {
+      const runs = loops(raw.repeat, vars, res, `joint ${label}`);
+      runs.forEach((v, i) => {
+        const s: JointSpec = {};
+        for (const [k, x] of Object.entries(raw)) {
+          if (k === 'repeat' || x === null || x === undefined) continue;
+          s[k] = JOINT_WORDS.has(k) || ((k === 'axis' || k === 'toward') && typeof x === 'string') ? x : evalValue(x, '#', v, res, `joint ${label}.${k}`);
+        }
+        if (runs.length > 1) s.copy = i;
+        specs.push(s);
+        refOf.push(label);
+      });
+    } catch (e) { errors.push((e as Error).message); }
+  }
+  const find = (what: string): string[][] => {
+    const own = copiesOf(program, what);
+    if (own) { const there = own.map((g) => g.filter((id) => doc.nodes[id])).filter((g) => g.length); if (there.length) return there; }
+    const id = doc.nodes[what] ? what : Object.values(doc.nodes).find((n) => n.name === what && n.parent === null)?.id;
+    if (id) return [[id]];
+    throw new Error(`there is no part "${what}" (the model has ${program.parts.map((p) => p.ref).join(', ')})`);
+  };
+  // skins go with what they are laid on
+  const laid = new Map<string, string>();
+  for (const p of program.parts) {
+    if (p.shape !== 'inlay' && p.shape !== 'surface_pattern') continue;
+    const mine = copiesOf(program, p.ref as string), on = laidOn(p)[0] ? copiesOf(program, laidOn(p)[0]) : null;
+    mine?.forEach((g, i) => g.forEach((id) => { const under = on && (on[i] ?? on[0])[0]; if (under) laid.set(id, under); }));
+  }
+  put(others);
+  const turning = turnsAlready(doc, engine);
+  const rest = program.parts.flatMap((p) => program.made[p.ref as string]?.ids ?? []).filter((id) => doc.nodes[id] && !turning.has(id));
+  const got = makeJoints(doc, engine, specs, find, { rest, model: name, laid });
+  errors.push(...got.errors);
+  warnings.push(...got.notes);
+  const old = new Map(was.map((j) => [j.id, j]));
+  const joints = got.joints.map((j, n) => {
+    const i = got.specOf[n];
+    const from = { model: name, ref: i < 0 ? 'rest' : refOf[i], key: i < 0 ? '' : JSON.stringify(specs[i]) };
+    const o = old.get(j.id);
+    return o && o.from?.key === from.key && j.kind !== 'fixed' ? { ...j, drive: o.drive, range: o.range, steer: o.steer, name: o.name, from } : { ...j, from };
+  });
+  put([...others, ...joints]);
+  if (got.loose.length) {
+    doc.physics = { gravity: 9.81, floor: true, speed: 1, ...doc.physics, bodies: { ...(doc.physics?.bodies ?? {}) } };
+    for (const id of got.loose) doc.physics.bodies[id] = { ...doc.physics.bodies[id], hold: 'loose' };
+  }
+  return joints;
 }
 
 /** Which of a model's named sizes each part uses, directly or through other sizes. */
@@ -894,6 +1023,7 @@ export function varsUsed(program: ModelProgram): Set<string> {
     else if (v && typeof v === 'object') Object.values(v).forEach(words);
   };
   program.parts.forEach(words);
+  program.joints?.forEach(words);
   return used;
 }
 

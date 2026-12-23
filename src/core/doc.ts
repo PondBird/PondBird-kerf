@@ -796,7 +796,7 @@ export function normalizePattern(p: PatternSpec): PatternSpec {
     }
     case 'mirror':
       if (!['xy', 'yz', 'xz'].includes(p.plane)) throw new Error('plane must be xy, yz or xz');
-      return { type: 'mirror', plane: p.plane };
+      return p.alone ? { type: 'mirror', plane: p.plane, alone: true } : { type: 'mirror', plane: p.plane };
     case 'places': {
       if (!Array.isArray(p.places) || !p.places.length || p.places.length > 3000) throw new Error('places must be a list of 1 to 3000 places');
       for (const q of p.places) {
@@ -866,7 +866,7 @@ export function patternInstances(spec: PatternSpec): Matrix4[] {
   } else if (spec.type === 'places') {
     for (const q of spec.places) { const p = placeOf(q); out.push(p.to.multiply(p.own)); }
   } else {
-    out.push(new Matrix4());
+    if (!spec.alone) out.push(new Matrix4());
     const s = spec.plane === 'yz' ? [-1, 1, 1] : spec.plane === 'xz' ? [1, -1, 1] : [1, 1, -1];
     out.push(new Matrix4().makeScale(s[0], s[1], s[2]));
   }

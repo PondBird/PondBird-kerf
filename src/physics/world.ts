@@ -16,7 +16,7 @@
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
-import type { PhysicsModel, PhysBelt, PhysBody, PhysJoint } from './model';
+import type { PhysicsModel, PhysBelt, PhysBody, PhysDrive, PhysJoint, PhysPiece } from './model';
 import { aboutAxis, principal, quatOf, type V3 } from './mass';
 
 export type Rapier = typeof RAPIER_NS;
@@ -64,8 +64,9 @@ interface GearLink {
   /** Inertia about each gear's own axle (not its centre of mass: a pointer on a wheel moves it off). */
   invIA: number;
   invIB: number;
-  /** Angle the pair has slipped from the tooth ratio, rad (made up for a little each step). */
-  slip: number;
+  /** How far each has turned in what holds it, rad: how far they are off the tooth ratio is made up for a little each step. */
+  turnA: number;
+  turnB: number;
 }
 
 interface MotorRun {
@@ -81,6 +82,47 @@ interface MotorRun {
   sweepTo: number;
 }
 
+/** The hinge and slide joints of the engine can be driven and stopped at limits. */
+type UnitJoint = Joint & {
+  setLimits(min: number, max: number): void;
+  configureMotorModel(model: number): void; configureMotorVelocity(v: number, f: number): void;
+  configureMotor(p: number, v: number, k: number, c: number): void; setMotorMaxForce(f: number): void;
+};
+
+/** One of the design's joints as it runs. */
+interface JointRun {
+  joint: PhysJoint;
+  a: RigidBody;
+  b: RigidBody;
+  engine: UnitJoint;
+  drive?: PhysDrive;
+  /** Where a drive that heads for a place wants it now, rad or mm. */
+  command: number;
+  /** Its turning so far, rad (a hinge may go round many times), or how far it has slid, mm. */
+  travelled: number;
+  /** The upright pin a steering wheel turns about, and where it points now. */
+  steer?: { engine: UnitJoint; knuckle: RigidBody; max: number; now: number };
+}
+
+/** What the person at the controls asks for. */
+export interface Controls {
+  /** -1 (back) to 1 (forward). null: nobody has touched the controls, so the wheels run as the design sets them. */
+  drive: number | null;
+  /** -1 (left) to 1 (right). */
+  steer: number;
+  /** Letters held down. */
+  keys: Set<string>;
+}
+
+export interface JointReadout {
+  /** rpm or mm/s, about or along its axis. */
+  speed: number;
+  /** Degrees or mm from where it started. */
+  place: number;
+  /** mm between the two sides of the joint: more than a hair means it is being torn apart. */
+  gap: number;
+}
+
 export interface BodyReadout {
   /** mm/s of its centre of mass. */
   speed: number;
@@ -88,6 +130,28 @@ export interface BodyReadout {
   rpm: number;
   /** Height of its centre of mass, mm. */
   height: number;
+}
+
+/** The points that stick out furthest, looking from about `n` directions all round. */
+function outermost(points: Float32Array, n: number): Float32Array {
+  const keep = new Set<number>();
+  const look = (x: number, y: number, z: number) => {
+    let best = -Infinity, at = 0;
+    for (let i = 0; i < points.length; i += 3) {
+      const d = points[i] * x + points[i + 1] * y + points[i + 2] * z;
+      if (d > best) { best = d; at = i; }
+    }
+    keep.add(at);
+  };
+  // along the axes and the corners of a box between them, so a flat bottom stays flat and square
+  for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
+    if (x || y || z) for (const lean of [0.02, -0.02]) look(x + lean, y + 1.3 * lean, z + 0.7 * lean);
+  }
+  for (let i = 0; i < n; i++) {
+    const z = 1 - (2 * i + 1) / n, r = Math.sqrt(1 - z * z), a = i * Math.PI * (3 - Math.sqrt(5));
+    look(r * Math.cos(a), r * Math.sin(a), z);
+  }
+  return Float32Array.from([...keep].flatMap((i) => [points[i], points[i + 1], points[i + 2]]));
 }
 
 export class PhysicsWorld {
@@ -102,11 +166,18 @@ export class PhysicsWorld {
   /** Run before each step: a mouse pulling a part. */
   beforeStep: (() => void) | null = null;
   private motorRuns: MotorRun[] = [];
+  private jointRuns: JointRun[] = [];
+  readonly controls: Controls = { drive: null, steer: 0, keys: new Set() };
   private belts: { belt: PhysBelt; host: RigidBody; drive: RigidBody | null; support: RigidBody | null; runs: RigidBody[] }[] = [];
   private noContact = new Set<string>();
   /** Rapier only runs the contact filter (hooks) when stepping with an event queue. */
   private events: InstanceType<Rapier['EventQueue']>;
   private hooks: { filterContactPair: (c1: number, c2: number, b1: number, b2: number) => number | null; filterIntersectionPair: () => boolean };
+  private floorBody: RigidBody | null = null;
+  /** The flat floor only wheels touch. */
+  private plane: number | null = null;
+  private floorReach = 0;
+  private steps = 0;
   /** Engine body handle to model body index. */
   private owner = new Map<number, number>();
   /** Average time one step took, ms, to keep up with real time without freezing the page. */
@@ -137,12 +208,18 @@ export class PhysicsWorld {
       const S = Math.max(2000, model.size * 20);
       const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(0, 0, model.floor - S));
       this.world.createCollider(R.ColliderDesc.cuboid(S, S, S).setFriction(0.6).setRestitution(0.3), floor);
+      // wheels roll on an exact plane instead: now and then the engine takes a rolling cylinder on a big slab for one hit from the side
+      if (model.bodies.some((b) => b.round)) this.plane = this.world.createCollider(new R.ColliderDesc(new R.HalfSpace({ x: 0, y: 0, z: 1 })).setTranslation(0, 0, S).setFriction(0.6).setRestitution(0.3), floor).handle;
+      this.floorBody = floor;
+      this.floorReach = S;
     }
     for (const j of model.joints) this.addJoint(j);
+    this.settleMachines();
     this.addMotors();
     this.addGears();
     this.addBelts();
     this.addSoftSprings();
+    this.sortContacts();
     // assemblies drawn partly below the grid start standing on it: every part of one raised together, so joints still line up
     model.bodies.forEach((b, i) => {
       if (!b.lift) return;
@@ -171,6 +248,13 @@ export class PhysicsWorld {
     }
     const rb = this.world.createRigidBody(desc);
     this.owner.set(rb.handle, b.index);
+    // trim on a large body (a lamp, a window, a badge) is one plain shape each: it is rarely what is knocked into
+    const span = (pieces: PhysPiece[]) => {
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      for (const p of pieces) for (let i = 0; i < p.mesh.positions.length; i++) { const k = i % 3, v = p.mesh.positions[i]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+      return Math.max(0, hi[0] - lo[0]) * Math.max(0, hi[1] - lo[1]) * Math.max(0, hi[2] - lo[2]);
+    };
+    const whole = b.pieces.length > 4 ? span(b.pieces) : 0;
     for (const piece of b.pieces) {
       if (piece.ghost) continue;
       const local = new Float32Array(piece.mesh.positions.length);
@@ -179,23 +263,76 @@ export class PhysicsWorld {
         local[i + 1] = piece.mesh.positions[i + 1] - com.y;
         local[i + 2] = piece.mesh.positions[i + 2] - com.z;
       }
-      let cd = null;
-      if (b.fixed) cd = R.ColliderDesc.trimesh(local, piece.mesh.indices);
-      else if (piece.convex) cd = R.ColliderDesc.convexHull(local);
-      else {
-        try {
-          cd = R.ColliderDesc.convexDecomposition(local, piece.mesh.indices);
-        } catch {
-          cd = null;
-        }
-        cd ??= R.ColliderDesc.convexHull(local);
+      if (b.fixed) this.addShape(R.ColliderDesc.trimesh(local, piece.mesh.indices), rb, b);
+      else if (b.round) continue;
+      else if (piece.convex || span([piece]) < 0.02 * whole) this.addHull(local, rb, b);
+      else for (const part of this.chunks(local, piece.mesh.indices)) this.addHull(part, rb, b);
+    }
+    if (b.round && !b.fixed) {
+      // round about its axle: smooth discs, which roll without the bumps of a many-sided shape
+      const axis = new Vector3(...b.round.axis).normalize();
+      const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), axis);
+      const at = new Vector3(...b.round.at).sub(com);
+      for (const d of b.round.discs) {
+        const c = at.clone().addScaledVector(axis, (d.t0 + d.t1) / 2);
+        this.addShape(R.ColliderDesc.cylinder(Math.max(1e-3, (d.t1 - d.t0) / 2), d.r).setTranslation(c.x, c.y, c.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }), rb, b);
       }
-      if (!cd) continue;
-      cd.setDensity(0).setFriction(b.friction).setRestitution(b.restitution);
-      cd.setActiveHooks(R.ActiveHooks.FILTER_CONTACT_PAIRS);
-      this.world.createCollider(cd, rb);
     }
     return [{ rb, p0: com.clone(), q0: new Quaternion() }];
+  }
+
+  private addShape(cd: InstanceType<Rapier['ColliderDesc']>, rb: RigidBody, b: PhysBody) {
+    cd.setDensity(0).setFriction(b.friction).setRestitution(b.restitution).setActiveHooks(this.R.ActiveHooks.FILTER_CONTACT_PAIRS);
+    this.world.createCollider(cd, rb);
+  }
+
+  /**
+   * Says once and for all which bodies pass through each other, where the
+   * engine can keep it (13 bodies of the kind): asking about every pair at
+   * every step is slow.
+   */
+  private sortContacts() {
+    const R = this.R;
+    const partners = new Map<number, number[]>();
+    for (const key of this.noContact) {
+      const [a, b] = key.split('|').map(Number);
+      partners.set(a, [...(partners.get(a) ?? []), b]);
+      partners.set(b, [...(partners.get(b) ?? []), a]);
+    }
+    const bit = new Map([...partners].sort((a, b) => b[1].length - a[1].length).slice(0, 13).map(([h], i) => [h, 1 << i]));
+    const SLAB = 0x2000, PLANE = 0x4000;
+    this.world.forEachCollider((c) => {
+      const h = c.parent()?.handle;
+      const list = h === undefined ? undefined : partners.get(h);
+      // a pair is settled when both have a place; the rest are asked about as they meet
+      c.setActiveHooks(list?.some((o) => !bit.has(o) || !bit.has(h!)) ? R.ActiveHooks.FILTER_CONTACT_PAIRS : R.ActiveHooks.NONE);
+      const floor = h !== undefined && h === this.floorBody?.handle;
+      const mine = floor ? (c.handle === this.plane ? PLANE : SLAB) : h !== undefined ? bit.get(h) ?? 0x8000 : 0x8000;
+      const wheel = this.plane !== null && h !== undefined && !!this.model.bodies[this.owner.get(h) ?? -1]?.round;
+      let filter = floor ? 0xffff : 0xffff & ~(wheel ? SLAB : PLANE);
+      if (h !== undefined && bit.has(h)) for (const o of list!) filter &= ~(bit.get(o) ?? 0);
+      c.setCollisionGroups(((mine << 16) | filter) >>> 0);
+    });
+  }
+
+  /** A convex shape round some points. A flat sliver has none, and is left out: it stops nothing. */
+  private addHull(points: Float32Array, rb: RigidBody, b: PhysBody) {
+    // the engine goes over every corner of a turning body at every step, and a car's body has thousands
+    const most = this.model.machines.some((m) => m.length > 1 && m.includes(b.index)) ? 110 : 1200;
+    try {
+      const cd = this.R.ColliderDesc.convexHull(points.length > 3 * most ? outermost(points, most) : points);
+      if (cd) this.addShape(cd, rb, b);
+    } catch { /* too flat or too small to be a shape */ }
+  }
+
+  /** A shape with hollows as convex chunks: their corner points. */
+  private chunks(points: Float32Array, indices: Uint32Array): Float32Array[] {
+    try {
+      const shape = this.R.ColliderDesc.convexDecomposition(points, indices)?.shape as { shapes?: { vertices?: Float32Array }[] } | undefined;
+      const parts = (shape?.shapes ?? []).map((s) => s?.vertices).filter((v): v is Float32Array => !!v && v.length >= 12);
+      if (parts.length) return parts;
+    } catch { /* falls back to one shape round it all */ }
+    return [points];
   }
 
   /** A soft part: its pieces, each a body turned so its X runs along the part. */
@@ -268,9 +405,27 @@ export class PhysicsWorld {
     if (j.kind === 'weld') {
       const qa = ra.rotation(), qb = rb.rotation();
       joint = this.world.createImpulseJoint(R.JointData.fixed(this.local(ra, at), { x: -qa.x, y: -qa.y, z: -qa.z, w: qa.w }, this.local(rb, at), { x: -qb.x, y: -qb.y, z: -qb.z, w: qb.w }), ra, rb, true);
+    } else if (j.kind === 'hinge' && j.steer) {
+      // a wheel that steers: the car holds a small upright pin, and the wheel turns on that
+      const mass = Math.max(1e-6, 0.15 * this.model.bodies[j.a].mass.mass), size = Math.max(...principal(this.model.bodies[j.a].mass.inertia).moments, 1e-6);
+      const knuckle = this.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(at.x, at.y, at.z)
+        .setAdditionalMassProperties(mass, { x: 0, y: 0, z: 0 }, { x: size * 0.3, y: size * 0.3, z: size * 0.3 }, { x: 0, y: 0, z: 0, w: 1 }).setCanSleep(false));
+      const pin = this.world.createImpulseJoint(R.JointData.revolute(this.local(rb, at), { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 }), rb, knuckle, true) as UnitJoint;
+      pin.setContactsEnabled(false);
+      pin.setLimits(-j.steer - 0.02, j.steer + 0.02);
+      pin.configureMotorModel(R.MotorModel.ForceBased);
+      joint = this.world.createImpulseJoint(R.JointData.revolute({ x: 0, y: 0, z: 0 }, this.local(ra, at), axis), knuckle, ra, true);
+      this.jointRuns.push(this.jointRun(j, ra, knuckle, joint as UnitJoint, { engine: pin, knuckle, max: j.steer, now: 0 }));
     } else if (j.kind === 'hinge') {
       // b holds a: the hinge turns a relative to b
       joint = this.world.createImpulseJoint(R.JointData.revolute(this.local(rb, at), this.local(ra, at), axis), rb, ra, true);
+      if (j.limits) (joint as UnitJoint).setLimits(...j.limits);
+      if (j.id) this.jointRuns.push(this.jointRun(j, ra, rb, joint as UnitJoint));
+    } else if (j.kind === 'slide') {
+      const jd = R.JointData.prismatic(this.local(rb, at), this.local(ra, at), axis);
+      if (j.limits) { jd.limitsEnabled = true; jd.limits = [...j.limits]; }
+      joint = this.world.createImpulseJoint(jd, rb, ra, true);
+      this.jointRuns.push(this.jointRun(j, ra, rb, joint as UnitJoint));
     } else if (j.slide) {
       // a pin in a slot: the slot's body holds a small slider that runs along it, and the pin turns in the slider
       const mA = this.model.bodies[j.a].mass.mass, mB = this.model.bodies[j.b].mass.mass;
@@ -286,6 +441,40 @@ export class PhysicsWorld {
     joint?.setContactsEnabled(false);
     this.noContact.add(pairKey(ra.handle, rb.handle));
     return joint;
+  }
+
+  private jointRun(joint: PhysJoint, a: RigidBody, b: RigidBody, engine: UnitJoint, steer?: JointRun['steer']): JointRun {
+    if (joint.drive) {
+      engine.configureMotorModel(this.R.MotorModel.ForceBased);
+      engine.setMotorMaxForce(joint.drive.force);
+    }
+    return { joint, a, b, engine, drive: joint.drive, command: 0, travelled: 0, steer };
+  }
+
+  /**
+   * Parts of one machine that touch or overlap as drawn do not push each other
+   * apart: the chunks a car's body is made of here fill its wheel arches, and a
+   * bolt sits in its hole. Parts drawn clear of each other still collide.
+   */
+  private settleMachines() {
+    for (const m of this.model.machines) {
+      this.world.propagateModifiedBodyPositionsToColliders();
+      for (let i = 0; i < m.length; i++) for (let j = i + 1; j < m.length; j++) {
+        const a = this.segs[m[i]]?.[0]?.rb, b = this.segs[m[j]]?.[0]?.rb;
+        if (!a || !b || this.noContact.has(pairKey(a.handle, b.handle))) continue;
+        if (this.overlap(a, b)) this.noContact.add(pairKey(a.handle, b.handle));
+      }
+    }
+  }
+
+  private overlap(a: RigidBody, b: RigidBody): boolean {
+    for (let i = 0; i < a.numColliders(); i++) for (let j = 0; j < b.numColliders(); j++) {
+      const A = a.collider(i), B = b.collider(j);
+      try {
+        if (A.contactCollider(B, 0.05)) return true;
+      } catch { /* shapes it cannot compare count as clear */ }
+    }
+    return false;
   }
 
   private addMotors() {
@@ -332,7 +521,7 @@ export class PhysicsWorld {
         sb: g.supportB >= 0 ? this.segs[g.supportB][0].rb : null,
         axisA: new Vector3(...g.axisA), axisB: new Vector3(...g.axisB),
         pa: new Vector3(...g.atA).sub(new Vector3(...A.mass.com)), pb: new Vector3(...g.atB).sub(new Vector3(...B.mass.com)),
-        invIA: onAxle(A, g.axisA, g.atA), invIB: onAxle(B, g.axisB, g.atB), slip: 0,
+        invIA: onAxle(A, g.axisA, g.atA), invIB: onAxle(B, g.axisB, g.atB), turnA: 0, turnB: 0,
       });
       this.noContact.add(pairKey(a.handle, b.handle));
     }
@@ -465,11 +654,137 @@ export class PhysicsWorld {
     const dt = this.dt;
     this.moveBelts();
     this.driveMotors(dt);
+    this.driveJoints(dt);
     this.beforeStep?.();
     this.world.step(this.events, this.hooks as never);
     this.events.clear();
     for (let pass = 0; pass < 2; pass++) for (const g of this.gearLinks) this.couple(g, dt, pass === 0);
+    this.followJoints(dt);
     this.time += dt;
+    if (++this.steps % 200 === 0) this.moveFloor();
+  }
+
+  /** The slab under the grid stays under what drives along it: it looks the same everywhere, so nothing on it notices. */
+  private moveFloor() {
+    const f = this.floorBody;
+    if (!f) return;
+    const at = f.translation();
+    let x = 0, y = 0, n = 0, far = 0;
+    this.model.bodies.forEach((b, i) => {
+      if (b.fixed) return;
+      const t = this.segs[i][0].rb.translation();
+      x += t.x; y += t.y; n++;
+      far = Math.max(far, Math.abs(t.x - at.x), Math.abs(t.y - at.y));
+    });
+    if (n && far > this.floorReach / 2) f.setTranslation({ x: x / n, y: y / n, z: at.z }, false);
+  }
+
+  /** Drives the design's joints: wheels at their speed, arms back and forth, or as the person at the controls asks. */
+  private driveJoints(dt: number) {
+    const c = this.controls;
+    for (const run of this.jointRuns) {
+      const { joint: j, drive: d, engine } = run;
+      if (run.steer) {
+        // turns to where it is asked at a hand's pace
+        const s = run.steer, want = -s.max * Math.max(-1, Math.min(1, c.steer)), most = 1.6 * dt;
+        s.now += Math.max(-most, Math.min(most, want - s.now));
+        const I = Math.max(1, ...principal(this.model.bodies[j.a].mass.inertia).moments);
+        const k = I * 1.3 * (2 * Math.PI * 8) ** 2;
+        s.engine.configureMotor(s.now, 0, k, 2 * Math.sqrt(k * I * 1.3));
+      }
+      if (!d) continue;
+      if (d.mode === 'run') {
+        const speed = d.speed * (d.rolls && c.drive !== null ? c.drive : 1);
+        // full force until it is within a tenth of its speed, then only what keeps it there
+        engine.configureMotorVelocity(speed, d.force / Math.max(0.1 * Math.abs(d.speed), 1e-3));
+        continue;
+      }
+      const lo = j.limits?.[0] ?? -Infinity, hi = j.limits?.[1] ?? Infinity;
+      const pace = Math.abs(d.speed);
+      if (d.mode === 'swing') {
+        // smoothly from end to end, starting where it is drawn; its speed is the average
+        const mid = (lo + hi) / 2, half = Math.max(1e-6, (hi - lo) / 2);
+        const w = (pace * Math.PI) / (2 * half), from = Math.asin(Math.max(-1, Math.min(1, -mid / half)));
+        run.command = mid + half * Math.sin(w * Math.sign(d.speed) * this.time + from);
+      } else {
+        const way = d.mode === 'to' ? Math.sign(d.to - run.command) : ((c.keys.has(d.keys![0]) ? 1 : 0) - (c.keys.has(d.keys![1]) ? 1 : 0)) * Math.sign(d.speed);
+        const next = run.command + way * pace * dt;
+        run.command = d.mode === 'to' && (d.to - run.command) * (d.to - next) <= 0 ? d.to : Math.max(lo, Math.min(hi, next));
+        // a hinge may go right round: the engine only knows its place within half a turn
+        if (j.kind === 'hinge' && d.mode === 'keys' && !j.limits) {
+          engine.configureMotorVelocity(way * pace, d.force / Math.max(0.1 * pace, 1e-3));
+          run.command = 0;
+          continue;
+        }
+      }
+      // a spring to that place, stiff enough to hold it to about a degree or a millimetre at full force
+      const k = d.force / (j.kind === 'hinge' ? 0.02 : 1);
+      const I = Math.max(1e-6, d.force / Math.max(j.kind === 'hinge' ? 60 : 2e4, 1e-6));
+      engine.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * I));
+    }
+  }
+
+  /** Keeps count of how far each joint has gone. */
+  private followJoints(dt: number) {
+    for (const run of this.jointRuns) {
+      if (run.joint.kind === 'hinge') {
+        run.travelled = this.turned(run.a, run.b, new Vector3(...run.joint.axis), run.travelled + this.jointSpeed(run) * dt);
+      } else {
+        const at = new Vector3(...run.joint.at);
+        run.travelled = this.pointNow(run.joint.a, at).sub(this.pointNow(run.joint.b, at)).dot(this.axisOf(run.b, new Vector3(...run.joint.axis), new Vector3()));
+      }
+    }
+  }
+
+  /** How far a body has turned against what carries it, about an axis as they started, counted on past whole turns from about `guess`. */
+  private turned(a: RigidBody, on: RigidBody | null, axis: Vector3, guess: number): number {
+    const ra = a.rotation();
+    const q = new Quaternion(ra.x, ra.y, ra.z, ra.w);
+    if (on) { const rb = on.rotation(); q.premultiply(tmpQ.set(rb.x, rb.y, rb.z, rb.w).invert()); }
+    const angle = 2 * Math.atan2(q.x * axis.x + q.y * axis.y + q.z * axis.z, q.w);
+    return angle + 2 * Math.PI * Math.round((guess - angle) / (2 * Math.PI));
+  }
+
+  /** Where a point of a model body (as the physics started it) is now. */
+  private pointNow(i: number, p: Vector3): Vector3 {
+    const s = this.segs[i][0], t = s.rb.translation(), r = s.rb.rotation();
+    return p.clone().sub(s.p0).applyQuaternion(tmpQ.set(r.x, r.y, r.z, r.w)).add(new Vector3(t.x, t.y, t.z));
+  }
+
+  private jointSpeed(run: JointRun): number {
+    const axis = this.axisOf(run.b, new Vector3(...run.joint.axis), new Vector3());
+    if (run.joint.kind === 'hinge') return this.spinAbout(run.a, axis) - this.spinAbout(run.b, axis);
+    // against the point of what carries it that is there now, which swings with it
+    const va = run.a.linvel(), vb = run.b.linvel(), w = run.b.angvel(), pa = run.a.translation(), pb = run.b.translation();
+    const carried = new Vector3(w.x, w.y, w.z).cross(new Vector3(pa.x - pb.x, pa.y - pb.y, pa.z - pb.z));
+    return (va.x - vb.x - carried.x) * axis.x + (va.y - vb.y - carried.y) * axis.y + (va.z - vb.z - carried.z) * axis.z;
+  }
+
+  /** How one of the design's joints is doing: by its id. */
+  jointReadout(id: string): JointReadout | null {
+    const run = this.jointRuns.find((r) => r.joint.id === id);
+    if (!run) return null;
+    const turn = run.joint.kind === 'hinge', speed = this.jointSpeed(run);
+    const at = new Vector3(...run.joint.at);
+    const gap = this.pointNow(run.joint.a, at).sub(this.pointNow(run.joint.b, at));
+    if (!turn) { const axis = this.axisOf(run.b, new Vector3(...run.joint.axis), new Vector3()); gap.addScaledVector(axis, -gap.dot(axis)); }
+    return { speed: turn ? speed * 30 / Math.PI : speed, place: turn ? run.travelled * 180 / Math.PI : run.travelled, gap: gap.length() };
+  }
+
+  /** Bodies a model body is pressing on now: model bodies, and -1 for the floor. */
+  touching(i: number): Set<number> {
+    const out = new Set<number>();
+    for (const seg of this.segs[i] ?? []) for (let k = 0; k < seg.rb.numColliders(); k++) {
+      const c = seg.rb.collider(k);
+      this.world.contactPairsWith(c, (o) => {
+        const h = o.parent()?.handle;
+        if (h === undefined || this.noContact.has(pairKey(h, seg.rb.handle))) return;
+        let pressed = false;
+        this.world.contactPair(c, o, (m) => { if (m.numContacts() > 0) for (let n = 0; n < m.numContacts(); n++) if (m.contactDist(n) < 0.05) pressed = true; });
+        if (pressed) out.add(h === this.floorBody?.handle ? -1 : this.owner.get(h) ?? -2);
+      });
+    }
+    return out;
   }
 
   private axisOf(rb: RigidBody, axis0: Vector3, out: Vector3): Vector3 {
@@ -522,7 +837,11 @@ export class PhysicsWorld {
     const wA = this.spinAbout(g.a, aA) - this.spinAbout(g.sa, aA);
     const wB = this.spinAbout(g.b, aB) - this.spinAbout(g.sb, aB);
     const C = wB - g.ratio * wA;
-    if (first) g.slip += C * dt;
+    if (first) {
+      g.turnA = this.turned(g.a, g.sa, g.axisA, g.turnA + wA * dt);
+      g.turnB = this.turned(g.b, g.sb, g.axisB, g.turnB + wB * dt);
+    }
+    const slip = g.turnB - g.ratio * g.turnA;
     // how hard each side is to turn, the frames they turn in included
     let denom = g.invIB + g.ratio * g.ratio * g.invIA;
     if (g.sa && g.sa === g.sb) denom += this.invInertiaAlong(g.sa, aA.clone().multiplyScalar(g.ratio).sub(aB));
@@ -532,7 +851,7 @@ export class PhysicsWorld {
     }
     if (denom <= 0) return;
     // the teeth do not let them slip: what has slipped is made up a little at a time
-    const lambda = -(C + (0.1 * g.slip) / dt) / denom;
+    const lambda = -(C + (0.1 * slip) / dt) / denom;
     this.turnAbout(g.b, aB, g.pb, lambda * g.invIB, g.sb);
     this.turnAbout(g.a, aA, g.pa, -g.ratio * lambda * g.invIA, g.sa);
     // what they turn in takes the reaction

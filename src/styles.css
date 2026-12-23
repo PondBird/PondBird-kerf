@@ -201,7 +201,7 @@ input.invalid { border-color: var(--red); box-shadow: 0 0 0 3px rgba(217, 58, 58
 .props { overflow: auto; padding: 0 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .props > p { margin: 0; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.field label, fieldset legend { font-size: 12px; color: var(--text-2); }
+.field label, .field-label, fieldset legend { font-size: 12px; color: var(--text-2); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .input-wrap { position: relative; }
 .input-wrap .unit { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--text-3); font-size: 12px; pointer-events: none; }
@@ -751,6 +751,33 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .ph-start { display: flex; flex-direction: column; gap: 8px; }
 .ph-part select { width: 100%; }
 .ph-behind { margin: 0; color: #8a5a00; }
+.ph-joint select, .ph-joint input, .ph-make select { width: 100%; min-width: 0; }
+.ph-joint .rn-name { cursor: pointer; }
+.ph-joint .btn-row { margin: 0 -6px -4px; }
+.ph-make { display: flex; flex-direction: column; gap: 8px; }
+
+/* driving a machine in Simulate */
+.drive-pad {
+  position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 16px;
+  flex-wrap: wrap; justify-content: center; max-width: calc(100% - 24px); padding: 8px 12px; background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.drive-pad[hidden] { display: none; }
+.drive-arrows { display: flex; align-items: center; gap: 6px; }
+.drive-updown { display: flex; flex-direction: column; gap: 6px; }
+.drive-key {
+  width: 44px; height: 34px; display: grid; place-items: center; padding: 0; border: 1px solid var(--line-strong); border-radius: var(--r);
+  background: #fff; color: var(--text); font-weight: 600; touch-action: none;
+}
+.drive-key:hover { border-color: var(--blue); color: var(--blue-strong); }
+.drive-key.held { background: var(--blue); border-color: var(--blue); color: #fff; }
+.to-up svg { transform: rotate(180deg); }
+.to-left svg { transform: rotate(90deg); }
+.to-right svg { transform: rotate(-90deg); }
+.drive-joint { display: flex; align-items: center; gap: 6px; }
+.drive-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
+.drive-options { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+@media (pointer: coarse) { .drive-key { width: 52px; height: 46px; } }
 .run-label {
   font-size: 12px; font-weight: 600; color: #fff; background: var(--ok); padding: 2px 7px; border-radius: 4px;
   transform: translateY(-16px); white-space: nowrap; font-variant-numeric: tabular-nums;

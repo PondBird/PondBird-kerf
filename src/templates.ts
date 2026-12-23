@@ -1,6 +1,8 @@
 import { addPart, combine, createDoc, createPattern } from './core/doc';
 import { insertComponent } from './core/components';
 import { buildBelt } from './core/build';
+import { GeometryEngine } from './core/kernel';
+import { buildProgram } from './core/program';
 import type { Doc } from './core/types';
 
 /**
@@ -134,11 +136,47 @@ export function beltConveyorDoc(): Doc {
   return doc;
 }
 
+/**
+ * A model car to drive with the arrow keys in Simulate: four wheels that turn on
+ * the body, the front pair steering and the back pair driven. The lamps, windows
+ * and bumpers are parts of their own, fixed to the body, so they keep their colours.
+ */
+export function modelCarDoc(): Doc {
+  const doc = createDoc('Model car');
+  const wheel = (ref: string, name: string, y: string) => ({
+    ref, name, mirror: 'x', at: ['W/2-15', y, 'R'], parts: [
+      { ref: 'tyre', name: 'Tyre', shape: 'cylinder', diameter: '2*R', axis: 'x', span: [-14, 14], edge_radius: 5, color: '#22252a', material: 'rubber' },
+      { ref: 'rim', name: 'Rim', shape: 'cylinder', diameter: '1.25*R', axis: 'x', span: [-15, 15.5], color: '#c3c9d1' },
+      { ref: 'spoke', name: 'Spoke', shape: 'box', size: [2, 6, '1.1*R'], at: [15.8, 0, 0], repeat: 3, turn: ['i*60', 0, 0], color: '#4a5260' },
+    ],
+  });
+  const arch = (y: string) => ({ shape: 'cylinder', diameter: '2*R+16', axis: 'x', span: ['W/2-34', 'W/2+10'], at: [0, y, 'R+1'], mirror: 'x' });
+  const { errors } = buildProgram(doc, new GeometryEngine(), 'Model car', {
+    vars: { L: 420, W: 180, R: 34, axle: 130 },
+    parts: [
+      { ref: 'body', name: 'Body', shape: 'extrude', plane: 'right', points: [[-206, 28], [206, 28], [210, 60], [204, 92], [120, 98], [72, 142], [-22, 142], [-78, 98], [-196, 84], [-210, 60]], corner_radius: 9, span: ['-W/2', 'W/2'], edge_radius: 7, color: '#d8372f', material: 'abs', weighs: 2, cut: [arch('-axle'), arch('axle')] },
+      { ref: 'screen', name: 'Windscreen', shape: 'inlay', on: 'body', side: 'front', points: [[-66, 102], [66, 102], [58, 135], [-58, 135]], raise: 1.5, material: 'glass_tinted' },
+      { ref: 'side', name: 'Side window', shape: 'inlay', on: 'body', side: 'right', points: [[-58, 104], [92, 104], [62, 133], [-24, 133]], raise: 1.5, material: 'glass_tinted', mirror: 'x' },
+      { ref: 'lamp', name: 'Headlamp', shape: 'cylinder', diameter: 20, axis: 'y', span: [-212, -196], at: [62, 0, 66], mirror: 'x', color: '#f6e9a8' },
+      { ref: 'tail', name: 'Tail lamp', shape: 'box', size: [36, 8, 12], at: [58, 207, 72], mirror: 'x', color: '#8f1f1a' },
+      { ref: 'bumper', name: 'Bumper', shape: 'box', size: [150, 12, 16], at: [0, '(2*j-1)*212', 38], repeat: { j: 2 }, edge_radius: 4, color: '#2a2f37' },
+      wheel('front_wheel', 'Front wheel', '-axle'),
+      wheel('rear_wheel', 'Rear wheel', 'axle'),
+    ],
+    joints: [
+      { part: 'front_wheel', turns_on: 'body', steer: 28 },
+      { part: 'rear_wheel', turns_on: 'body', rpm: 260, toward: '-y' },
+    ],
+  } as unknown as Parameters<typeof buildProgram>[3]);
+  if (errors.length) throw new Error(errors.join('; '));
+  return doc;
+}
+
 export interface Template {
   id: string;
   name: string;
   summary: string;
-  icon: 'box' | 'gear' | 'stress' | 'belt';
+  icon: 'box' | 'gear' | 'stress' | 'belt' | 'orbit';
   build: () => Doc;
 }
 
@@ -147,5 +185,6 @@ export const TEMPLATES: Template[] = [
   { id: 'shelf-bracket', name: 'Wall shelf bracket', summary: 'L-bracket with a gusset and countersunk holes. Stress test ready to run.', icon: 'stress', build: shelfBracketDoc },
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
+  { id: 'model-car', name: 'Car you can drive', summary: 'Four turning wheels on a body, the front pair steering. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];

@@ -63,6 +63,12 @@ export class PhysicsView {
   active = false;
   /** A body being dragged with the mouse: the engine piece, the point on it held, and where the mouse wants it. */
   grab: { body: number; seg: number; local: Vector3; target: Vector3 } | null = null;
+  /** Keep the machine that drives about in view. */
+  follow = true;
+  /** Called with how far the view should move to go along with it. */
+  onFollow?: (by: Vector3) => void;
+  /** How far the view has gone along since the start. */
+  readonly went = new Vector3();
   /** Called after the physics advanced, for readouts. */
   onStep?: () => void;
 
@@ -71,6 +77,7 @@ export class PhysicsView {
   }
 
   show(model: PhysicsModel, world: PhysicsWorld) {
+    this.comeBack();
     this.clearDrawn();
     this.active = true;
     this.model = model;
@@ -102,6 +109,7 @@ export class PhysicsView {
 
   /** Back to the design as drawn. */
   clear() {
+    this.comeBack();
     this.clearDrawn();
     this.active = false;
     this.model = null;
@@ -146,10 +154,49 @@ export class PhysicsView {
       const step = world.dt;
       world.beforeStep = () => world.pull(g.body, g.seg, g.local, g.target, step);
     } else world.beforeStep = null;
-    world.advance(seconds);
+    // up to half of a slow frame may go on the physics
+    world.advance(seconds, Math.max(12, Math.min(30, 500 * dt)));
     this.apply();
+    this.goAlong();
     this.onStep?.();
     return true;
+  }
+
+  /** Moves the view by as much as the followed machine went. */
+  private goAlong() {
+    const i = this.model?.driven;
+    if (!this.world || i === null || i === undefined || !this.follow) return;
+    const c = new Vector3(...this.model!.bodies[i].mass.com);
+    const to = c.clone().applyMatrix4(this.world.moved(i)).sub(c).setZ(0);
+    const by = to.clone().sub(this.went);
+    if (by.lengthSq() < 1e-12 || !Number.isFinite(by.x + by.y)) return;
+    this.went.copy(to);
+    this.onFollow?.(by);
+  }
+
+  /** Follow or stay: when it starts, the view goes on from where it is. */
+  setFollow(on: boolean) {
+    if (on === this.follow) return;
+    this.follow = on;
+    if (on) this.goAlong();
+  }
+
+  /** Takes the view back to where it was before it went along. */
+  private comeBack() {
+    if (this.went.lengthSq() > 0) this.onFollow?.(this.went.clone().negate());
+    this.went.set(0, 0, 0);
+  }
+
+  /** Shows the parts as the design has them, for a picture; returns what puts the moving ones back. */
+  asDrawn(): () => void {
+    if (!this.active || !this.model) return () => {};
+    const doc = this.host.doc(), shown: Group[] = [];
+    this.root.visible = false;
+    for (const b of this.model.bodies) for (const id of b.bodies) {
+      const g = this.host.body(id)?.group;
+      if (g) { shown.push(g); g.visible = doc.nodes[id]?.visible ?? true; }
+    }
+    return () => { this.root.visible = true; for (const g of shown) g.visible = false; };
   }
 
   // ------------------------------------------------------------------ internals

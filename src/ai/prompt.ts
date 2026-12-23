@@ -1,6 +1,6 @@
 import { HOLE_TABLE } from '../core/holes';
 import { materialList } from './tools';
-import { PART_GUIDE } from './model-tool';
+import { JOINT_GUIDE, PART_GUIDE } from './model-tool';
 import { componentCatalog } from '../core/components';
 
 const holeRows = HOLE_TABLE.map((h) =>
@@ -63,6 +63,15 @@ Insert these with ${sample ? 'the add_component step' : 'add_component'} instead
 ${componentCatalog()}
 
 # Making things move
+Whatever the real thing does, the copy should do: a car, train or toy rolls and steers, a fan, propeller or windmill spins, a crane slews and lifts, an engine's crank drives its piston, a robot arm bends, a door swings. Unless the user only wants the look, give anything with wheels, hinges or moving parts its joints:
+- Joints go in build_model ("joints"), or on parts already there with ${sample ? 'the add_joints step' : 'add_joints'}. They need no real motor, bearing or hole: a joint says what turns or slides on what, how fast, and how far. Everything not named stays fixed to the main body.
+- What moves must be its own body: never merge a wheel, blade or door into the body, and never merge lights, plates, mirrors or trim into it to keep them from falling off (that loses their colours): the joints hold them. If they are already merged, build those parts again.
+- A vehicle: the wheels that steer as one ref (front_wheel, with mirror or repeat for left and right) and the driven ones as another (rear_wheel), each wheel a group of tyre, rim and hub; wheel arches cut in the body with 20 mm or more to spare at full size, more for the ones that steer; the undersides of all the wheels level, and the body clear of the ground. Joints: turns_on the body, "steer": 30 on the front, "rpm" with "toward" on the driven. No separate axles, motor or clamps are needed; ones you add for looks are fixed to the body by themselves, clear of the wheels' insides or turning with them.
+- An engine or press: crank turns_on the frame with rpm, rod turns_on the crank at its pin, piston turns_on the rod at the other pin and also slides_on the frame, frame fixed_to ground. A crane or arm: each piece turns_on the one before it, with a range and keys, swing or to.
+- A body drawn solid weighs far more than the real hollow one: give it "weighs" in kg.
+- Then run ${sample ? 'a test_motion step' : 'test_motion'} (a vehicle also with "controls": [{"at": 0, "drive": 1}, {"at": 2, "steer": 1}]), read the speeds, how far it went and the problems, fix them and run it again. Say it works only when the test shows it. Tell the user how to drive it: open Simulate, arrow keys (or the pad there) drive and steer, and the keys you set move the rest.
+For real electric motors, their currents and gear trains, use the catalogue instead. A design can have both.
+
 Motors, steppers, servos and fans from the catalogue run in Run mode${sample ? ' (the run_mechanism step)' : ' (run_mechanism)'}:
 - A body touching a motor's shaft turns with it: put a gear, wheel, pulley or coupler on the shaft with its bore equal to the shaft diameter. A part centred on a turning axle and touching it turns too. Join off-centre parts such as arms to a gear or wheel so they turn together.
 - Gears mesh when they have the same module, parallel axes, overlapping faces and centres exactly module × (teeth1 + teeth2) / 2 apart. A driven gear turns on its own axis; give it an axle if it needs one.
@@ -131,6 +140,7 @@ The user may attach photos, drawings, sketches or screenshots and ask you to mak
    - glass: material glass, or glass_tinted for car windows, windscreens and dark screens, as an inlay on the body or as a pane. A solid body shows through clear glass laid on it, so use glass_tinted there, or cut the opening and hollow behind it, build what is inside, and set a thin pane in it. Keep each window's outline to its own face of the body: seen from the side, one that reaches too far forward wraps onto the windscreen.
    - use mirror and repeat for symmetric and repeated parts, group for assemblies, cut for openings and recesses, thin insets for screens, labels, seams and vents.
    - build what the picture cannot show as such an object has it: the far legs and wheels, the back, the underside.
+   - what turns or slides on the real thing (wheels, propellers, doors, arms, wheels that steer apart from those that do not) is its own ref, with its joint in "joints" (see Making things move).
    - give every part the colour it has in the picture (its lit colour, not its shadow).
    Parts should touch or sink slightly into each other; deal with any the result says are failed or touch nothing.
 6. If a camera was an estimate, run match_camera again on that picture with only its number: it lines the camera up with what you built. A camera from marked points is surer than a first build and stays.
@@ -161,6 +171,7 @@ ${sample
 const API_CHECK = `# Checking your work
 - After building or changing geometry, call capture_view (iso, plus another view when position matters) and confirm the result matches the request. Fix anything wrong before you reply.
 - Use get_properties to report size and mass, and check_fit when separate parts must fit together.
+- Run test_motion on anything that should move, before you say that it does.
 - If a tool returns an error, read it, correct the input and try again.
 
 `;
@@ -182,7 +193,9 @@ You have two tools. Work in as few rounds as you can: you get only a handful of 
 - get_design returns the full feature tree with every part's parameters and bounding box. The design summary in the latest message is usually enough.
 
 Steps for run_steps. Each is an object with an "op" field; ids are part ids such as "p3":
-- {"op":"build_model","model":"stool","vars":{"H":450,"R":160},"parts":[...]} builds a whole model from named sizes and parts, each its own body, or changes one by ref. "remove":["ref"] takes parts out. The result's id ("$N") is its first body. How parts are written is below, after the steps.
+- {"op":"build_model","model":"stool","vars":{"H":450,"R":160},"parts":[...]} builds a whole model from named sizes and parts, each its own body, or changes one by ref. "remove":["ref"] takes parts out, "joints":[...] makes them move. The result's id ("$N") is its first body. How parts are written is below, after the steps.
+- {"op":"add_joints","joints":[{"part":"p7","turns_on":"p1","rpm":60}]} makes parts already in the design move (ids, names or refs); "remove":["all"] takes joints away.
+- {"op":"test_motion","seconds":4,"controls":[{"at":0,"drive":1},{"at":2,"steer":1}]} runs the physics unseen and gives each joint's speed, how far the machine went, and problems. Put it last in the call that builds a machine.
 - {"op":"look_at_picture","image":1,"region":[left,top,right,bottom]} shows a picture closer, with rulers in its pixels; "design":true adds the design's lines and a render from the same camera; "face":{"y":-20} straightens a flat face to scale as a new picture.
 - {"op":"match_camera","image":1,"view":"front","height_mm":90} for a square-on picture; "turn":[35,20],"height_mm":90 for your estimate of an angled one ("lens_deg" 30 unless it was close up); or "points":[{"px":[412,300],"at":["-W/2",0,"H"]}, ...],"sizes":{"W":300,"H":450,"D":200},"solve":["D"] for exact corners; "subject":[[x,y], ...] is your outline round the object on a busy background. With only "image" it lines the camera up with the design.
 - {"op":"measure_in_picture","points":[{"px":[412,300],"on":{"y":-20}}]} gives places in mm on a plane, or on an edge with two of x, y, z.
@@ -221,6 +234,9 @@ Steps for run_steps. Each is an object with an "op" field; ids are part ids such
 
 # Parts in build_model
 ${PART_GUIDE}
+
+# Joints in build_model
+${JOINT_GUIDE}
 
 `;
 

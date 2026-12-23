@@ -188,7 +188,8 @@ export type CombineOp = 'union' | 'subtract' | 'intersect';
 export type PatternSpec =
   | { type: 'linear'; count: number; step: Vec3; count2?: number; step2?: Vec3 }
   | { type: 'circular'; count: number; axis: 'x' | 'y' | 'z'; angle: number }
-  | { type: 'mirror'; plane: 'xy' | 'yz' | 'xz' }
+  /** `alone`: only the mirrored copy, without what it is a mirror of. */
+  | { type: 'mirror'; plane: 'xy' | 'yz' | 'xz'; alone?: boolean }
   /**
    * Copies laid on a surface, each at its own place: [x, y, z, rx, ry, rz, size x, y, z, lean, spin, bend x, y], with
    * what is as usual at the end left out. A copy is sized, turned about its own z (spin), leaned towards its y,
@@ -358,11 +359,55 @@ export interface Doc {
   sim?: SimSetup;
   run?: RunSettings;
   physics?: PhysicsSettings;
+  /** How parts move on each other in Simulate: wheels on axles, sliding rods, arms, and what is fixed to what. */
+  joints?: Joint[];
   /** Models the assistant wrote as named sizes and parts (see core/program), by name. */
   models?: Record<string, ModelProgram>;
   /** Outlines taken from pictures, by name, for those models: in mm, [across, up]. */
   outlines?: Record<string, SavedOutline>;
 }
+
+/** What makes a joint move by itself. */
+export interface JointDrive {
+  /** run: keeps going. swing: back and forth over its range. to: goes to a place and stays. keys: moves while a key is held. */
+  mode: 'run' | 'swing' | 'to' | 'keys';
+  /** rpm, or mm/s for a slide. Its sign is the way round, seen from the tip of the axis: positive is anticlockwise. */
+  speed: number;
+  /** 'to': degrees or mm from where it is drawn. */
+  to?: number;
+  /** The most it pushes, N·m or N. Unset: as much as the machine needs. */
+  force?: number;
+  /** A wheel that drives a machine along: the arrow keys run it forward and back. */
+  rolls?: boolean;
+  /** 'keys': the two letters that move it one way and the other. */
+  keys?: [string, string];
+}
+
+/** Parts that move together on another part, and how. */
+export interface Joint {
+  id: string;
+  name: string;
+  /** turn: about an axis (wheels, hinges, cranks). slide: along one (pistons, drawers). fixed: held as if bolted on. */
+  kind: 'turn' | 'slide' | 'fixed';
+  /** The parts that move as one. `at` and `axis` are in the first one's own frame. */
+  parts: string[];
+  /** The part it moves on. null: the ground, a wall or a bench. */
+  on: string | null;
+  at: Vec3;
+  axis: Vec3;
+  /** How far it goes each way from where it is drawn: degrees, or mm. */
+  range?: [number, number];
+  drive?: JointDrive;
+  /** A wheel that steers: degrees each way about the upright through it. The left and right arrow keys turn it. */
+  steer?: number;
+  /** Turns with another joint, as geared to it: this many turns for each of its turns. */
+  follows?: { joint: string; ratio: number };
+  /** The model of build_model it belongs to, its name there, and what it was made from. */
+  from?: { model: string; ref: string; key: string };
+}
+
+/** A joint as build_model and add_joints are given it, its numbers perhaps expressions. */
+export type JointSpec = Record<string, unknown>;
 
 /** The camera a picture was taken with, as far as projecting through it needs. */
 export interface SeenFrom {
@@ -384,8 +429,10 @@ export type PartSpec = Record<string, unknown>;
 export interface ModelProgram {
   vars: Record<string, number | string>;
   parts: PartSpec[];
-  /** By the part's ref: the bodies it made, what it was made from, and how they were left. */
-  made: Record<string, { ids: string[]; key: string; left: string }>;
+  /** How its parts move on each other, in the short form (see core/joints). */
+  joints?: JointSpec[];
+  /** By the part's ref: the bodies it made, what it was made from, how they were left, and how many belong to each copy of a repeated part. */
+  made: Record<string, { ids: string[]; key: string; left: string; each?: number[] }>;
 }
 
 /** How one body behaves in Physics mode. */
@@ -396,6 +443,8 @@ export interface PhysicsBodySetting {
    * 'fixed': held still where it is, like a part clamped to the bench.
    */
   hold?: 'auto' | 'loose' | 'fixed';
+  /** What it really weighs, kg, when it is drawn solid but would be hollow (a car's body). */
+  mass?: number;
   /** Spin at the start, rpm about the body's own axis (`spinAxis`, Z unless set). */
   spin?: number;
   spinAxis?: 'x' | 'y' | 'z';

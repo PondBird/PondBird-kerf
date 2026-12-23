@@ -393,6 +393,7 @@ export class Viewport {
     this.designSize = box.isEmpty() ? 0 : box.getSize(new Vector3()).length();
     const size = Math.max(200, 3 * this.designSize);
     const c = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
+    if (this.physicsMode && this.physicsView) c.add(this.physicsView.went);
     // in Physics with a floor, parts stand on the grid: shadows fall there
     const floor = this.physicsMode ? this.physicsView?.world?.model.floor : null;
     const z = floor !== null && floor !== undefined ? floor : box.isEmpty() ? 0 : Math.min(0, box.min.z);
@@ -1376,6 +1377,11 @@ export class Viewport {
         invalidate: () => this.invalidate(),
       });
       this.physicsView.onStep = () => this.onPhysicsStep?.();
+      this.physicsView.onFollow = (by) => {
+        // the ground and its shadows go along too
+        for (const p of [this.camera.position, this.controls.target, this.ground.position, this.sun.position, this.sun.target.position]) p.add(by);
+        if (this.tween) for (const p of [this.tween.from[0], this.tween.from[1], this.tween.to[0], this.tween.to[1]]) p.add(by);
+      };
       this.scene.add(this.physicsView.root);
     }
     this.physicsView.show(model, world);
@@ -1388,6 +1394,12 @@ export class Viewport {
     if (!this.physicsView) return;
     this.physicsView.playing = playing;
     this.physicsView.speed = speed;
+  }
+
+  /** Whether the view goes along with a machine that drives about. */
+  setPhysicsFollow(on: boolean) {
+    this.physicsView?.setFollow(on);
+    this.invalidate();
   }
 
   private onGrabDown(e: PointerEvent) {
@@ -1844,7 +1856,7 @@ export class Viewport {
     this.gizmo.getHelper().visible = false;
     const marksVisible = this.dfmGroup.visible;
     this.dfmGroup.visible = false;
-    const tint = this.withoutTint();
+    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn();
     let looksAt = saved.target;
     try {
       if (opts.view && opts.view !== 'current') {
@@ -1876,6 +1888,7 @@ export class Viewport {
       return out.toDataURL('image/jpeg', 0.86);
     } finally {
       tint();
+      drawn?.();
       this.gizmo.getHelper().visible = gizmoVisible;
       this.dfmGroup.visible = marksVisible;
       this.camera.position.copy(saved.pos);
@@ -1922,7 +1935,7 @@ export class Viewport {
       ...[...this.bodies].filter(([id]) => ids && !ids.includes(id)).map(([, b]) => b.mesh)];
     const shown = hide.map((o) => o.visible);
     hide.forEach((o) => { o.visible = false; });
-    const tint = this.withoutTint();
+    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn();
     try {
       this.renderer.render(this.scene, view);
       const out = document.createElement('canvas');
@@ -1935,6 +1948,7 @@ export class Viewport {
       return out.toDataURL('image/jpeg', 0.88);
     } finally {
       tint();
+      drawn?.();
       hide.forEach((o, i) => { o.visible = shown[i]; });
       this.invalidate();
     }

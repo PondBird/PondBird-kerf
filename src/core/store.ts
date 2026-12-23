@@ -1,5 +1,6 @@
 import type { Doc } from './types';
 import { createDoc } from './doc';
+import { pruneJoints } from './joints';
 
 export interface StoreEvent {
   doc: boolean;
@@ -40,6 +41,7 @@ export class Store {
   apply<T>(label: string, fn: (draft: Doc) => T): T {
     const draft = structuredClone(this.doc);
     const result = fn(draft);
+    if (draft.joints || draft.physics) pruneJoints(draft);
     const prev = this.doc;
     this.doc = draft;
     if (this.batch) {

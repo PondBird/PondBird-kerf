@@ -11,7 +11,8 @@ import { drawQuad } from './sheet';
 import { drawComparison, drawInspect, drawParts, drawTrace, plainPixels } from './picture';
 import { banded, erodeAlong, evenRunsAt, farness, reshapePart, splitParts, type Band, type PicturePart, type Side as BandSide } from './parts';
 import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels } from './vision';
-import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas } from './model-tool';
+import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidJoints } from './model-tool';
+import { MOTION_DESCRIPTIONS, MOTION_TOOLS, motionSchemas } from './motion-tools';
 import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
 import { checkBuilds, colorOf } from '../core/program';
 import { canDraw, fail, meshesOf, num, ok, pickPicture, r, subjectNotes, vec2, vec3, withImage, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
@@ -286,6 +287,7 @@ export const schemas = {
     bodies: z.array(z.object({
       id: z.string().describe('Top-level body'),
       hold: z.enum(['auto', 'loose', 'fixed']).describe('auto (default): joined to the parts it touches as if glued or bolted; loose: rests on and knocks into parts (parcels on a belt, balls, blocks); fixed: clamped where it is drawn (a frame, a stand, a motor\'s mount)').optional(),
+      weighs_kg: num('What it really weighs, kg, when it is drawn solid but would be hollow (0: from its material again)').optional(),
       spin_rpm: num('Spin at the start, rpm (0 removes it)').optional(),
       spin_axis: z.enum(['x', 'y', 'z']).describe('The body\'s own axis to spin about. Default z.').optional(),
       launch_mm_s: num('Speed at the start, mm/s (0 removes it)').optional(),
@@ -442,6 +444,7 @@ export const schemas = {
     color: ColorField,
   }),
   ...modelSchemas,
+  ...motionSchemas,
   ...pictureSchemas,
 };
 
@@ -450,6 +453,7 @@ export type ToolName = keyof typeof schemas;
 
 const DESCRIPTIONS: Record<ToolName, string> = {
   build_model: MODEL_DESCRIPTION,
+  ...MOTION_DESCRIPTIONS,
   look_at_picture: 'Shows an attached picture close up with rulers in its pixels, sharper than the copy in the conversation. Use it to see details and to read exact pixel places for the other picture commands. With design it also shows the design there: its lines over the picture and a render from the same camera. With face it straightens a flat face of the object, square on and to a known scale, as a new numbered picture to look at, trace or outline.',
   match_camera: 'Finds the camera a picture was taken with, so the picture can be measured and the design compared with it exactly, perspective included. Do this first for every picture. Square-on picture or drawing: view and the subject\'s height_mm or width_mm. Picture taken at an angle, of an object with corners: points, each a pixel and where it is on the object, with sizes you do not know listed in solve (6 or more points, at least one real size; read the pixels with look_at_picture). Picture taken at an angle, of something round or organic: turn as your estimate, with height_mm; then build the main shapes and call it again with only the image to line the camera up with them. Shows the world axes on the picture: check they lie along the object.',
   measure_in_picture: 'Measures places in a picture whose camera is matched: each pixel is put on a plane of the object ({"y": -20}, the front face there) or a line ({"x": 40, "y": -20}, an upright edge), and given back in mm, with the distances between them. Use it for where details sit and how big they are.',
@@ -1429,6 +1433,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
   };
   try {
     if (name === 'build_model') return await buildModel(ctx, input);
+    if (name in MOTION_TOOLS) return await MOTION_TOOLS[name](ctx, input, signal);
     if (name in PICTURE_TOOLS) return await PICTURE_TOOLS[name](ctx, input, signal);
     switch (name as ToolName) {
       case 'get_design':
@@ -1700,6 +1705,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
               const id = ids[i];
               const next: PhysicsBodySetting = { ...d.physics!.bodies[id] };
               if (b.hold !== undefined) next.hold = b.hold === 'auto' ? undefined : (b.hold as PhysicsBodySetting['hold']);
+              if (b.weighs_kg !== undefined) next.mass = (b.weighs_kg as number) > 0 ? (b.weighs_kg as number) : undefined;
               if (b.spin_rpm !== undefined) next.spin = (b.spin_rpm as number) || undefined;
               if (b.spin_axis !== undefined) next.spinAxis = b.spin_axis === 'z' ? undefined : (b.spin_axis as 'x' | 'y');
               if (b.launch_mm_s !== undefined) next.launch = b.launch_mm_s ? { speed: b.launch_mm_s as number, dir: (b.launch_dir as NonNullable<PhysicsBodySetting['launch']>['dir']) ?? next.launch?.dir ?? '+x' } : undefined;
@@ -1718,6 +1724,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           gravity_m_s2: set.gravity, floor: set.floor,
           bodies: model.bodies.map((b) => ({ bodies: b.bodies, held: b.fixed, ...(b.soft ? { bends: true } : {}), mass_g: r(b.mass.mass * 1000, 1) })),
           hinges: model.joints.filter((j) => j.kind !== 'weld').length,
+          ...(store.doc.joints?.length ? { joints: saidJoints(store.doc, store.doc.joints) } : {}),
           motors: model.motors.map((m) => ({ id: m.driver, volts: r(m.volts, 2) })),
           belts: model.belts.map((b) => ({
             id: b.id, name: b.name,

@@ -6,7 +6,8 @@ import {
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
-import type { CombineOp, Doc, DriveSetting, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
+import { addJointsTo, removeJoints } from './core/jointing';
+import type { CombineOp, Doc, DriveSetting, Joint, JointSpec, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
 import { buildPhysicsModel, DEFAULT_PHYSICS, physicsSettings, type PhysicsModel } from './physics/model';
@@ -66,6 +67,12 @@ interface PhysicsView {
   loading: boolean;
   model: PhysicsModel | null;
   world: PhysicsWorld | null;
+  /** Keys and pad buttons held down to work the machine: up, down, left, right and letters. */
+  held: Set<string>;
+  /** The arrow keys have been used, so the wheels do what they say instead of running by themselves. */
+  driving: boolean;
+  /** The view goes along with a machine that drives about. */
+  follow: boolean;
   /** The design and settings the world was built from. */
   stamp: string;
   playing: boolean;
@@ -106,7 +113,7 @@ export class App {
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
-  physics: PhysicsView = { engine: null, World: null, loading: false, model: null, world: null, stamp: '', playing: true, error: null };
+  physics: PhysicsView = { engine: null, World: null, loading: false, model: null, world: null, held: new Set(), driving: false, follow: true, stamp: '', playing: true, error: null };
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
   /** The building tool in use: round edges, drill, draw or connect. */
@@ -738,7 +745,7 @@ export class App {
     }
     const doc = this.store.doc;
     const set = physicsSettings(doc);
-    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies]);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null]);
     if (!p.world || stamp !== p.stamp) this.buildPhysics(stamp);
     p.world?.setGravity(set.gravity);
     this.viewport.setPhysicsPlayback(p.playing, set.speed ?? 1);
@@ -760,6 +767,8 @@ export class App {
       p.world.setGravity(physicsSettings(this.store.doc).gravity);
       p.error = null;
       this.viewport.showPhysics(p.model, p.world);
+      this.viewport.setPhysicsFollow(p.follow);
+      this.workControls();
     } catch (e) {
       p.error = `This design could not be set up for physics: ${e instanceof Error ? e.message : String(e)}`;
       console.error(e);
@@ -769,6 +778,7 @@ export class App {
   /** Starts again from the design's own pose. */
   restartPhysics() {
     if (this.mode !== 'physics' || !this.physics.engine) return;
+    this.physics.driving = false;
     this.buildPhysics(this.physics.stamp);
     this.emit();
   }
@@ -777,6 +787,67 @@ export class App {
     this.physics.playing = on;
     this.viewport.setPhysicsPlayback(on, physicsSettings(this.store.doc).speed ?? 1);
     this.emit();
+  }
+
+  /** Whether a key works the machine that is running: an arrow for wheels, or a letter a joint is moved with. */
+  worksMachine(key: string): boolean {
+    const joints = this.physics.model?.joints ?? [];
+    if (key === 'up' || key === 'down') return joints.some((j) => j.drive?.rolls);
+    if (key === 'left' || key === 'right') return joints.some((j) => j.steer);
+    return joints.some((j) => j.drive?.keys?.includes(key));
+  }
+
+  /** Holds or lets go of a key or pad button that works the machine. */
+  holdControl(key: string, down: boolean) {
+    const p = this.physics;
+    if (down === p.held.has(key)) return;
+    if (down) p.held.add(key); else p.held.delete(key);
+    const before = p.driving;
+    if (down && (key === 'up' || key === 'down')) p.driving = true;
+    if (down && !p.playing) this.setPhysicsPlaying(true);
+    this.workControls();
+    if (before !== p.driving) this.emit();
+  }
+
+  /** Lets go of everything, and with `byItself` hands the wheels back to the speeds set in the design. */
+  releaseControls(byItself = false) {
+    this.physics.held.clear();
+    if (byItself) this.physics.driving = false;
+    this.workControls();
+    if (byItself) this.emit();
+  }
+
+  private workControls() {
+    const p = this.physics, c = p.world?.controls;
+    if (!c) return;
+    const on = (k: string) => (p.held.has(k) ? 1 : 0);
+    c.drive = p.driving ? on('up') - on('down') : null;
+    c.steer = on('right') - on('left');
+    c.keys.clear();
+    for (const k of p.held) c.keys.add(k);
+  }
+
+  setPhysicsFollow(on: boolean) {
+    this.physics.follow = on;
+    this.viewport.setPhysicsFollow(on);
+    this.emit();
+  }
+
+  /** Makes a part turn or slide on another, or fixes it there. */
+  addJoint(spec: JointSpec) {
+    const made = this.tryApply('Make a part move', (d) => addJointsTo(d, this.engine, [spec], true));
+    if (!made) return;
+    if (made.errors.length) toast(made.errors[0], 'error');
+    else if (made.notes.length) this.setStatus(made.notes[0]);
+  }
+
+  /** Changes what joints do: their speed, drive, range or steering. */
+  setJoints(ids: string[], label: string, fn: (j: Joint) => void) {
+    this.tryApply(label, (d) => { for (const j of d.joints ?? []) if (ids.includes(j.id)) fn(j); });
+  }
+
+  removeJoints(ids: string[]) {
+    this.tryApply('Remove a joint', (d) => { removeJoints(d, ids); });
   }
 
   private editPhysics(label: string, fn: (p: PhysicsSettings) => void) {

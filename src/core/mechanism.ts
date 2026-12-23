@@ -15,6 +15,7 @@ import type { Doc, DocNode, DriveSetting, RunSettings } from './types';
 import { componentOf, CONVEYOR_ROLLER, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
 import { descendants, getNode, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
+import { rigidSets } from './joints';
 import { findLinkages, pinPairs, type Linkage } from './linkage';
 
 /** Bodies this close count as touching, as a gear bore on a shaft does (mm). */
@@ -300,8 +301,13 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const gripped = new Set<string>();
   const loose = new Set<string>();
   for (const p of pairs) (p.fit === 'grip' ? gripped : loose).add(pairKey(p.pinBody, p.holeBody));
+  // joints say outright what is one piece and what moves on what
+  const sets = rigidSets(doc);
+  const setOf = (id: string) => sets.of.get(id);
+  const sameSet = (a: string, b: string) => setOf(a) !== undefined && setOf(a) === setOf(b);
+  const apart = (a: string, b: string) => setOf(a) !== undefined && setOf(b) !== undefined && setOf(a) !== setOf(b);
   /** Turning freely on it: touching it does not make one turn the other. */
-  const freeOn = (a: string, b: string) => loose.has(pairKey(a, b)) && !gripped.has(pairKey(a, b));
+  const freeOn = (a: string, b: string) => apart(a, b) || (!sameSet(a, b) && loose.has(pairKey(a, b)) && !gripped.has(pairKey(a, b)));
 
   const solids = new Solids(doc, engine);
   const groups: TurningGroup[] = [];
@@ -310,7 +316,8 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const isBelt = (id: string) => { const n = doc.nodes[id]; return n?.kind === 'part' && n.shape === 'belt'; };
   const isConveyor = (id: string) => componentOf(doc, id)?.def.id === 'conveyor-belt';
   // a belt goes round its pulleys and a conveyor's frame stays put: neither turns with what it touches
-  const noTurn = new Set(candidates.filter((id) => isBelt(id) || isConveyor(id)));
+  const turnsOn = new Set(sets.free.filter((j) => j.joint.kind === 'turn').map((j) => sets.of.get(j.parts[0])));
+  const noTurn = new Set(candidates.filter((id) => isBelt(id) || isConveyor(id) || (setOf(id) !== undefined && !turnsOn.has(setOf(id)))));
   const rotorSolids: { solid: Manifold | null; box: Box3 }[] = [];
   const boxes = new Map<string, Box3>();
   try {
@@ -346,7 +353,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
           if (owner.has(id) || noTurn.has(id)) continue;
           const s = solids.get(id);
           if (!s.solid) continue;
-          const held = g.bodies.some((b) => gripped.has(pairKey(id, b)));
+          const held = g.bodies.some((b) => sameSet(id, b) || (gripped.has(pairKey(id, b)) && !apart(id, b)));
           if (!held) {
             const centre = s.box.getCenter(new Vector3());
             const size = s.box.getSize(new Vector3()).length();
@@ -558,6 +565,12 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const isBattery = new Set(batteries.map((b) => b.id));
   const wires = laidWires(doc).filter((w) => isDriver.has(w.driver) && isBattery.has(w.battery));
   return { wires, linkages: found.linkages, drivers, groups, meshes, belts, trains, batteries, packs, notes: [...new Set(notes)] };
+}
+
+/** Bodies that turn without a joint: gears, and what sits on a motor's shaft. */
+export function turnsAlready(doc: Doc, engine: GeometryEngine): Set<string> {
+  const any = Object.values(doc.nodes).some((n) => (n.kind === 'part' && (n.shape === 'gear' || n.shape === 'belt')) || (n.parent === null && componentOf(doc, n.id)?.behaviour));
+  return new Set(any ? analyzeMechanism(doc, engine).groups.flatMap((g) => g.bodies) : []);
 }
 
 function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {

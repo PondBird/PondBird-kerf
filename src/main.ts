@@ -11,6 +11,7 @@ import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
 import { createRunPanel } from './ui/runpanel';
 import { createPhysicsPanel } from './ui/physicspanel';
+import { CONTROL_KEYS, createDrivePad } from './ui/drivepad';
 import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
 import { createCommands, type Commands } from './ui/commands';
@@ -192,8 +193,9 @@ async function start() {
     svgIcon(ICONS.attach, 16), attachText,
     h('button', { class: 'btn small primary', type: 'button', onclick: () => app.acceptAttach() }, 'Attach'),
     h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.dismissAttach() }, 'Not now'));
+  const drivePad = createDrivePad(app);
   let shownTool: unknown = null;
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, drivePad.el, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -248,6 +250,7 @@ async function start() {
     else if (isPhys) physicsPanel.render();
     else { tree.render(); props.render(); }
     legend.render();
+    drivePad.render();
     navbar.render();
     routeBar.hidden = !app.routing;
     const wp = app.workPlane;
@@ -321,6 +324,8 @@ async function start() {
     if (p.error) return p.error;
     if (!p.engine) return 'Loading the physics engine…';
     if (!p.playing) return 'Paused. Press Space or Play to carry on.';
+    if (p.model?.driven !== null && p.model?.driven !== undefined) return 'Drive with the arrow keys. Drag a part to pull it; drag empty space to turn the view.';
+    if (p.model?.joints.some((j) => j.drive?.keys)) return 'Hold the keys shown to move its parts. Drag a part to pull it; drag empty space to turn the view.';
     return 'Drag a part to pull it; drag empty space to turn the view. Restart puts everything back.';
   }
   function runHint() {
@@ -351,6 +356,11 @@ async function start() {
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); app.store.redo(); return; }
     if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); app.duplicateSelected(); return; }
     if (mod || e.altKey) return;
+    // a machine in Simulate is worked with the arrow keys and the letters its joints are given
+    if (app.mode === 'physics') {
+      const key = CONTROL_KEYS[e.key] ?? e.key.toLowerCase();
+      if (app.worksMachine(key)) { e.preventDefault(); app.holdControl(key, true); return; }
+    }
     if (app.tool && e.key !== 'Escape' && app.tool.key?.(e)) { e.preventDefault(); return; }
     const k = e.key.toLowerCase();
     // while a component is being placed, R turns it and F flips it
@@ -399,6 +409,9 @@ async function start() {
     e.preventDefault();
     commands.run(c.id);
   });
+
+  window.addEventListener('keyup', (e) => app.holdControl(CONTROL_KEYS[e.key] ?? e.key.toLowerCase(), false));
+  window.addEventListener('blur', () => app.releaseControls());
 
   window.addEventListener('beforeunload', () => app.cancelSim());
   // Links from the home page can name a template: app/?template=shelf-bracket. It opens as a

@@ -78,6 +78,7 @@ Without accounts, to use the assistant on the website, each person connects thei
 - Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
 - Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
 - Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. Belts and the conveyor component carry what sits on them at their driving roller's rim speed (or a speed you set when no motor drives them), and keep their rollers turning together. The Belt conveyor template shows two parcels riding off the end.
+- Joints make machines: a part turns on, slides on or is fixed to another, with a drive (all the time, back and forth, to a place, or while a key is held), limits, steering, or in step with another joint. Click a part in Simulate and choose Make it turn or slide, or let the assistant give `build_model` its `joints`; it then runs `test_motion`, which tries the machine out unseen and reports speeds, distance, and what went wrong. Wheels that drive a machine along follow the arrow keys, and the view goes along with it. The Car you can drive template shows it.
 - Drag any part to pull it about. Restart puts everything back where the design has it.
 
 **Stress test**
@@ -135,6 +136,7 @@ Limits to keep in mind:
 | X | See-through on or off |
 | Esc | Cancel a push/pull drag; stop a tool, routing, mounting, picking or measuring; leave the flat 2D view; then clear the selection |
 | Space | Pause or play the motion (Run and Simulate tabs) |
+| ↑ ↓ ← → | Drive and steer a machine on wheels (Simulate tab) |
 | ? | Help |
 
 ## Project layout
