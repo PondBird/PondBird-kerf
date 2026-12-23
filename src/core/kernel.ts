@@ -2,7 +2,7 @@ import type { CrossSection, Manifold, ManifoldToplevel, Mat4, Vec2 as MVec2 } fr
 import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
 import type { Doc, DocNode, EdgeCuts, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
-import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
+import { getNode, localMatrix, patternInstances, placeOf, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
@@ -915,6 +915,36 @@ function mainPieces(m: Manifold, keep: <U extends { delete(): void }>(o: U) => U
   return kernel().Manifold.compose(kept);
 }
 
+/** The copies of a surface pattern: each sized, leaned, bent round the surface it lies on and put in its place. */
+function laidCopies(base: Manifold, places: number[][], loose: boolean, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const { Manifold: M } = kernel();
+  // flat parts in as few pieces as they need, and many copies of a very fine shape a little coarser: no one copy is seen that large
+  let one = base;
+  const b = base.boundingBox(), size = Math.max(...[0, 1, 2].map((k) => b.max[k] - b.min[k]));
+  const plenty = loose ? 30000 : 90000;
+  for (const share of [0.0008, 0.002, 0.004, 0.007, 0.012]) { one = keep(base.simplify(share * size)); if (one.numTri() * places.length <= plenty) break; }
+  // what is bent needs corners to bend at, closer together the more it is bent
+  const cut = new Map<number, Manifold>();
+  const fineFor = (q: number[]) => {
+    const need = 0.24 / Math.max(Math.abs(q[11] ?? 0) * (q[6] ?? 1), Math.abs(q[12] ?? 0) * (q[7] ?? 1));
+    if (need >= size) return one;
+    const step = Math.max(-4, Math.round(Math.log2(need / size)));
+    if (!cut.has(step)) cut.set(step, keep(one.refineToLength(size * 2 ** step)));
+    return cut.get(step)!;
+  };
+  const copies = places.map((q) => {
+    const p = placeOf(q), [kx, ky] = p.bend;
+    if (!kx && !ky) return keep(one.transform(toMat4(p.to.multiply(p.own))));
+    const own = keep(fineFor(q).transform(toMat4(p.own)));
+    const bent = keep(own.warp((v) => {
+      if (kx) { const a = kx * v[0], r = 1 / kx + v[2]; v[0] = r * Math.sin(a); v[2] = r * Math.cos(a) - 1 / kx; }
+      if (ky) { const a = ky * v[1], r = 1 / ky + v[2]; v[1] = r * Math.sin(a); v[2] = r * Math.cos(a) - 1 / ky; }
+    }));
+    return keep(bent.transform(toMat4(p.to)));
+  });
+  return loose ? M.compose(copies) : M.union(copies);
+}
+
 /**
  * Evaluates the feature tree. Solids are cached by a structural key, so moving a
  * top-level body or renaming anything never recomputes geometry, and changing
@@ -1005,6 +1035,7 @@ export class GeometryEngine {
       const solids = placed.filter((p): p is Manifold => !!p);
       if (solids.length === 0) throw new Error('Nothing to pattern.');
       const base = solids.length === 1 ? solids[0] : keep(M.union(solids));
+      if (n.pattern.type === 'places') return laidCopies(base, n.pattern.places, !!n.pattern.loose, keep);
       const copies = patternInstances(n.pattern).map((m) => keep(base.transform(toMat4(m))));
       return M.union(copies);
     });

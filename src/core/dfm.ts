@@ -85,10 +85,12 @@ export interface DfmReport {
 
 const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2 };
 
-/** How a body is made when nobody has said: bought parts are not checked, plastics are printed, the rest machined. */
+/** How a body is made when nobody has said: bought parts and glass are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
   if (n.component || n.hardware || n.route || n.clip) return 'none';
   const m = getMaterial(n.material);
+  // blown, pressed or cut by a glazier
+  if (m.group === 'Glass') return 'none';
   // TPU prints; rubber and silicone are moulded; foam is cut from sheet
   if (m.group === 'Plastic' || m.id === 'tpu') return 'print';
   if (m.id === 'rubber' || m.id === 'silicone') return 'mould';
@@ -133,6 +135,7 @@ function wallLimits(process: Process, material: string): { min: number; max?: nu
   }
   if (m.group === 'Metal') return { min: 0.8, why: 'thinner metal walls bend away from the cutter and chatter' };
   if (m.group === 'Plastic') return { min: 1.5, why: 'thinner plastic walls flex, melt and warp as they are cut' };
+  if (m.group === 'Glass') return { min: 2, why: 'thinner glass cracks as it is cut and ground' };
   return { min: 2, why: `thinner ${m.name} splits as it is cut` };
 }
 

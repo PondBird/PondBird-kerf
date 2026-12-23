@@ -12,9 +12,11 @@ export interface Material {
   color: string;
   metalness: number;
   roughness: number;
-  group: 'Metal' | 'Plastic' | 'Rubber and foam' | 'Other';
+  group: 'Metal' | 'Plastic' | 'Rubber and foam' | 'Glass' | 'Other';
   /** Sliding friction against most other materials, for Physics (typical dry values). */
   friction?: number;
+  /** How solid it looks, 0 to 1, for what you can see through; left out for the rest. */
+  opacity?: number;
   /** How much of its speed something keeps when it bounces off this (0 to 1), for Physics. */
   restitution?: number;
 }
@@ -40,6 +42,9 @@ export const MATERIALS: Material[] = [
   { id: 'silicone', name: 'Silicone rubber (40A)', density: 1.15, E: 0.0015, nu: 0.49, yield: 7, color: '#d8603f', metalness: 0, roughness: 0.8, group: 'Rubber and foam', friction: 1.1, restitution: 0.6 },
   { id: 'eva_foam', name: 'EVA foam', density: 0.1, E: 0.0008, nu: 0.3, yield: 1.5, color: '#7aa36b', metalness: 0, roughness: 0.95, group: 'Rubber and foam', friction: 0.7, restitution: 0.15 },
   { id: 'oak', name: 'Oak', density: 0.75, E: 11, nu: 0.35, yield: 40, color: '#b89a72', metalness: 0, roughness: 0.85, group: 'Other' },
+  // ordinary float glass, and toughened glass as in car windows: they break instead of bending
+  { id: 'glass', name: 'Glass (clear)', density: 2.5, E: 70, nu: 0.22, yield: 45, color: '#cfe4e3', metalness: 0, roughness: 0.04, group: 'Glass', opacity: 0.24, friction: 0.4, restitution: 0.65 },
+  { id: 'glass_tinted', name: 'Glass (tinted, toughened)', density: 2.5, E: 70, nu: 0.22, yield: 120, color: '#1b2329', metalness: 0, roughness: 0.05, group: 'Glass', opacity: 0.91, friction: 0.4, restitution: 0.65 },
 ];
 
 /** Below this stiffness (GPa) a part bends visibly under its own weight and small loads: Physics lets it flex. */
@@ -47,7 +52,7 @@ export const SOFT_E = 0.1;
 
 /** Friction and bounce for Physics, from the material's own values or its kind. */
 export function surfaceOf(m: Material): { friction: number; restitution: number } {
-  const byGroup = { Metal: [0.45, 0.5], Plastic: [0.35, 0.5], 'Rubber and foam': [0.9, 0.6], Other: [0.45, 0.4] }[m.group];
+  const byGroup = { Metal: [0.45, 0.5], Plastic: [0.35, 0.5], 'Rubber and foam': [0.9, 0.6], Glass: [0.4, 0.65], Other: [0.45, 0.4] }[m.group];
   return { friction: m.friction ?? byGroup[0], restitution: m.restitution ?? byGroup[1] };
 }
 

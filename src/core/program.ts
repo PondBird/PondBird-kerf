@@ -8,11 +8,14 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { Doc, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { SHAPE_TYPES } from './types';
+import { DEFAULT_MATERIAL, isMaterialId } from './materials';
 import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams } from './doc';
-import { buildPart, offsetOutline, type GeometryEngine } from './kernel';
+import { buildPart, kernel, offsetOutline, type GeometryEngine } from './kernel';
 import { evalWith } from './expr';
 import { profileOutline, type ProfileSpec } from './profile';
 import { roundEdges, type EdgeRule } from './build';
+import { TriangleBVH } from './bvh';
+import { MOST_PLACES, layOut, type Layout, type Spot } from './surface';
 
 /** A part with every number worked out and its repeats spelled out. */
 export type Concrete = Record<string, any>;
@@ -20,7 +23,7 @@ export type Concrete = Record<string, any>;
 // ---------------------------------------------------------------- numbers
 
 /** Settings that hold words, not expressions. */
-const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'side']);
+const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'side', 'colors']);
 const NESTED = ['add', 'cut', 'keep', 'parts'] as const;
 /** The most bodies one model may hold. */
 const MOST = 1500;
@@ -120,6 +123,24 @@ function loops(raw: unknown, vars: Record<string, number>, res: Resolver, where:
   return out;
 }
 
+/**
+ * What a surface pattern repeats: its numbers may use `across` and `along`, the room each one has, which is only
+ * known once the rows are laid out. Kept as written, with the sizes and outlines it uses.
+ */
+interface Detail { parts: PartSpec[]; vars: Record<string, number>; outlines: Record<string, SavedOutline> }
+function laterDetail(raw: unknown, vars: Record<string, number>, res: Resolver, where: string): Detail {
+  const parts = (Array.isArray(raw) ? raw : [raw]) as PartSpec[];
+  if (!parts.length || parts.some((p) => !p || typeof p !== 'object')) throw new Error(`${where} must be a part, or a list of parts, written about [0, 0, 0] with z out of the surface`);
+  const text = JSON.stringify(parts), used: Detail = { parts, vars: {}, outlines: {} };
+  for (const w of new Set(text.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [])) if (Object.prototype.hasOwnProperty.call(vars, w)) used.vars[w] = vars[w];
+  for (const [name, o] of Object.entries(res.outlines)) if (text.includes(`"@${name}"`) || text.includes(`"trace":"${name}"`)) used.outlines[name] = o;
+  // mistakes show now, before anything is laid out
+  detailParts(used, 20, 20, where);
+  return used;
+}
+const detailParts = (d: Detail, across: number, along: number, where: string) =>
+  d.parts.flatMap((p, i) => resolvePart(p, { ...d.vars, across, along }, d.outlines, d.parts.length > 1 ? `${where}[${i}]` : where));
+
 /** A part spec with its numbers worked out: one for each repeat. */
 export function resolvePart(raw: PartSpec, vars: Record<string, number>, outlines: Record<string, SavedOutline>, where = ''): Concrete[] {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${where || 'a part'} must be an object`);
@@ -133,7 +154,8 @@ export function resolvePart(raw: PartSpec, vars: Record<string, number>, outline
       if ((NESTED as readonly string[]).includes(k)) {
         const kids = Array.isArray(x) ? x : [x];
         out[k] = kids.flatMap((c, i) => resolvePart(c as PartSpec, v, outlines, `${at}.${k}[${i}]`));
-      } else out[k] = evalValue(x, k, v, res, `${at}.${k}`);
+      } else if (k === 'detail') out[k] = laterDetail(x, v, res, `${at}.detail`);
+      else out[k] = evalValue(x, k, v, res, `${at}.${k}`);
     }
     if (list.length > 1) out.repeated = true;
     return out;
@@ -191,7 +213,7 @@ function baseOf(c: Concrete): { shape: ShapeType; params: ShapeParams; place: Ma
   delete given.params;
   if (shape === 'profile_sweep') shape = 'sweep';
   if (shape === 'ellipsoid' ? false : !SHAPE_TYPES.includes(shape as ShapeType) && shape !== 'sweep') {
-    throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep' && t !== 'belt').join(', ')}, sweep, ellipsoid, inlay, or a group with parts`);
+    throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep' && t !== 'belt').join(', ')}, sweep, ellipsoid, inlay, surface_pattern, or a group with parts`);
   }
   const keys = shape === 'ellipsoid' ? [] : (SHAPE_KEYS[(shape === 'sweep' ? 'profile_sweep' : shape) as ShapeType] as string[]);
   const known = new Set([...COMMON, ...keys, ...(EXTRA[shape] ?? [])]);
@@ -311,6 +333,10 @@ export interface Maker {
   coarse?: boolean;
   /** The bodies an earlier part of the model made, for the parts laid on it. */
   bodies?: (ref: string) => string[] | undefined;
+  /** The part being made, for what is cut into it or added on it. */
+  self?: string;
+  /** What was laid out, in words. */
+  notes?: string[];
 }
 
 const SIDES: Record<string, { plane: 'front' | 'right' | 'top'; dir: Vec3 }> = {
@@ -389,22 +415,177 @@ function inlay(doc: Doc, m: Maker, c: Concrete): string {
   if (!s) throw new Error(`the outline covers nothing of ${refs.join(' or ')} from there: check where it is and which side it is on`);
   const n = doc.nodes[id];
   n.color = colorOf(c.color);
-  if (c.material) n.material = c.material;
+  // a skin on another part, not something to make on its own
+  n.make = { process: 'none', up: '+z' };
+  if (c.material) { if (!isMaterialId(c.material)) throw new Error(`Unknown material "${c.material}"`); n.material = c.material; }
   return id;
+}
+
+const VIEWS: Record<string, NonNullable<Layout['view']> & { plane: [number, number] }> = {
+  front: { right: [1, 0, 0], up: [0, 0, 1], toward: [0, -1, 0], plane: [0, 2] }, back: { right: [-1, 0, 0], up: [0, 0, 1], toward: [0, 1, 0], plane: [0, 2] },
+  right: { right: [0, 1, 0], up: [0, 0, 1], toward: [1, 0, 0], plane: [1, 2] }, left: { right: [0, -1, 0], up: [0, 0, 1], toward: [-1, 0, 0], plane: [1, 2] },
+  top: { right: [1, 0, 0], up: [0, 1, 0], toward: [0, 0, 1], plane: [0, 1] }, bottom: { right: [1, 0, 0], up: [0, -1, 0], toward: [0, 0, -1], plane: [0, 1] },
+};
+const inRings = (rings: Vec2[][], x: number, y: number) => {
+  let odd = false;
+  for (const r of rings) for (let i = 0, j = r.length - 1; i < r.length; j = i++) if (r[i][1] > y !== r[j][1] > y && x < ((r[j][0] - r[i][0]) * (y - r[i][1])) / (r[j][1] - r[i][1]) + r[i][0]) odd = !odd;
+  return odd;
+};
+const dot3 = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/** Only what an outline covers, seen from its side or by the camera of the picture it is from. */
+function within(rings: Vec2[][], view: (typeof VIEWS)[string] | null, seen?: SeenFrom): NonNullable<Layout['inside']> {
+  if (view) return (p, n) => dot3(n, view.toward) > 0.05 && inRings(rings, p[view.plane[0]], p[view.plane[1]]);
+  const s = seen!;
+  return (p, n) => {
+    const d: Vec3 = [p[0] - s.centre[0], p[1] - s.centre[1], p[2] - s.centre[2]];
+    const f = 1 - s.k * dot3(d, s.toward);
+    if (!(f > 0.01) || dot3(n, s.toward) < 0.05) return false;
+    return inRings(s.rings, s.cx + (dot3(d, s.right) * s.s + s.u - s.cx) / f, s.cy + (s.v - s.cy - dot3(d, s.up) * s.s) / f);
+  };
+}
+
+const LAID = ['on', 'detail', 'rows', 'columns', 'spacing', 'stagger', 'spine', 'side', 'outline', 'scatter', 'path', 'count', 'points', 'row_size', 'row_tilt', 'vary', 'colors', 'bend'];
+
+/**
+ * A detail repeated over another part's surface: scales, studs, bricks, leaves, seeds, or, inside a part's cut,
+ * dimples and holes. Every copy sits on the skin, faces out of it and curves with it. One body for each colour.
+ */
+function laidPattern(doc: Doc, m: Maker, c: Concrete, label: string): string[] {
+  const odd = Object.keys(c).find((k) => !COMMON.includes(k) && !LAID.includes(k));
+  if (odd) throw new Error(`surface_pattern has no "${odd}": it takes ${LAID.join(', ')}, axis, at, span, color, material and name`);
+  if (!c.detail) throw new Error('surface_pattern needs "detail": the part to repeat, written about [0, 0, 0] with z out of the surface, x across and y up it');
+  const refs = (c.on === undefined ? [] : Array.isArray(c.on) ? c.on : [c.on]) as string[];
+  if (!refs.length && !m.self) throw new Error('surface_pattern needs "on": the ref of the part whose surface it goes on');
+  const under = refs.length ? refs.flatMap((ref) => {
+    const ids = m.bodies?.(ref)?.filter((id) => doc.nodes[id]);
+    if (!ids?.length) throw new Error(`there is no part "${ref}" before it to lie on`);
+    return ids;
+  }) : [m.self!];
+  const solids = under.map((id) => m.engine.worldSolid(doc, id)).filter((x): x is NonNullable<typeof x> => !!x);
+  if (!solids.length) throw new Error('the part it goes on has no geometry');
+  const one = solids.length > 1 ? kernel().Manifold.union(solids) : solids[0];
+  const skin = TriangleBVH.fromSolid(one);
+  if (solids.length > 1) one.delete();
+  solids.forEach((x) => x.delete());
+
+  // where they go
+  const L: Layout = {};
+  if (c.axis !== undefined) { if (!AXES[c.axis]) throw new Error('axis must be x, y, z, -x, -y or -z'); L.axis = new Vector3(0, 0, 1).applyMatrix4(AXES[c.axis]()).toArray() as Vec3; }
+  if (c.at ?? c.position) L.through = vec('at', c.at ?? c.position);
+  if (c.spine) L.spine = (c.spine as unknown[]).map((p) => vec('spine', p));
+  if (c.rows !== undefined) L.rows = c.rows;
+  if (c.columns !== undefined) L.columns = c.columns;
+  if (c.count !== undefined) L.count = c.count;
+  if (c.spacing !== undefined) L.spacing = Array.isArray(c.spacing) ? [c.spacing[0], c.spacing[1] ?? c.spacing[0]] : [c.spacing, c.spacing];
+  if (c.stagger) L.stagger = c.stagger === true ? 0.5 : c.stagger;
+  if (c.span !== undefined) L.span = Array.isArray(c.span) ? c.span as [number, number] : [c.span, c.span];
+  // turned the other way, an axis counts down
+  if (L.span && String(c.axis ?? '').startsWith('-')) L.span = [-L.span[0], -L.span[1]];
+  if (c.scatter) L.scatter = c.scatter;
+  if (c.path) L.path = (c.path as unknown[]).map((p) => vec('path', p));
+  if (c.points) L.points = (c.points as unknown[]).map((p) => vec('points', p));
+  const given = c.outline as undefined | Vec2[] | Vec2[][] | { rings?: Vec2[][]; seen?: SeenFrom };
+  if (c.side !== undefined || given) {
+    const spec = (Array.isArray(given) ? { rings: (typeof given[0]?.[0] === 'number' ? [given] : given) as Vec2[][] } : given) as { rings?: Vec2[][]; seen?: SeenFrom } | undefined;
+    const seen = c.side === undefined ? spec?.seen : undefined;
+    const view = VIEWS[c.side ?? 'front'];
+    if (!view) throw new Error('side must be front, back, left, right, top or bottom: where it is seen from');
+    L.view = seen ? { right: seen.right, up: seen.up, toward: seen.toward } : view;
+    if (spec) {
+      if (!spec.rings?.length || spec.rings[0].length < 3) throw new Error('outline must be "@name" or at least 3 points round the area');
+      L.inside = within(spec.rings, seen ? null : view, seen);
+    }
+  }
+  const laid = layOut(skin, L);
+  if (!laid.spots.length) throw new Error('none of them land on the surface: check the outline, span and side, and that there is room for one');
+  if (laid.spots.length > MOST_PLACES) throw new Error(`that is more than ${MOST_PLACES} details`);
+  if (laid.missed > 0.05 * laid.spots.length && (c.path || c.points || !L.inside)) m.warnings.push(`${label}: ${laid.missed} of ${laid.missed + laid.spots.length} places have no surface under them, so they are left out.`);
+  const mm = (v: number) => Math.round(v * 10) / 10;
+  m.notes?.push(`${label}: ${laid.spots.length} details${laid.rows > 1 ? ` in ${laid.rows} rows` : ''}, across = ${mm(laid.across)} mm and along = ${mm(laid.along)} mm`);
+
+  // what goes there
+  const { bodies: _b, self: _s, ...own } = m;
+  const parts = detailParts(c.detail as Detail, laid.across, laid.along, `${label}.detail`).flatMap((p) => makePart(doc, own, p, `${label}, detail`));
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const id of parts) { const s = m.engine.worldSolid(doc, id)!, b = s.boundingBox(); s.delete(); for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.min[k]); hi[k] = Math.max(hi[k], b.max[k]); } }
+  let seed = 11;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2147483648 - 1; };
+  const along = (v: unknown, t: number, none: number) => {
+    if (v === undefined) return none;
+    const list = (Array.isArray(v) ? v : [v]) as number[], at = t * (list.length - 1), i = Math.min(list.length - 2, Math.floor(at));
+    return list.length < 2 ? list[0] : list[i] + (list[i + 1] - list[i]) * (at - i);
+  };
+  const vary = Math.max(0, Math.min(1, c.vary === true ? 0.3 : c.vary ?? 0));
+  const places = laid.spots.map((q) => placeFor(q, {
+    lo, hi, bend: c.bend !== false, size: along(c.row_size, q.through, 1) * (1 + 0.5 * vary * rnd()),
+    lean: along(c.row_tilt, q.through, 0) + 20 * vary * rnd(), spin: 25 * vary * rnd(),
+  }));
+
+  // one body for each look, and for each band of rows when they change colour
+  const color = colorOf(c.color), bands = (c.colors as string[] | undefined)?.map(colorOf);
+  if (bands && !bands.length) throw new Error('colors must list at least one colour, from the first row to the last');
+  const looks = new Map<string, string[]>();
+  for (const id of parts) {
+    const n = doc.nodes[id];
+    if (c.material && n.material === DEFAULT_MATERIAL) n.material = c.material;
+    const k = JSON.stringify([n.color ?? null, n.material]);
+    looks.set(k, [...(looks.get(k) ?? []), id]);
+  }
+  const made: string[] = [];
+  for (const [k, ids] of looks) {
+    const [mine, material] = JSON.parse(k) as [string | null, string];
+    const sets = !mine && bands ? bands.map((b, i) => ({ color: b, list: places.filter((_, j) => Math.min(bands.length - 1, Math.floor(laid.spots[j].through * bands.length)) === i) })).filter((x) => x.list.length) : [{ color: mine ?? color, list: places }];
+    // copies for the other bands before the first takes the originals
+    const sources = sets.map((_, i) => (i ? ids.map((id) => duplicate(doc, id)) : ids));
+    sets.forEach((set, i) => {
+      const name = c.name ?? (looks.size > 1 ? `${c.ref ? sentence(String(c.ref)) : 'Pattern'}: ${doc.nodes[ids[0]].name.toLowerCase()}` : c.ref ? sentence(String(c.ref)) : undefined);
+      const id = createPattern(doc, sources[i], { type: 'places', places: set.list, ...(m.coarse ? { loose: true } : {}) }, [0, 0, 0], name);
+      const n = doc.nodes[id];
+      n.color = set.color; n.material = material;
+      n.make = { process: 'none', up: '+z' };
+      solidOr(doc, m, id);
+      made.push(id);
+    });
+  }
+  return made;
+}
+
+/** One copy's numbers (see PatternSpec): its size for the room there, its lean, how it bends to the surface, and where it goes. */
+function placeFor(q: Spot, o: { lo: number[]; hi: number[]; bend: boolean; size: number; lean: number; spin: number }): number[] {
+  const [a, b] = q.size, size = [o.size * a, o.size * b, o.size * Math.sqrt(a * b)];
+  const tilt = o.lean * D2R, tall = Math.max(Math.abs(o.lo[2]), Math.abs(o.hi[2])) * size[2];
+  const hx = Math.max(Math.abs(o.lo[0]), Math.abs(o.hi[0])) * size[0], flat = Math.max(Math.abs(o.lo[1]), Math.abs(o.hi[1])) * size[1];
+  const hy = flat * Math.abs(Math.cos(tilt)) + tall * Math.abs(Math.sin(tilt));
+  // bent where the surface turns enough under it to show; what stands far out of it (a leaf, a spike) would fan out, so it stays as it is
+  const out0 = tall * Math.abs(Math.cos(tilt)) + flat * Math.abs(Math.sin(tilt));
+  const bent = (k: number, half: number) => (o.bend && Math.abs(k) * half > 0.05 && Math.abs(k) * half < 1.25 && Math.abs(k) * out0 < 0.6 ? k : 0);
+  const kx = bent(q.bend[0], hx), ky = bent(q.bend[1], hy);
+  // a flat one that is not bent goes in until its edges touch
+  const low = o.lo[2] * size[2], lift = (k: number, was: number, half: number) => (k || was <= 0 || was * half > 0.6 ? 0 : (was * half * half) / 2);
+  const gap = lift(kx, q.bend[0], hx) + lift(ky, q.bend[1], hy);
+  const sink = low > -gap - 0.03 && low < 0.2 ? gap + 0.03 + low : 0;
+  const t = decompose(new Matrix4().makeBasis(new Vector3(...q.x), new Vector3(...q.y), new Vector3(...q.z)));
+  const n = (v: number, d: number) => Math.round(v * 10 ** d) / 10 ** d + 0;
+  const out = [...q.at.map((v, i) => n(v - q.z[i] * sink, 3)), ...t.rotation.map((v) => n(v, 2)), ...size.map((v) => Math.max(0.001, n(v, 3))), n(o.lean, 1), n(o.spin, 1), n(kx, 5), n(ky, 5)];
+  const usual = [NaN, NaN, NaN, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0];
+  while (out.length > 3 && out[out.length - 1] === usual[out.length - 1]) out.pop();
+  return out;
 }
 
 const area2 = (ring: Vec2[]) => ring.reduce((s, [x, y], i) => { const [a, b] = ring[(i + 1) % ring.length]; return s + x * b - a * y; }, 0);
 
 /** The parts a part is laid on. */
-function laidOn(p: PartSpec): string[] {
-  const own = p.shape === 'inlay' ? (Array.isArray(p.on) ? p.on : [p.on]).filter((x): x is string => typeof x === 'string') : [];
+export function laidOn(p: PartSpec): string[] {
+  const own = p.shape === 'inlay' || p.shape === 'surface_pattern' ? (Array.isArray(p.on) ? p.on : [p.on]).filter((x): x is string => typeof x === 'string') : [];
   return [...own, ...NESTED.flatMap((k) => (Array.isArray(p[k]) ? (p[k] as PartSpec[]).flatMap(laidOn) : []))];
 }
 
-/** A part without anything laid on others: that changes no outline, so quick tries leave it out. */
+/** A part without the skins laid on others: they change no outline, so quick tries leave them out. */
 export function withoutInlays(p: PartSpec): PartSpec | null {
   if (p.shape === 'inlay') return null;
-  if (!laidOn(p).length) return p;
+  const inlays = (q: PartSpec): boolean => q.shape === 'inlay' || NESTED.some((k) => Array.isArray(q[k]) && (q[k] as PartSpec[]).some(inlays));
+  if (!inlays(p)) return p;
   const out = { ...p };
   for (const k of NESTED) if (Array.isArray(out[k])) out[k] = (out[k] as PartSpec[]).map(withoutInlays).filter(Boolean);
   return Array.isArray(out.parts) && !(out.parts as unknown[]).length ? null : out;
@@ -463,9 +644,13 @@ function apart(doc: Doc, m: Maker, a: string, b: string): boolean {
 /** Makes a worked-out part in the document. A group makes several bodies unless as_one. */
 export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] {
   const label = where || String(c.ref ?? c.name ?? c.shape ?? 'part');
-  const inside = (list: Concrete[], what: string) => list.flatMap((k, i) => {
+  const siblings = new Map<string, string[]>();
+  const inside = (list: Concrete[], what: string, self?: string) => list.flatMap((k, i) => {
     try {
-      return makePart(doc, m, k, `${label}, ${what} ${i + 1}`);
+      const within: Maker = what === 'part' ? { ...m, self: undefined, bodies: (ref) => siblings.get(ref) ?? m.bodies?.(ref) } : self ? { ...m, self } : m;
+      const got = makePart(doc, within, k, `${label}, ${what} ${i + 1}`);
+      if (what === 'part' && k.ref) siblings.set(String(k.ref), [...(siblings.get(String(k.ref)) ?? []), ...got]);
+      return got;
     } catch (e) {
       const msg = (e as Error).message;
       throw new Error(/, (cut|add|keep|part) \d/.test(msg) ? msg : `${what} ${i + 1}: ${msg}`);
@@ -481,6 +666,8 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
     if (color) ids.forEach((id) => { doc.nodes[id].color ??= color; });
   } else if (c.shape === 'inlay') {
     ids = [inlay(doc, m, c)];
+  } else if (c.shape === 'surface_pattern') {
+    ids = laidPattern(doc, m, c, label);
   } else {
     if (!c.shape) throw new Error('needs a shape, or parts for a group');
     if (c.shape === 'sculpt' && m.coarse) c = { ...c, detail: Math.max(c.detail ?? 0, reach(c.items ?? []) / 24) };
@@ -493,16 +680,16 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
   }
   const each = (fn: (id: string) => string) => { ids = ids.map(fn); };
   const keepLook = (made: string, from: string) => { const n = doc.nodes[made], o = doc.nodes[from]; n.color = o.color ?? null; n.material = o.material; return made; };
-  if (c.add?.length) each((id) => { const name = doc.nodes[id].name; const tools = inside(c.add, 'add'); const made = keepLook(combine(doc, 'union', id, tools), id); doc.nodes[made].name = name; return made; });
+  if (c.add?.length) each((id) => { const name = doc.nodes[id].name; const tools = inside(c.add, 'add', id); const made = keepLook(combine(doc, 'union', id, tools), id); doc.nodes[made].name = name; return made; });
   if (c.cut?.length) each((id) => {
-    const tools = inside(c.cut, 'cut');
+    const tools = inside(c.cut, 'cut', id);
     if (!m.coarse) for (const [i, t] of tools.entries()) if (apart(doc, m, id, t)) m.warnings.push(`${label}: cut ${i + 1} does not reach it, so it cuts nothing away.`);
     const name = doc.nodes[id].name;
     const made = keepLook(cutInto(doc, id, tools), id);
     doc.nodes[made].name = name;
     return made;
   });
-  if (c.keep?.length) each((id) => { const name = doc.nodes[id].name; const made = keepLook(combine(doc, 'intersect', id, inside(c.keep, 'keep')), id); doc.nodes[made].name = name; return made; });
+  if (c.keep?.length) each((id) => { const name = doc.nodes[id].name; const made = keepLook(combine(doc, 'intersect', id, inside(c.keep, 'keep', id)), id); doc.nodes[made].name = name; return made; });
   if (c.add?.length || c.cut?.length || c.keep?.length || c.as_one) ids.forEach((id) => solidOr(doc, m, id));
   for (const kind of ['round', 'bevel'] as const) {
     if (!c[kind] || m.coarse) continue;
@@ -572,6 +759,8 @@ export interface ModelReport {
   errors: string[];
   warnings: string[];
   vars: Record<string, number>;
+  /** What was laid on surfaces: how many, and the room each has. */
+  notes: string[];
 }
 
 /** The parts with a ref each: given ones kept, the rest named from their name or shape. */
@@ -649,7 +838,7 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   const { program, sent, gone } = changeProgram(old, ch);
   if (!program.parts.length) throw new Error('the model has no parts: give parts');
   const vars = resolveVars(program.vars);
-  const m: Maker = { engine, warnings: [], bodies: (ref) => program.made[ref]?.ids };
+  const m: Maker = { engine, warnings: [], notes: [], bodies: (ref) => program.made[ref]?.ids };
   const errors: string[] = [];
   const made: ModelReport['made'] = [];
   const first = doc.order.findIndex((id) => Object.values(old?.made ?? {}).some((x) => x.ids.includes(id)));
@@ -693,7 +882,7 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   const at = first < 0 ? rest.length : Math.min(first, rest.length);
   doc.order = [...rest.slice(0, at), ...all.filter((id) => doc.nodes[id]?.parent === null), ...rest.slice(at)];
   doc.models = { ...(doc.models ?? {}), [name]: program };
-  return { made, errors, warnings: m.warnings, vars };
+  return { made, errors, warnings: m.warnings, vars, notes: m.notes ?? [] };
 }
 
 /** Which of a model's named sizes each part uses, directly or through other sizes. */

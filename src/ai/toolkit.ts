@@ -22,6 +22,8 @@ export interface ToolContext {
   engine: GeometryEngine;
   /** A render of the design (a JPEG data URL) from a named view, from a direction [x, y, z] toward the camera, or as a photo's camera sees it. */
   capture(view: string | Vec3 | PhotoShot, ids?: string[]): string;
+  /** The spacing of the ground grid's finer lines in the last picture, mm; the stronger ones are ten times as far apart. */
+  gridUnit?(): number;
   /** Selects and frames parts so the user can see them. */
   focus(ids: string[]): void;
   /** Runs the document's simulation setup and shows the result in the viewport. */

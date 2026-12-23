@@ -555,7 +555,7 @@ export function describeNode(doc: Doc, engine: GeometryEngine, id: string, withB
     out.target = n.children[0];
     out.tools = n.children.slice(1);
   } else {
-    out.pattern = n.pattern;
+    out.pattern = n.pattern.type === 'places' ? { type: 'on a surface', copies: n.pattern.places.length } : n.pattern;
     out.sources = n.children;
   }
   if (n.parent) out.inside = n.parent;
@@ -1548,7 +1548,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const data = url.slice(url.indexOf(',') + 1);
         return {
           content: [
-            { type: 'text', text: `View: ${input.view}. X red, Y green, Z blue on the grid; minor grid lines every 5 mm, major every 50 mm. Holes not yet subtracted show as translucent red.` },
+            { type: 'text', text: `View: ${input.view}. X red, Y green, Z blue on the grid; its finer lines are ${r(ctx.gridUnit?.() ?? 5, 3)} mm apart, the stronger ones ${r(10 * (ctx.gridUnit?.() ?? 5), 2)} mm. Holes not yet subtracted show as translucent red.` },
             { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
           ],
           isError: false,

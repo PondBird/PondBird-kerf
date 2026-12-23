@@ -10,11 +10,13 @@ import type { ModelProgram, PartSpec } from '../core/types';
 export interface Knob { name: string; /** The top-level part it belongs to; none for a named size. */ part?: string; start: number; step: number; lo: number; hi: number; put: (p: ModelProgram, v: number) => void }
 
 type Path = (string | number)[];
-type Kind = 'size' | 'place' | 'angle';
+type Kind = 'size' | 'place' | 'angle' | 'share';
 interface Slot { path: Path; written: number | string; start: number; kind: Kind }
 
 const PLACES = new Set(['at', 'position', 'from', 'to', 'span', 'path', 'z']);
 const TUNED = ['at', 'position', 'from', 'to', 'size', 'span', 'diameter', 'radius', 'width', 'depth', 'height', 'length', 'outer_diameter', 'inner_diameter', 'bottom_diameter', 'top_diameter', 'major_diameter', 'minor_diameter', 'path', 'items', 'sections', 'turn', 'rotation'];
+/** Of a surface pattern, how large and how leaned its rows are: how many there are and where is said on purpose. */
+const LAID: Record<string, Kind> = { row_size: 'share', row_tilt: 'angle' };
 /** The numbers inside a list of forms (sculpt's items) or of cross-sections (a loft's). */
 const INSIDE: Record<string, string[]> = { items: ['at', 'size', 'path', 'depth', 'round'], sections: ['z', 'width', 'height', 'depth', 'diameter', 'radius', 'size'] };
 
@@ -74,7 +76,8 @@ export function knobsOf(part: PartSpec, top: string, way: Path, label: string, r
     if (kind === 'place' && !way.length && room.top !== undefined && same(start, room.top) && path[path.length - 1] === 2) return;
     slots.push({ path, written: v as number | string, start, kind });
   };
-  for (const k of TUNED) if (part[k] !== undefined) visit(part[k], [k], k === 'turn' || k === 'rotation' ? 'angle' : PLACES.has(k) ? 'place' : 'size');
+  if (part.shape === 'surface_pattern') { for (const k of Object.keys(LAID)) if (part[k] !== undefined) visit(part[k], [k], LAID[k]); }
+  else for (const k of TUNED) if (part[k] !== undefined) visit(part[k], [k], k === 'turn' || k === 'rotation' ? 'angle' : PLACES.has(k) ? 'place' : 'size');
 
   // numbers that belong together turn as one
   const at = (...path: Path) => slots.find((s) => s.path.length === path.length && s.path.every((k, i) => k === path[i]));
@@ -95,8 +98,8 @@ export function knobsOf(part: PartSpec, top: string, way: Path, label: string, r
     const group = [s, ...slots.filter((q) => lead.get(q) === s)];
     // half a size, not a place, when the two ends mirror each other
     const kind = centred.includes(s) ? 'size' : s.kind, start = centred.includes(s) ? Math.abs(s.start) : s.start;
-    const reach = kind === 'angle' ? 25 : kind === 'place' ? 0.12 * room.size : Math.max(room.share * Math.abs(start), 0.01 * room.size);
-    const lo = kind === 'size' ? Math.max(0.05 * Math.abs(start), start - reach) : start - reach;
+    const reach = kind === 'angle' ? 25 : kind === 'place' ? 0.12 * room.size : kind === 'share' ? room.share * Math.abs(start) : Math.max(room.share * Math.abs(start), 0.01 * room.size);
+    const lo = kind === 'size' || kind === 'share' ? Math.max(0.05 * Math.abs(start), start - reach) : start - reach;
     const put = (p: ModelProgram, x: number) => {
       let on: any = p.parts.find((q) => q.ref === top);
       for (const k of way) on = on[k];

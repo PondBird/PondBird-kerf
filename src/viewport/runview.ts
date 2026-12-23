@@ -202,7 +202,7 @@ export class RunView {
     const b = this.host.body(id);
     const geometry = toBufferGeometry(solid);
     const mesh = new Mesh(geometry, b?.mesh.material ?? new MeshStandardMaterial());
-    mesh.castShadow = true;
+    mesh.castShadow = b?.mesh.castShadow ?? true;
     mesh.userData.id = id;
     const edges = new LineSegments(new EdgesGeometry(geometry, 24), b?.edges.material ?? new LineBasicMaterial());
     return [mesh, edges];

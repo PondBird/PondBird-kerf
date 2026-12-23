@@ -21,6 +21,7 @@ import { fmt } from '../core/expr';
 import type { SimSetup } from '../core/types';
 import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
+import { GroundGrid } from './groundgrid';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
 import { PhysicsView } from './physicsview';
@@ -148,9 +149,9 @@ export class Viewport {
   private hovered: string | null = null;
   private pointerDown: { x: number; y: number; t: number } | null = null;
   private tween: { from: [Vector3, Vector3, Vector3]; to: [Vector3, Vector3, Vector3]; t0: number; ms: number } | null = null;
-  private minorGrid!: LineSegments;
-  private majorGrid!: LineSegments;
-  private axisLines!: LineSegments;
+  private grid = new GroundGrid({ minor: COLORS.gridMinor, major: COLORS.gridMajor, axisX: COLORS.axisX, axisY: COLORS.axisY });
+  /** The visible bodies' box from corner to corner, mm. */
+  private designSize = 0;
   private axesTriad: SVGSVGElement;
   measuring = false;
   private measurePts: Vector3[] = [];
@@ -197,8 +198,7 @@ export class Viewport {
     this.ground.receiveShadow = true;
     this.scene.add(this.ground);
 
-    this.buildGrid(400);
-    this.scene.add(this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup);
+    this.scene.add(this.grid, this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -260,28 +260,14 @@ export class Viewport {
 
   // ---------------------------------------------------------------- scene sync
 
-  private buildGrid(size: number) {
-    const make = (step: number, color: Color, opacity: number) => {
-      const pts: number[] = [];
-      for (let v = -size; v <= size + 1e-9; v += step) {
-        if (Math.abs(v) < 1e-9) continue; // axes drawn separately
-        pts.push(-size, v, 0, size, v, 0, v, -size, 0, v, size, 0);
-      }
-      const g = new BufferGeometry();
-      g.setAttribute('position', new Float32BufferAttribute(pts, 3));
-      const l = new LineSegments(g, new LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
-      l.renderOrder = -2;
-      return l;
-    };
-    this.minorGrid = make(5, COLORS.gridMinor, 0.7);
-    this.majorGrid = make(50, COLORS.gridMajor, 0.9);
-    const axes = new BufferGeometry();
-    axes.setAttribute('position', new Float32BufferAttribute([-size, 0, 0, size, 0, 0, 0, -size, 0, 0, size, 0], 3));
-    axes.setAttribute('color', new Float32BufferAttribute([...COLORS.axisX.toArray(), ...COLORS.axisX.toArray(), ...COLORS.axisY.toArray(), ...COLORS.axisY.toArray()], 3));
-    const axisLines = new LineSegments(axes, new LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55, depthWrite: false }));
-    axisLines.renderOrder = -1;
-    this.axisLines = axisLines;
-    this.scene.add(this.minorGrid, this.majorGrid, axisLines);
+  /** Fits the ground grid to what the camera looks at, so it is there at any size and zoom. */
+  private fitGrid(target: Vector3) {
+    const seen = this.isOrtho ? (this.ortho.top - this.ortho.bottom) / this.ortho.zoom
+      : 2 * this.persp.position.distanceTo(target) * Math.tan(MathUtils.degToRad(this.persp.fov / 2));
+    const reach = this.grid.fit(target, seen, seen / Math.max(1, this.container.clientHeight), this.designSize);
+    // zoomed far out of a view fitted to something small, neither it nor the design is cut off
+    const far = this.persp.position.distanceTo(target) + 2 * reach;
+    if (!this.isOrtho && this.persp.far < far) { this.persp.far = far; this.persp.updateProjectionMatrix(); }
   }
 
   private geometryFor(key: string, solid: import('manifold-3d').Manifold, soft = false): GeoEntry {
@@ -298,7 +284,7 @@ export class Viewport {
 
   private bodyMaterial(n: DocNode): MeshStandardMaterial {
     const m = getMaterial(n.material);
-    return new MeshStandardMaterial({
+    const mat = new MeshStandardMaterial({
       color: new Color(n.color ?? m.color),
       metalness: m.metalness,
       roughness: m.roughness,
@@ -306,6 +292,21 @@ export class Viewport {
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1,
     });
+    if (m.opacity) {
+      mat.userData.clear = m.opacity;
+      mat.envMapIntensity = 1.6;
+      // clear glass lying on another part: its underside gives way to that part's skin. Dark glass shows its outside only, over the skin
+      mat.polygonOffsetFactor = mat.polygonOffsetUnits = m.opacity < 0.5 ? 2 : 0.4;
+      // glass is clearest looked straight through, and mirrors the light at a glance and in its highlights
+      mat.onBeforeCompile = (s) => {
+        s.fragmentShader = s.fragmentShader.replace('#include <opaque_fragment>', `
+          float glance = pow(1.0 - abs(dot(normalize(vViewPosition), normal)), 3.0);
+          diffuseColor.a = clamp(diffuseColor.a + (1.0 - diffuseColor.a) * 0.5 * glance + 0.6 * dot(totalSpecular, vec3(0.3, 0.6, 0.1)), 0.0, 1.0);
+          #include <opaque_fragment>`);
+      };
+      mat.customProgramCacheKey = () => 'glass';
+    }
+    return mat;
   }
 
   /** Rebuilds what is drawn from an evaluation result. */
@@ -338,7 +339,8 @@ export class Viewport {
         b.mesh.geometry = geo.geometry;
         b.edges.geometry = geo.edges;
         b.key = key;
-        if (isCutter !== b.isCutter) {
+        const wasGlass = !!(b.mesh.material as Material).userData.clear, glass = !!getMaterial(n.material).opacity;
+        if (isCutter !== b.isCutter || (!isCutter && glass !== wasGlass)) {
           b.isCutter = isCutter;
           if (b.mesh.material !== this.cutterMat) (b.mesh.material as Material).dispose();
           b.mesh.material = isCutter ? this.cutterMat : this.bodyMaterial(n);
@@ -349,6 +351,7 @@ export class Viewport {
           mat.color.set(n.color ?? m.color);
           mat.metalness = m.metalness;
           mat.roughness = m.roughness;
+          if (m.opacity) mat.userData.clear = m.opacity;
         }
       }
       b.group.visible = n.visible;
@@ -387,7 +390,8 @@ export class Viewport {
 
   private updateGround() {
     const box = this.sceneBounds();
-    const size = box.isEmpty() ? 200 : Math.max(200, box.getSize(new Vector3()).length() * 3);
+    this.designSize = box.isEmpty() ? 0 : box.getSize(new Vector3()).length();
+    const size = Math.max(200, 3 * this.designSize);
     const c = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
     // in Physics with a floor, parts stand on the grid: shadows fall there
     const floor = this.physicsMode ? this.physicsView?.world?.model.floor : null;
@@ -397,7 +401,8 @@ export class Viewport {
     const s = this.sun.shadow.camera as OrthographicCamera;
     const half = size / 3;
     s.left = -half; s.right = half; s.top = half; s.bottom = -half;
-    s.near = 1; s.far = 4000;
+    // the light stands further off from a large design, and its shadows must still reach the ground
+    s.near = 1; s.far = Math.max(4000, 2.5 * size);
     this.sun.target.position.copy(c);
     this.sun.position.copy(c).add(new Vector3(120, -160, 300).normalize().multiplyScalar(Math.max(400, size)));
     s.updateProjectionMatrix();
@@ -1840,6 +1845,7 @@ export class Viewport {
     const marksVisible = this.dfmGroup.visible;
     this.dfmGroup.visible = false;
     const tint = this.withoutTint();
+    let looksAt = saved.target;
     try {
       if (opts.view && opts.view !== 'current') {
         const box = opts.ids?.length ? this.sceneBounds(opts.ids) : this.sceneBounds();
@@ -1853,7 +1859,9 @@ export class Viewport {
         this.camera.up.copy(f.up);
         this.camera.lookAt(f.target);
         this.camera.updateMatrixWorld();
+        looksAt = f.target;
       }
+      this.fitGrid(looksAt);
       this.renderer.render(this.scene, this.camera);
       const out = document.createElement('canvas');
       out.width = width;
@@ -1910,7 +1918,7 @@ export class Viewport {
     view.projectionMatrixInverse.copy(view.projectionMatrix).invert();
     view.quaternion.setFromRotationMatrix(new Matrix4().makeBasis(r, u, t));
     view.updateMatrixWorld(true);
-    const hide = [this.gizmo.getHelper(), this.ground, this.minorGrid, this.majorGrid, this.axisLines, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup,
+    const hide = [this.gizmo.getHelper(), this.ground, this.grid, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup,
       ...[...this.bodies].filter(([id]) => ids && !ids.includes(id)).map(([, b]) => b.mesh)];
     const shown = hide.map((o) => o.visible);
     hide.forEach((o) => { o.visible = false; });
@@ -2037,25 +2045,28 @@ export class Viewport {
     // in the simulation workspace, bodies other than the one tested are faded
     const dim = this.simMode && this.simBody !== null && id !== this.simBody;
     const see = this.seeThrough && !dim && !wire;
-    const transparent = dim || see;
-    const side = see ? DoubleSide : FrontSide;
+    const clear = !dim && !see && !wire ? (m.userData.clear as number | undefined) : undefined;
+    const transparent = dim || see || !!clear;
+    // clear glass shows its far side too, and lets light through; dark glass hides what is behind it from its own edges
+    const dark = !!clear && clear >= 0.5;
+    const side = see || (clear && !dark) ? DoubleSide : FrontSide;
     if (m.transparent !== transparent || m.side !== side) {
       m.transparent = transparent;
       m.side = side;
       m.needsUpdate = true;
     }
-    m.opacity = dim ? 0.18 : see ? SEE_THROUGH_OPACITY : 1;
+    m.opacity = dim ? 0.18 : see ? SEE_THROUGH_OPACITY : clear ?? 1;
     // a wireframe body still answers clicks: its faces are there, just not drawn
     m.colorWrite = !wire;
-    m.depthWrite = !wire && !transparent;
+    m.depthWrite = !wire && (!transparent || dark);
     // see-through surfaces show every layer, the inside walls too
     m.depthTest = !see;
-    b.mesh.renderOrder = see ? 1 : 0;
-    b.mesh.castShadow = !wire && !transparent;
+    b.mesh.renderOrder = see || clear ? 1 : 0;
+    b.mesh.castShadow = !wire && (!transparent || dark);
     const edgeMat = b.edges.material as LineBasicMaterial;
     if (dim) edgeMat.opacity = 0.18;
     b.edges.visible = see || this.visualStyle !== 'shaded';
-    b.edges.renderOrder = see ? 3 : 0;
+    b.edges.renderOrder = see ? 3 : clear ? 2 : 0;
     if (see && !b.see) {
       const depth = new Mesh(b.mesh.geometry, new MeshBasicMaterial({
         colorWrite: false, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
@@ -2097,9 +2108,11 @@ export class Viewport {
   navMode: 'orbit' | 'pan' | 'zoom' = 'orbit';
 
   /** The ground grid and its axes. */
-  get groundGridVisible() { return this.minorGrid.visible; }
+  get groundGridVisible() { return this.grid.visible; }
+  /** The spacing of its finer lines as last drawn, mm; the stronger ones are ten times as far apart. */
+  get gridUnit() { return this.grid.unit; }
   setGroundGrid(on: boolean) {
-    this.minorGrid.visible = this.majorGrid.visible = this.axisLines.visible = on;
+    this.grid.visible = on;
     this.invalidate();
   }
 
@@ -2199,6 +2212,7 @@ export class Viewport {
     for (const c of this.measureGroup.children) {
       if (c instanceof Mesh) c.scale.setScalar(this.worldPerPixel(c.position) * 5);
     }
+    this.fitGrid(this.controls.target);
     this.renderer.render(this.scene, this.camera);
     this.labels.render(this.scene, this.camera);
     this.updateTriad();

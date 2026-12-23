@@ -497,7 +497,7 @@ export function createProperties(app: App) {
     const markId = `f${++fieldSeq}`;
     out.append(h('label', { class: 'check', for: markId },
       h('input', { id: markId, type: 'checkbox', checked: app.showDfmMarks, onchange: (e: Event) => app.setDfmMarksShown((e.target as HTMLInputElement).checked) }),
-      'Mark problems on the model'));
+      'Mark problems on the selected part'));
     return out;
   }
 
@@ -587,6 +587,9 @@ export function createProperties(app: App) {
         grid.append(numberField('angle', 'Sweep', p.angle, '°', (v) => edit(n.id, 'Edit pattern', { pattern: { angle: v } }), { lengths: false }));
         grid.append(selectField('axis', 'Axis', p.axis, [{ value: 'x', label: 'X' }, { value: 'y', label: 'Y' }, { value: 'z', label: 'Z' }], (v) => edit(n.id, 'Edit pattern', { pattern: { axis: v as 'z' } })));
         body.append(grid);
+      } else if (p.type === 'places') {
+        const of = n.children.length === 1 ? getNode(doc, n.children[0]).name : `${n.children.length} parts`;
+        body.append(h('p', { class: 'muted small' }, `${p.places.length} ${p.places.length === 1 ? 'copy' : 'copies'} of ${of}, laid on a surface and curved to fit it. Change ${of} in the parts list and they all change; ask the assistant for another layout.`));
       } else {
         grid.append(selectField('plane', 'Mirror plane', p.plane, [{ value: 'yz', label: 'YZ (left/right)' }, { value: 'xz', label: 'XZ (front/back)' }, { value: 'xy', label: 'XY (top/bottom)' }], (v) => edit(n.id, 'Edit pattern', { pattern: { plane: v as 'yz' } })));
         body.append(grid);

@@ -797,6 +797,14 @@ export function normalizePattern(p: PatternSpec): PatternSpec {
     case 'mirror':
       if (!['xy', 'yz', 'xz'].includes(p.plane)) throw new Error('plane must be xy, yz or xz');
       return { type: 'mirror', plane: p.plane };
+    case 'places': {
+      if (!Array.isArray(p.places) || !p.places.length || p.places.length > 3000) throw new Error('places must be a list of 1 to 3000 places');
+      for (const q of p.places) {
+        if (!Array.isArray(q) || q.length < 3 || q.length > 13 || !q.every((v) => Number.isFinite(v))) throw new Error('each place must be 3 to 13 numbers');
+        if (q.slice(6, 9).some((v) => !(v > 0))) throw new Error('sizes in places must be more than 0');
+      }
+      return { type: 'places', places: p.places.map((q) => [...q]), ...(p.loose ? { loose: true } : {}) };
+    }
     default:
       throw new Error('pattern type must be linear, circular or mirror');
   }
@@ -810,7 +818,7 @@ export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, 
   const pattern = normalizePattern(spec);
   const first = getNode(doc, ids[0]);
   const id = newId(doc, 'pattern');
-  const label = pattern.type === 'linear' ? 'Linear pattern' : pattern.type === 'circular' ? 'Circular pattern' : 'Mirror';
+  const label = pattern.type === 'linear' ? 'Linear pattern' : pattern.type === 'circular' ? 'Circular pattern' : pattern.type === 'places' ? 'Surface pattern' : 'Mirror';
   let localOrigin: Vec3 = [...first.position];
   if (origin) {
     const inv = (parent ? worldMatrix(doc, parent) : new Matrix4()).invert();
@@ -828,6 +836,13 @@ export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, 
   adoptChildren(doc, group, ids, parent);
   pruneSim(doc);
   return id;
+}
+
+/** A place in a surface pattern: its copy's size, spin and lean, how it is bent, then where it goes. */
+export function placeOf(q: number[]): { own: Matrix4; bend: [number, number]; to: Matrix4 } {
+  const [x, y, z, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1, lean = 0, spin = 0, kx = 0, ky = 0] = q;
+  const own = new Matrix4().makeRotationX(-lean * D2R).multiply(new Matrix4().makeRotationZ(spin * D2R)).multiply(new Matrix4().makeScale(sx, sy, sz));
+  return { own, bend: [kx, ky], to: composeMatrix([x, y, z], [rx, ry, rz]) };
 }
 
 /** Matrices (in the pattern's frame) for each instance, including the original. */
@@ -848,6 +863,8 @@ export function patternInstances(spec: PatternSpec): Matrix4[] {
     const step = full ? spec.angle / spec.count : spec.angle / (spec.count - 1);
     const axis = spec.axis === 'x' ? new Vector3(1, 0, 0) : spec.axis === 'y' ? new Vector3(0, 1, 0) : new Vector3(0, 0, 1);
     for (let i = 0; i < spec.count; i++) out.push(new Matrix4().makeRotationAxis(axis, step * i * D2R));
+  } else if (spec.type === 'places') {
+    for (const q of spec.places) { const p = placeOf(q); out.push(p.to.multiply(p.own)); }
   } else {
     out.push(new Matrix4());
     const s = spec.plane === 'yz' ? [-1, 1, 1] : spec.plane === 'xz' ? [1, -1, 1] : [1, 1, -1];
@@ -908,6 +925,9 @@ export function ungroup(doc: Doc, id: string): string[] {
   } else {
     if (g.pattern.type === 'mirror') {
       throw new Error('A mirror cannot be split into separate parts, because a mirrored copy is not a moved copy. Delete the mirror to keep only the original.');
+    }
+    if (g.pattern.type === 'places' && g.pattern.places.some((q) => q.slice(6, 9).some((v) => v !== 1) || q[11] || q[12])) {
+      throw new Error('These copies are sized and curved to fit the surface one by one, so they cannot be split into separate parts.');
     }
     const instances = patternInstances(g.pattern);
     // Compute every placement before the originals are moved.

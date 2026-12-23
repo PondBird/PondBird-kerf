@@ -188,7 +188,13 @@ export type CombineOp = 'union' | 'subtract' | 'intersect';
 export type PatternSpec =
   | { type: 'linear'; count: number; step: Vec3; count2?: number; step2?: Vec3 }
   | { type: 'circular'; count: number; axis: 'x' | 'y' | 'z'; angle: number }
-  | { type: 'mirror'; plane: 'xy' | 'yz' | 'xz' };
+  | { type: 'mirror'; plane: 'xy' | 'yz' | 'xz' }
+  /**
+   * Copies laid on a surface, each at its own place: [x, y, z, rx, ry, rz, size x, y, z, lean, spin, bend x, y], with
+   * what is as usual at the end left out. A copy is sized, turned about its own z (spin), leaned towards its y,
+   * bent to the surface (1/mm along x and y), then turned and moved to its place. `loose`: not joined, for quick tries.
+   */
+  | { type: 'places'; places: number[][]; loose?: boolean };
 
 interface NodeBase {
   id: string;

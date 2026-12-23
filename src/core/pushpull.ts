@@ -140,6 +140,7 @@ export function findResize(doc: Doc, engine: GeometryEngine, bodyId: string, nor
     const M = parent.clone().multiply(localMatrix(n));
     if (n.kind === 'part') { if (AXIS_PARAM[n.shape]) placements.push({ id, M }); return; }
     if (n.kind === 'combine') { for (const c of n.children) walk(c, M); return; }
+    if (n.pattern.type === 'places') return; // each is sized and bent on its own
     for (const inst of patternInstances(n.pattern)) for (const c of n.children) walk(c, M.clone().multiply(inst));
   };
   walk(bodyId, new Matrix4());
@@ -439,6 +440,7 @@ export function findRound(doc: Doc, engine: GeometryEngine, bodyId: string, hit:
     const M = parent.clone().multiply(localMatrix(n));
     if (n.kind === 'part') { if (ROUND_SHAPES.has(n.shape)) placements.push({ id, M }); return; }
     if (n.kind === 'combine') { for (const c of n.children) walk(c, M); return; }
+    if (n.pattern.type === 'places') return;
     for (const inst of patternInstances(n.pattern)) for (const c of n.children) walk(c, M.clone().multiply(inst));
   };
   walk(bodyId, bodyW.clone().multiply(localMatrix(body).invert()));

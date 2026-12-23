@@ -195,6 +195,7 @@ export class App {
         capture: (view, ids) => (typeof view === 'object' && 'camera' in view
           ? this.viewport.capturePhoto(view.camera, view.crop, view.width, ids)
           : this.viewport.capture({ view: view as never, ids })),
+        gridUnit: () => this.viewport.gridUnit,
         focus: (ids) => {
           this.store.select(ids);
           if (ids.length) this.viewport.fitSelection();
@@ -609,7 +610,7 @@ export class App {
     this.emit();
   }
 
-  /** Marks problems on the model: the picked one strongly, the selected body's clearly, the rest faintly. */
+  /** Marks problems on the model: the picked one, or the selected body's. The rest keep their own colours. */
   private refreshDfmMarks() {
     if (!this.viewport) return;
     const doc = this.store.doc;
@@ -622,8 +623,7 @@ export class App {
       const W = worldMatrix(doc, r.body);
       for (const i of r.issues) {
         const focused = this.dfmFocus?.body === r.body && this.dfmFocus.issue === i.id;
-        if (i.severity === 'info' && !focused) continue;
-        const strong = focused || (!this.dfmFocus && r.body === selected);
+        if (!focused && (i.severity === 'info' || this.dfmFocus || r.body !== selected)) continue;
         const v = new Vector3();
         const toWorld = (local: number[]) => {
           const out: number[] = [];
@@ -636,8 +636,8 @@ export class App {
         const spot = !i.points?.length && !i.tris?.length;
         marks.push({
           points: toWorld(spot ? i.at ?? [] : i.points ?? []), tris: toWorld(i.tris ?? []), color: colour[i.severity],
-          size: spot ? (focused ? 16 : strong ? 12 : 8) : focused ? 7 : strong ? 5 : 3.5,
-          opacity: focused ? 1 : strong ? 0.85 : 0.4,
+          size: spot ? (focused ? 16 : 12) : focused ? 7 : 5,
+          opacity: focused ? 1 : 0.85,
         });
       }
     }
@@ -1464,7 +1464,7 @@ export class App {
     return id;
   }
 
-  patternSelected(type: PatternSpec['type']) {
+  patternSelected(type: Exclude<PatternSpec['type'], 'places'>) {
     const sel = this.store.selection;
     if (!sel.length) {
       toast('Select the bodies to pattern first.');

@@ -90,6 +90,9 @@ const MATERIAL_DATA: Record<string, { kg: number; pellet?: number; co2: number; 
   silicone: { kg: 15, pellet: 8, co2: 4, mrr: 30 },
   eva_foam: { kg: 8, co2: 2.5, mrr: 200 },
   oak: { kg: 5, co2: 0.9, mrr: 80 },
+  // cut from sheet and ground to shape
+  glass: { kg: 4, co2: 1.4, mrr: 6 },
+  glass_tinted: { kg: 8, co2: 1.8, mrr: 6 },
 };
 const materialData = (id: string | undefined) => MATERIAL_DATA[getMaterial(id).id] ?? MATERIAL_DATA.aluminum_6061;
 
@@ -309,7 +312,7 @@ function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: s
     return {
       unit: material + minutes / 60 * RATES.cnc, setup: RATES.cncProgram + RATES.cncSetup * sides, mass,
       co2Material: stockMass / 1000 * md.co2, co2Making: minutes / 60 * RATES.cncKw * GRID_CO2, lead,
-      how: `Machined from ${mat.name}`,
+      how: `${mat.group === 'Glass' ? 'Cut and ground' : 'Machined'} from ${mat.name}`,
       detail: `${fmt1(stockMass)} g block of stock at $${md.kg}/kg (${Math.round(100 * (1 - mass / stockMass))} % machined away), about ${Math.round(minutes)} min on the mill at $${RATES.cnc}/h from ${sides} side${sides > 1 ? 's' : ''}, and $${RATES.cncProgram + RATES.cncSetup * sides} of programming and setup a batch`,
       waste: 1 - mass / stockMass,
     };
@@ -334,7 +337,7 @@ function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: s
   return {
     unit: mass / 1000 * md.kg, setup: 0, mass, co2Material: mass / 1000 * md.co2, co2Making: 0, lead: 0,
     how: `${mat.name}, made some other way`,
-    detail: 'material only: choose how it is made in Properties to add the making',
+    detail: mat.group === 'Glass' ? `${fmt1(mass)} g of glass by weight: ask a glass supplier for the shaping` : 'material only: choose how it is made in Properties to add the making',
   };
 }
 

@@ -41,7 +41,7 @@ export function createNavBar(app: App) {
       { label: 'Wireframe', checked: s === 'wireframe', action: () => { vp().setVisualStyle('wireframe'); app.emit(); } },
       { label: 'See-through', checked: vp().seeThrough, action: () => toggleSeeThrough(app) },
       'sep',
-      { label: 'Ground grid', checked: vp().groundGridVisible, action: () => { vp().setGroundGrid(!vp().groundGridVisible); app.emit(); } },
+      { label: 'Ground grid', hint: `${vp().gridUnit} mm squares`, checked: vp().groundGridVisible, action: () => { vp().setGroundGrid(!vp().groundGridVisible); app.emit(); } },
       { label: 'Origin planes and axes', checked: vp().originShown.size > 0, action: () => {
         const on = vp().originShown.size === 0;
         for (const k of ['O', 'XY', 'XZ', 'YZ', 'X', 'Y', 'Z'] as const) vp().setOriginItem(k, on);

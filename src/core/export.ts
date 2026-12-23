@@ -193,7 +193,7 @@ export async function toGLB(doc: Doc, bodies: ExportBody[]): Promise<Blob> {
     g.computeVertexNormals();
     const node = getNode(doc, b.id);
     const mat = getMaterial(node.material);
-    const m = new Mesh(g, new MeshStandardMaterial({ color: new Color(node.color ?? mat.color), metalness: mat.metalness, roughness: mat.roughness }));
+    const m = new Mesh(g, new MeshStandardMaterial({ color: new Color(node.color ?? mat.color), metalness: mat.metalness, roughness: mat.roughness, ...(mat.opacity ? { transparent: true, opacity: mat.opacity } : {}) }));
     m.name = b.name;
     root.add(m);
   }

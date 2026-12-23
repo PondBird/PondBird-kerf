@@ -123,6 +123,8 @@ export class PhysicsView {
       const hb = this.host.body(id);
       mesh.material = hb?.mesh.material ?? MESH_MAT;
       edges.material = hb?.edges.material ?? EDGE_MAT;
+      // glass is drawn over what is in it, and lets the light through, as in the design
+      if (hb) { mesh.castShadow = hb.mesh.castShadow; mesh.renderOrder = hb.mesh.renderOrder; edges.renderOrder = hb.edges.renderOrder; }
     };
     for (const r of this.rigid) share(r.id, r.group.children[0] as Mesh, r.group.children[1] as LineSegments);
     for (const s of this.skins) share(s.id, s.mesh, s.edges);

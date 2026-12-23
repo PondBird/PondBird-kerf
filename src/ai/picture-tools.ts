@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { GeometryEngine } from '../core/kernel';
 import { createDoc, topLevelOf, visibleBodies } from '../core/doc';
 import { evalWith } from '../core/expr';
-import { asBuilt, buildProgram, makePart, resolvePart, resolveVars, withoutInlays, type Concrete, type ModelReport } from '../core/program';
+import { asBuilt, buildProgram, laidOn, makePart, resolvePart, resolveVars, withoutInlays, type Concrete, type ModelReport } from '../core/program';
 import type { Doc, ModelProgram, PartSpec, Vec2, Vec3 } from '../core/types';
 import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
@@ -1074,6 +1074,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   const fixed = others.flatMap((id) => meshesOf(ctx.engine, doc, [id]));
   const engine = new GeometryEngine();
   const cache = new Map<string, DrawnMesh[] | null>();
+  const below = new Map<string, Set<string>>();
   let builds = 0;
   // parts that do not build as they are stay out of it
   const broken = new Set(program.parts.map((p) => p.ref as string).filter((ref) => !program.made[ref]?.ids.length));
@@ -1083,17 +1084,25 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     let vars: Record<string, number>;
     try { vars = resolveVars(p.vars); } catch { return null; }
     const out: DrawnMesh[] = [...fixed];
+    const lists = new Map<string, Concrete[]>(), order: string[] = [];
     for (const whole of p.parts) {
       const part = withoutInlays(whole);
       if (!part) continue;
       let list2: Concrete[];
       try { list2 = resolvePart(part, vars, doc.outlines ?? {}); } catch { continue; }
-      const key = JSON.stringify(list2);
+      // what is laid on another part is made on that part as it is now
+      const under = new Set(laidOn(part).filter((ref) => lists.has(ref)).flatMap((ref) => [...(below.get(ref) ?? []), ref]));
+      below.set(part.ref as string, under);
+      lists.set(part.ref as string, list2); order.push(part.ref as string);
+      const bases = order.filter((ref) => under.has(ref));
+      const key = JSON.stringify([list2, ...bases.map((ref) => lists.get(ref))]);
       let got = cache.get(key);
       if (got === undefined) {
         try {
-          const d = createDoc();
-          const ids = list2.flatMap((c) => makePart(d, { engine, warnings: [], coarse: true }, c));
+          const d = createDoc(), have = new Map<string, string[]>();
+          const m = { engine, warnings: [], coarse: true, bodies: (ref: string) => have.get(ref) };
+          for (const ref of bases) have.set(ref, lists.get(ref)!.flatMap((c) => makePart(d, m, c)));
+          const ids = list2.flatMap((c) => makePart(d, m, c));
           got = meshesOf(engine, d, ids);
         } catch { got = null; }
         if (++builds % 60 === 0) engine.evaluate(createDoc());
