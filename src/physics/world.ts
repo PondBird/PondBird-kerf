@@ -42,6 +42,7 @@ const tmpV = new Vector3();
 const tmpQ = new Quaternion();
 const tmpM = new Matrix4();
 const ONE = new Vector3(1, 1, 1);
+const ORIGIN = { x: 0, y: 0, z: 0 };
 
 interface Seg {
   rb: RigidBody;
@@ -300,16 +301,22 @@ export class PhysicsWorld {
       const axis = new Vector3(...b.round.axis).normalize();
       const q = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), axis);
       const at = new Vector3(...b.round.at).sub(com);
-      for (const d of b.round.discs) {
-        const c = at.clone().addScaledVector(axis, (d.t0 + d.t1) / 2);
-        this.addShape(R.ColliderDesc.cylinder(Math.max(1e-3, (d.t1 - d.t0) / 2), d.r).setTranslation(c.x, c.y, c.z).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }), rb, b);
-      }
+      const discs = b.round.discs.map((d) => ({ d, c: at.clone().addScaledVector(axis, (d.t0 + d.t1) / 2) }));
+      // as one shape that sits square on the body: a turned one of its own makes the engine
+      // work the body's inertia out again, and it may then put it on the wrong axis
+      this.addShape(R.ColliderDesc.compound(
+        discs.map(({ d }) => new R.Cylinder(Math.max(1e-3, (d.t1 - d.t0) / 2), d.r)),
+        discs.map(({ c }) => ({ x: c.x, y: c.y, z: c.z })),
+        discs.map(() => ({ x: q.x, y: q.y, z: q.z, w: q.w })),
+      ), rb, b);
     }
     return [{ rb, p0: com.clone(), q0: new Quaternion() }];
   }
 
   private addShape(cd: InstanceType<Rapier['ColliderDesc']>, rb: RigidBody, b: PhysBody) {
-    cd.setDensity(0).setFriction(b.friction).setRestitution(b.restitution).setActiveHooks(this.R.ActiveHooks.FILTER_CONTACT_PAIRS);
+    // the body has its mass already
+    cd.setMassProperties(0, ORIGIN, ORIGIN, { x: 0, y: 0, z: 0, w: 1 });
+    cd.setFriction(b.friction).setRestitution(b.restitution).setActiveHooks(this.R.ActiveHooks.FILTER_CONTACT_PAIRS);
     this.world.createCollider(cd, rb);
   }
 

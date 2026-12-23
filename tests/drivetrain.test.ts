@@ -9,6 +9,7 @@ import { sayLink } from '../src/core/links';
 import { buildProgram, type ModelChange } from '../src/core/program';
 import type { Doc } from '../src/core/types';
 import { buildPhysicsModel, trainSpeeds } from '../src/physics/model';
+import { aboutAxis } from '../src/physics/mass';
 import { tryOut, type TrialStep } from '../src/physics/trial';
 import { loadRapier, motorTorque, PhysicsWorld, type Rapier } from '../src/physics/world';
 import { goKartDoc } from '../src/templates';
@@ -210,5 +211,25 @@ describe('what drives what', () => {
     const bad = kart();
     bad.joints[4] = { gears: ['pinion', 'frame'] };
     expect(make(bad).report.errors.join(' ')).toMatch(/frame/i);
+  });
+  it('keeps the spin weight of round parts on their own axle', async () => {
+    for (const [size, wide] of [[260, 130], [280, 180], [42, 10], [36, 10], [180, 6]] as const) {
+      const doc = createDoc(), engine = new GeometryEngine();
+      buildProgram(doc, engine, 'm', {
+        parts: [
+          { ref: 'frame', shape: 'box', size: [100, 400, 40], at: [0, 0, 300], material: 'steel' },
+          { ref: 'wheel', shape: 'cylinder', diameter: size, axis: 'x', span: [80, 80 + wide], at: [0, 0, 300], material: 'steel' },
+        ],
+        joints: [{ part: 'wheel', turns_on: 'frame' }],
+      } as never);
+      const model = buildPhysicsModel(doc, engine), w = new PhysicsWorld(R, model);
+      w.step();
+      model.bodies.forEach((b, i) => {
+        if (b.fixed) return;
+        const m = w.segs[i][0].rb.effectiveWorldInvInertia();
+        ([[m.m11, [1, 0, 0]], [m.m22, [0, 1, 0]], [m.m33, [0, 0, 1]]] as const).forEach(([inv, d]) => expect(inv * aboutAxis(b.mass.inertia, [...d]), `${b.name} ${size}`).toBeCloseTo(1, 2));
+      });
+      w.dispose();
+    }
   });
 });
