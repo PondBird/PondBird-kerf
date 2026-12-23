@@ -3,6 +3,7 @@ import { BufferAttribute, BufferGeometry, Matrix4, Vector3 } from 'three';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Doc, Vec3 } from './types';
 import { getNode, worldMatrix } from './doc';
+import { knownKg } from './components';
 import { getMaterial } from './materials';
 import { GeometryEngine, toMat4 } from './kernel';
 
@@ -49,7 +50,7 @@ export function centroid(m: Manifold): Vector3 {
 
 export function massProperties(doc: Doc, id: string, local: Manifold): MassProperties {
   const n = getNode(doc, id);
-  const mat = getMaterial(n.material);
+  const mat = getMaterial(n.material), kg = knownKg(doc, id);
   const wm = worldMatrix(doc, id);
   const world = local.transform(toMat4(wm));
   try {
@@ -59,7 +60,7 @@ export function massProperties(doc: Doc, id: string, local: Manifold): MassPrope
     return {
       volume: r3(volume, 2),
       area: r3(local.surfaceArea(), 2),
-      mass: r3((volume / 1000) * mat.density, 3),
+      mass: r3(kg !== null ? kg * 1000 : (volume / 1000) * mat.density, 3),
       density: mat.density,
       materialName: mat.name,
       bboxMin: box.min.map((v) => r3(v)) as Vec3,

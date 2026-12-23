@@ -11,6 +11,8 @@ import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './ty
 import { addPart, combine, cutInto, decompose, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
+import { CHAINS, chainPulleys, chainWidth, layChain, type ChainWheel } from './chain';
+import { sprocketOf } from './components';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
 import { axisRoom, connect, isRotor, radialDistance, roundFeatures, type BoxSource, type ConnectResult, type Fit, type RoundFeature } from './features';
 
@@ -403,6 +405,11 @@ function runRadius(f: RoundFeature): number {
  * or gear, or for a motor its shaft.
  */
 export function pulleyOf(doc: Doc, body: string): RoundFeature | null {
+  const s = sprocketOf(doc, body);
+  if (s) {
+    const t = CHAINS[s.chain].tooth / 2, z = new Vector3(0, 0, 1).transformDirection(s.frame), o = new Vector3().setFromMatrixPosition(s.frame);
+    return { node: body, body: topLevelOf(doc, body), origin: [o.x, o.y, o.z], dir: [z.x, z.y, z.z], kind: 'gear', t0: -t, t1: t, radius: s.r, gear: { module: 0, teeth: s.teeth }, label: `${s.teeth}-tooth ${s.chain} sprocket ${doc.nodes[body]?.name ?? ''}` };
+  }
   const all = roundFeatures(doc, body).filter((f) => f.kind === 'shaft' || f.kind === 'gear');
   const turning = all.filter((f) => isRotor(doc, f.node));
   const pick = turning.length ? turning : all;
@@ -445,7 +452,7 @@ function hullOrder<T extends { x: number; y: number; r: number }>(circles: T[]):
  * belt carries what sits on it. Parts inside the loop are left out (the belt
  * does not touch them); their ids come back in `left`.
  */
-export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[] } {
+export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[]; notes: string[] } {
   const ids = [...new Set(spec.bodies.filter((b) => doc.nodes[b]).map((b) => topLevelOf(doc, b)))];
   if (ids.length < 2) throw new Error('Select two or more round parts for the belt to go round: rollers, pulleys, wheels or a motor.');
   const name = (id: string) => doc.nodes[id]?.name ?? id;
@@ -454,6 +461,16 @@ export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[
     if (!f) throw new Error(`${name(id)} has nothing round for a belt to run on. Use rollers, pulleys, wheels or a motor's shaft.`);
     return { id, f, r: runRadius(f) };
   });
+  // sprockets take a roller chain, and only one that fits their teeth
+  const teeth = ps.map((p) => sprocketOf(doc, p.id)), chain = teeth.find((s) => s)?.chain;
+  if (chain) {
+    const odd = teeth.findIndex((s) => s?.chain !== chain);
+    if (odd >= 0) {
+      const of = ps[teeth.findIndex((s) => s?.chain === chain)];
+      throw new Error(teeth[odd] ? `${name(of.id)} is for ${chain} chain and ${name(ps[odd].id)} for ${teeth[odd]!.chain}: one chain cannot run on both. Give them the same chain.`
+        : `${name(of.id)} is a sprocket for ${chain} chain, but ${name(ps[odd].id)} is not a sprocket, so the chain cannot run on it. Use the sprocket component for every wheel the chain goes round.`);
+    }
+  }
   const Z = V(ps[0].f.dir).normalize();
   for (const p of ps.slice(1)) {
     if (Math.abs(V(p.f.dir).dot(Z)) < 0.999) throw new Error(`${name(p.id)} turns about a different direction from ${name(ps[0].id)}, so one belt cannot go round both. Turn them so their axles are parallel.`);
@@ -466,6 +483,10 @@ export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[
     const a = o + p.f.t0 * s, b = o + p.f.t1 * s;
     lo = Math.max(lo, Math.min(a, b));
     hi = Math.min(hi, Math.max(a, b));
+  }
+  if (chain) {
+    const at = ps.map((p) => V(p.f.origin).sub(O).dot(Z)), off = Math.max(...at) - Math.min(...at);
+    if (off > 1.5) throw new Error(`The sprockets are ${fmt(off)} mm out of line along their shafts, so the chain would run off. Put the middle of their teeth in one plane.`);
   }
   if (hi - lo < 1) throw new Error('The rollers are not side by side along their axles, so a belt cannot sit on all of them. Move them into line first (Align can centre them).');
   const width = spec.width ?? r4(hi - lo);
@@ -484,6 +505,24 @@ export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[
   }
   const loop = hullOrder(circles);
   const left = circles.filter((c) => !loop.includes(c)).map((c) => c.id);
+  if (chain) {
+    const c = CHAINS[chain];
+    const wheels: ChainWheel[] = loop.map((p) => {
+      const s = teeth[ps.findIndex((q) => q.id === p.id)]!, x = new Vector3(1, 0, 0).transformDirection(s.frame);
+      return { x: p.x, y: p.y, teeth: s.teeth, gap: Math.atan2(x.dot(Y), x.dot(X)) };
+    });
+    const laid = layChain(chain, wheels), links = laid.rollers.length;
+    const id = addPart(doc, {
+      shape: 'belt',
+      name: spec.name ?? 'Chain',
+      params: { pulleys: chainPulleys(chain, wheels), width: chainWidth(c), thickness: c.plate, chain, rollers: laid.rollers },
+      material: spec.material ?? 'steel_1018',
+    }, true);
+    place(doc, id, frameFor(O.clone().addScaledVector(Z, (lo + hi) / 2), Z, X));
+    const by = laid.wants === undefined ? 0 : laid.wants - laid.apart!;
+    const notes = [`${doc.nodes[id].name}: ${links} links of ${chain} roller chain, ${Math.round(links * c.pitch)} mm long.${laid.wants === undefined ? '' : ` Its sprockets are ${fmt(laid.apart!)} mm apart; that many links run at the right tension with them ${fmt(laid.wants)} mm apart${Math.abs(by) < 0.5 ? ', as drawn' : `, so let the motor slide ${fmt(Math.abs(by))} mm ${by > 0 ? 'further away' : 'closer'} in slotted holes`}.`}`];
+    return { id, left, notes };
+  }
   const id = addPart(doc, {
     shape: 'belt',
     name: spec.name ?? 'Belt',
@@ -491,7 +530,7 @@ export function buildBelt(doc: Doc, spec: BeltSpec): { id: string; left: string[
     material: spec.material ?? 'rubber',
   }, true);
   place(doc, id, frameFor(O.clone().addScaledVector(Z, (lo + hi) / 2), Z, X));
-  return { id, left };
+  return { id, left, notes: [] };
 }
 
 /** Which edges "Round all" and its friends pick. Up and down are the world's, wherever the body is turned. */

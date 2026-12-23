@@ -1,41 +1,67 @@
 /**
- * A go-kart as build_model takes it: an engine turns a small sprocket, a chain
- * turns the big one on a solid rear axle, and the axle turns the wheels.
+ * A go-kart as build_model takes it, from parts you can buy or make: a 212 cc
+ * engine with a centrifugal clutch, #35 chain to a 60-tooth sprocket on a
+ * keyed 1 in live axle in pillow blocks, and front wheels on knuckles joined
+ * by a tie rod. The front is toward -y, and x = 0 is its middle.
  */
 import type { ModelChange } from './core/program';
 
+const RED = '#c62828', STEEL = '#c3c9ce', DARK = '#2b2e31';
+/** The steering column's line: from its foot by the tie rod up toward the driver. */
+const up = (t: number) => [0, Math.round((-604 + 0.754 * t) * 100) / 100, Math.round((179 + 0.657 * t) * 100) / 100];
+
 export const KART = {
-  vars: { RR: 140, RF: 130, rear_y: 525, front_y: -525, track_r: 560, track_f: 530, m: 4, t1: 11, t2: 55 },
+  vars: { RR: 147.5, RF: 130, rear_y: 600, front_y: -640, rail: 270, nose: 190, rail_z: 90, eng_x: -60, eng_y: 353.5, eng_z: 218, chain_x: 50, king: 335, track_f: 430, track_r: 410 },
   parts: [
-    { ref: 'frame', name: 'Frame', shape: 'pipe', path: [[-270, 560, 65], [-315, 300, 65], [-300, -300, 65], [-300, -540, 65], [-180, -560, 65], [180, -560, 65], [300, -540, 65], [300, -300, 65], [315, 300, 65], [270, 560, 65], [-270, 560, 65]], diameter: 32, corners: 'bend', bend_radius: 60, color: '#d8dde0', material: 'steel', weighs: 28 },
-    { ref: 'crossbars', name: 'Cross tube', shape: 'cylinder', diameter: 28, from: [-300, '-330+i*300', 65], to: [300, '-330+i*300', 65], repeat: 3, color: '#d8dde0', material: 'steel', weighs: 3 },
-    { ref: 'tray', name: 'Floor tray', shape: 'extrude', plane: 'top', points: [[-285, -520], [285, -520], [285, -60], [200, 40], [-200, 40], [-285, -60]], span: [44, 49], color: '#2b2e31', material: 'aluminium' },
-    { ref: 'front_bumper', name: 'Front bumper', shape: 'pipe', path: [[-250, -555, 70], [-250, -740, 95], [250, -740, 95], [250, -555, 70]], diameter: 22, corners: 'bend', bend_radius: 60, color: '#d8dde0', material: 'steel', weighs: 2 },
-    { ref: 'nose', name: 'Nose', shape: 'loft', axis: 'y', at: [0, 0, 0], sections: [{ z: -800, kind: 'rect', width: 330, height: 50, corner_radius: 20, offset: [0, -95] }, { z: -700, kind: 'rect', width: 380, height: 110, corner_radius: 40, offset: [0, -125] }, { z: -560, kind: 'rect', width: 330, height: 170, corner_radius: 45, offset: [0, -185] }, { z: -430, kind: 'rect', width: 230, height: 150, corner_radius: 45, offset: [0, -235] }], smooth: true, color: '#c62828', material: 'abs', weighs: 2 },
-    { ref: 'pods', name: 'Side pod', shape: 'sculpt', items: [{ kind: 'box', at: [415, 20, 125], size: [190, 600, 130], round: 50 }], mirror: 'x', color: '#c62828', material: 'abs', weighs: 2 },
-    { ref: 'pod_bars', name: 'Pod bar', shape: 'cylinder', diameter: 20, from: [290, '-120+i*280', 80], to: [380, '-120+i*280', 95], repeat: 2, mirror: 'x', color: '#d8dde0', material: 'steel', weighs: 0.3 },
-    { ref: 'seat', name: 'Seat', shape: 'extrude', plane: 'right', points: [[-140, 150], [-130, 72], [150, 72], [215, 130], [330, 455], [292, 468], [178, 150], [130, 112], [-95, 112], [-105, 155]], span: [-175, 175], edge_radius: 10, color: '#202225', material: 'abs', weighs: 4 },
-    { ref: 'column', name: 'Steering column', shape: 'cylinder', diameter: 20, from: [0, -430, 75], to: [0, -205, 350], color: '#8d969d', material: 'steel' },
-    { ref: 'steering_wheel', name: 'Steering wheel', parts: [{ shape: 'torus', major_diameter: 290, minor_diameter: 26, color: '#202225', material: 'rubber', name: 'Steering wheel' }, { shape: 'box', size: [270, 34, 8], corner_radius: 4, color: '#c0c4c7', material: 'aluminium', name: 'Steering wheel spokes' }, { shape: 'cylinder', diameter: 60, from: [0, 0, -14], to: [0, 0, 10], color: '#c62828', material: 'abs', name: 'Steering wheel boss' }], at: [0, -200, 356], turn: [-39, 0, 0] },
-    { ref: 'pedals', name: 'Pedal', shape: 'box', size: [55, 8, 120], at: [150, -470, 120], turn: [-20, 0, 0], mirror: 'x', corner_radius: 3, color: '#c0c4c7', material: 'aluminium' },
-    { ref: 'engine', name: 'Engine', shape: 'box', from: [250, 235, 72], to: [385, 375, 205], edge_radius: 10, color: '#6d757c', material: 'aluminium', weighs: 14 },
-    { ref: 'fins', name: 'Cooling fin', shape: 'box', size: [150, 130, 6], at: [318, 305, '216+i*14'], corner_radius: 12, repeat: 6, color: '#aab1b6', material: 'aluminium', weighs: 0.3 },
-    { ref: 'cylinder_head', name: 'Cylinder', shape: 'cylinder', diameter: 95, from: [318, 305, 200], to: [318, 305, 312], color: '#8d969d', material: 'aluminium', weighs: 2 },
-    { ref: 'exhaust', name: 'Exhaust', shape: 'pipe', path: [[318, 352, 262], [318, 440, 250], [400, 500, 235], [430, 640, 230]], diameter: 38, wall: 2, color: '#3b3f43', material: 'steel' },
-    { ref: 'axle', name: 'Rear axle', shape: 'cylinder', diameter: 40, from: ['-track_r-40', 'rear_y', 'RR'], to: ['track_r+40', 'rear_y', 'RR'], color: '#b8bdc1', material: 'steel', weighs: 5 },
-    { ref: 'bearings', name: 'Axle bearing', shape: 'box', size: [34, 80, 110], at: [285, 'rear_y', 112], mirror: 'x', edge_radius: 6, color: '#4b5157', material: 'aluminium', cut: [{ shape: 'cylinder', diameter: 41, from: [200, 'rear_y', 'RR'], to: [400, 'rear_y', 'RR'] }] },
-    { ref: 'rear_wheels', name: 'Rear wheel', parts: [{ shape: 'revolve', axis: 'x', profile: [[66, -95], [128, -95], ['RR', -78], ['RR', 78], [128, 95], [66, 95]], to_axis: false, color: '#1d1f21', material: 'rubber', name: 'Tyre' }, { shape: 'revolve', axis: 'x', profile: [[20, -60], [68, -90], [68, 90], [20, 30]], to_axis: false, color: '#c9ced2', material: 'aluminium', name: 'Rim', cut: [{ shape: 'cylinder', diameter: 20, axis: 'x', span: [-120, 120], at: [0, '47*cos(i*60)', '47*sin(i*60)'], repeat: 6 }] }], at: ['track_r', 'rear_y', 'RR'], mirror: 'x', weighs: 4 },
-    { ref: 'front_wheels', name: 'Front wheel', parts: [{ shape: 'revolve', axis: 'x', profile: [[66, -62], [118, -62], ['RF', -48], ['RF', 48], [118, 62], [66, 62]], to_axis: false, color: '#1d1f21', material: 'rubber', name: 'Tyre' }, { shape: 'revolve', axis: 'x', profile: [[0, -40], [68, -58], [68, 58], [0, 15]], color: '#c9ced2', material: 'aluminium', name: 'Rim', cut: [{ shape: 'cylinder', diameter: 20, axis: 'x', span: [-120, 120], at: [0, '45*cos(i*60)', '45*sin(i*60)'], repeat: 6 }] }], at: ['track_f', 'front_y', 'RF'], mirror: 'x', weighs: 3 },
-    { ref: 'stubs', name: 'Stub axle', shape: 'cylinder', diameter: 24, from: [285, 'front_y', 75], to: ['track_f-45', 'front_y', 'RF'], mirror: 'x', color: '#8d969d', material: 'steel' },
-    { ref: 'drive_sprocket', name: 'Drive sprocket', shape: 'gear', module: 'm', teeth: 't1', thickness: 6, at: [225, 305, 'RR'], axis: 'x', color: '#c9a24a', material: 'steel', add: [{ shape: 'cylinder', diameter: 20, from: [222, 305, 'RR'], to: [250, 305, 'RR'] }] },
-    { ref: 'axle_sprocket', name: 'Axle sprocket', shape: 'gear', module: 'm', teeth: 't2', thickness: 6, bore: 40, at: [225, 'rear_y', 'RR'], axis: 'x', color: '#c9a24a', material: 'aluminium', cut: [{ shape: 'cylinder', diameter: 42, from: [200, 'rear_y+68*cos(i*60)', 'RR+68*sin(i*60)'], to: [250, 'rear_y+68*cos(i*60)', 'RR+68*sin(i*60)'], repeat: 6 }] },
-    { ref: 'chain', name: 'Chain', shape: 'belt', around: ['drive_sprocket', 'axle_sprocket'], width: 9, thickness: 6, color: '#33373a', material: 'steel' },
+    // what is bought comes first, so the frame can be drilled for it
+    { ref: 'engine', name: 'Engine', component: 'petrol-engine', options: { size: '212 cc' }, at: ['eng_x', 'eng_y', 'eng_z'], axis: 'x' },
+    { ref: 'clutch', name: 'Clutch', component: 'centrifugal-clutch', options: { type: '#35, 12 teeth, 3/4 in' }, at: ['chain_x', 'eng_y', 'eng_z'], axis: '-x' },
+    { ref: 'axle', name: 'Rear axle', component: 'keyed-shaft', options: { diameter: '1 in', length: 1016 }, at: [0, 'rear_y', 'RR'], axis: 'x' },
+    { ref: 'axle_sprocket', name: 'Axle sprocket', component: 'sprocket', options: { chain: '#35', teeth: 60, bore: '1 in' }, at: ['chain_x', 'rear_y', 'RR'], axis: 'x' },
+    { ref: 'chain', name: 'Chain', shape: 'belt', around: ['clutch', 'axle_sprocket'], color: '#4a4e52' },
+    { ref: 'bearings', name: 'Axle bearing', component: 'pillow-block', options: { bore: '1 in' }, at: ['rail', 'rear_y', 'RR'], axis: 'x', mirror: 'x' },
+    { ref: 'rear_wheels', name: 'Rear wheel', component: 'kart-wheel', options: { size: '11x7.10-5', bore: '1 in, keyed' }, at: ['track_r', 'rear_y', 'RR'], axis: 'x', mirror: 'x' },
+    { ref: 'rear_tyres', name: 'Rear tyre', component: 'kart-tyre', options: { size: '11x7.10-5' }, at: ['track_r', 'rear_y', 'RR'], axis: 'x', mirror: 'x' },
+    { ref: 'front_wheels', name: 'Front wheel', component: 'kart-wheel', options: { size: '10x4.50-5', bore: '5/8 in, bearings' }, at: ['track_f', 'front_y', 'RF'], axis: 'x', mirror: 'x' },
+    { ref: 'front_tyres', name: 'Front tyre', component: 'kart-tyre', options: { size: '10x4.50-5' }, at: ['track_f', 'front_y', 'RF'], axis: 'x', mirror: 'x' },
+    // the frame: 32 mm tube, 2.5 mm thick, welded
+    { ref: 'frame', name: 'Frame', shape: 'pipe', path: [[0, 720, 'rail_z'], ['-rail', 720, 'rail_z'], ['-rail', -250, 'rail_z'], ['-nose', -420, 'rail_z'], ['-nose', -760, 'rail_z'], ['nose', -760, 'rail_z'], ['nose', -420, 'rail_z'], ['rail', -250, 'rail_z'], ['rail', 720, 'rail_z'], [0, 720, 'rail_z']], diameter: 32, wall: 2.5, corners: 'bend', bend_radius: 60, color: RED, material: 'steel', cut: [{ shape: 'bolt_holes', of: 'bearings', depth: 60 }] },
+    { ref: 'cross_tubes', name: 'Cross tube', shape: 'tube', outer_diameter: 32, inner_diameter: 27, from: ['-rail+14', 'y', 'rail_z'], to: ['rail-14', 'y', 'rail_z'], repeat: { y: [-165, 45, 'eng_y-46', 'eng_y+46'] }, color: RED, material: 'steel' },
+    { ref: 'pedal_tube', name: 'Pedal tube', shape: 'tube', outer_diameter: 25, inner_diameter: 20, from: ['-nose+14', -700, 'rail_z'], to: ['nose-14', -700, 'rail_z'], color: RED, material: 'steel' },
+    { ref: 'front_beam', name: 'Front beam', shape: 'tube', outer_diameter: 32, inner_diameter: 26, from: ['-king+29', 'front_y', 122], to: ['king-29', 'front_y', 122], color: RED, material: 'steel' },
+    { ref: 'yokes', name: 'Kingpin yoke', shape: 'box', from: ['king-29', 'front_y-20', 97], to: ['king-23', 'front_y+20', 163], add: [{ shape: 'box', from: ['king-24', 'front_y-20', 97], to: ['king+18', 'front_y+20', 103] }, { shape: 'box', from: ['king-24', 'front_y-20', 157], to: ['king+18', 'front_y+20', 163] }], cut: [{ shape: 'cylinder', diameter: 12.4, from: ['king', 'front_y', 90], to: ['king', 'front_y', 170] }], mirror: 'x', color: RED, material: 'steel' },
+    { ref: 'kingpins', name: 'Kingpin bolt', shape: 'cylinder', diameter: 12, from: ['king', 'front_y', 88], to: ['king', 'front_y', 163], add: [{ shape: 'polygon', sides: 6, diameter: 21, from: ['king', 'front_y', 163], to: ['king', 'front_y', 171] }, { shape: 'polygon', sides: 6, diameter: 21, from: ['king', 'front_y', 87], to: ['king', 'front_y', 97] }], mirror: 'x', color: STEEL, material: 'steel' },
+    { ref: 'engine_plate', name: 'Engine plate', shape: 'box', from: ['eng_x-76', 'eng_y-104', 106], to: ['eng_x+72', 'eng_y+104', 112], color: DARK, material: 'steel', cut: [{ shape: 'bolt_holes', of: 'engine', slot: 24 }] },
+    { ref: 'bearing_plates', name: 'Bearing plate', shape: 'box', from: ['rail-20', 'rear_y-75', 106], to: ['rail+20', 'rear_y+75', 111], mirror: 'x', color: DARK, material: 'steel', cut: [{ shape: 'bolt_holes', of: 'bearings', depth: 60 }] },
+    { ref: 'floor', name: 'Floor pan', shape: 'extrude', plane: 'top', points: [['-nose+45', -750], ['nose-45', -750], ['nose', -705], ['nose', -420], ['rail', -250], ['rail', 'eng_y-34'], ['-rail', 'eng_y-34'], ['-rail', -250], ['-nose', -420], ['-nose', -705]], span: [71, 74], color: '#8d969d', material: 'aluminium' },
+    // steering
+    { ref: 'knuckles', name: 'Steering knuckle', shape: 'cylinder', diameter: 30, from: ['king', 'front_y', 104], to: ['king', 'front_y', 156], add: [{ shape: 'cylinder', diameter: 15.875, from: ['king+10', 'front_y', 'RF'], to: ['track_f+62', 'front_y', 'RF'] }, { shape: 'cylinder', diameter: 24, from: ['king+10', 'front_y', 'RF'], to: ['track_f-42.5', 'front_y', 'RF'] }, { shape: 'cylinder', diameter: 26, from: ['track_f+42.5', 'front_y', 'RF'], to: ['track_f+55', 'front_y', 'RF'] }, { shape: 'box', from: ['king-8', 'front_y+8', 119], to: ['king+8', 'front_y+87', 125] }], cut: [{ shape: 'cylinder', diameter: 12.4, from: ['king', 'front_y', 90], to: ['king', 'front_y', 170] }, { shape: 'cylinder', diameter: 8.4, from: ['king', 'front_y+75', 110], to: ['king', 'front_y+75', 135] }], mirror: 'x', color: STEEL, material: 'steel' },
+    { ref: 'tie_rod', name: 'Tie rod', shape: 'cylinder', diameter: 12, from: ['-king-10', 'front_y+75', 134], to: ['king+10', 'front_y+75', 134], add: [{ shape: 'cylinder', diameter: 8, from: ['king', 'front_y+75', 112], to: ['king', 'front_y+75', 146] }, { shape: 'cylinder', diameter: 8, from: ['-king', 'front_y+75', 112], to: ['-king', 'front_y+75', 146] }, { shape: 'cylinder', diameter: 8, from: [0, 'front_y+75', 134], to: [0, -548.4, 148.5] }], color: STEEL, material: 'steel' },
+    { ref: 'column', name: 'Steering column', shape: 'cylinder', diameter: 16, from: up(10), to: up(420), color: STEEL, material: 'steel', add: [{ shape: 'extrude', at: up(14), turn: [-48.93, 0, 0], points: [[-10, -10], [10, -10], [12, 40], [12, 76], [5.5, 76], [5.5, 48], [-5.5, 48], [-5.5, 76], [-12, 76], [-12, 40]], height: 6 }] },
+    { ref: 'column_bushes', name: 'Column bush', shape: 'tube', outer_diameter: 26, inner_diameter: 16.6, from: up(18), to: up(48), color: RED, material: 'steel' },
+    { ref: 'column_foot', name: 'Column bracket', shape: 'extrude', plane: 'right', points: [[-652, 134], [-636, 137], [-630, 190], [-609, 208], [-597, 202], [-575, 217], [-582, 226], [-642, 214]], span: [-4, 4], color: RED, material: 'steel', cut: [{ shape: 'cylinder', diameter: 25.6, from: up(0), to: up(70) }] },
+    { ref: 'column_top_bush', name: 'Upper column bush', shape: 'tube', outer_diameter: 26, inner_diameter: 16.6, from: up(240), to: up(270), color: RED, material: 'steel' },
+    { ref: 'hoop', name: 'Steering hoop', shape: 'pipe', path: [['-nose', -450, 104], [-80, -397, 330], [80, -397, 330], ['nose', -450, 104]], diameter: 20, wall: 2, corners: 'bend', bend_radius: 45, color: RED, material: 'steel', cut: [{ shape: 'cylinder', diameter: 25.6, from: up(200), to: up(330) }] },
+    { ref: 'steering_wheel', name: 'Steering wheel', component: 'steering-wheel', at: up(420), turn: [-48.93, 0, 0] },
+    // the driver
+    { ref: 'seat', name: 'Seat', component: 'kart-seat', at: [0, -80, 106] },
+    { ref: 'pedals', name: 'Pedal', shape: 'box', size: [60, 5, 150], at: [120, -710, 176], turn: [8, 0, 0], corner_radius: 2, mirror: 'x', color: STEEL, material: 'steel' },
+    { ref: 'bumper', name: 'Front bumper', shape: 'pipe', path: [[-120, -774, 90], [-120, -850, 105], [120, -850, 105], [120, -774, 90]], diameter: 25, wall: 2, corners: 'bend', bend_radius: 45, color: RED, material: 'steel' },
+    { ref: 'side_bars', name: 'Side bar', shape: 'pipe', path: [['rail+15', 380, 'rail_z'], [400, 330, 110], [400, -190, 110], ['rail+15', -220, 'rail_z']], diameter: 25, wall: 2, corners: 'bend', bend_radius: 60, mirror: 'x', color: RED, material: 'steel' },
+    // the brake: a disc on the axle and a caliper on the frame
+    { ref: 'brake_disc', name: 'Brake disc', shape: 'cylinder', diameter: 180, from: [-152, 'rear_y', 'RR'], to: [-148, 'rear_y', 'RR'], add: [{ shape: 'cylinder', diameter: 50, from: [-149, 'rear_y', 'RR'], to: [-120, 'rear_y', 'RR'] }], cut: [{ shape: 'cylinder', diameter: 25.5, from: [-160, 'rear_y', 'RR'], to: [-110, 'rear_y', 'RR'] }, { shape: 'cylinder', diameter: 24, from: [-160, 'rear_y+50*cos(i*60)', 'RR+50*sin(i*60)'], to: [-140, 'rear_y+50*cos(i*60)', 'RR+50*sin(i*60)'], repeat: 6 }], color: '#aab1b6', material: 'steel' },
+    { ref: 'caliper', name: 'Brake caliper', shape: 'box', from: [-176, 655, 118], to: [-124, 707, 178], edge_radius: 3, cut: [{ shape: 'box', from: [-154, 640, 100], to: [-146, 697, 200] }], color: '#c9a24a', material: 'aluminium' },
+    { ref: 'caliper_bracket', name: 'Caliper bracket', shape: 'box', from: [-182, 655, 104], to: [-176, 728, 178], color: RED, material: 'steel' },
   ],
   joints: [
     { part: 'axle', turns_on: 'frame', toward: '-y' },
-    { part: ['rear_wheels', 'axle_sprocket'], fixed_to: 'axle' },
-    { part: 'front_wheels', turns_on: 'frame', steer: 26 },
-    { part: 'drive_sprocket', turns_on: 'engine', motor: { torque: 8, rpm: 6000, watts: 4500 } },
-    { chain: ['drive_sprocket', 'axle_sprocket'] },
+    { part: ['axle_sprocket', 'rear_wheels', 'rear_tyres', 'brake_disc'], fixed_to: 'axle' },
+    { part: 'clutch', turns_on: 'engine' },
+    { ref: 'steer', part: 'knuckles', turns_on: 'frame', axis: 'z', at: ['king*(1-2*i)', 'front_y', 'RF'], steer: 26, repeat: 2 },
+    { part: ['front_wheels', 'front_tyres'], turns_on: 'knuckles' },
+    { part: 'tie_rod', slides_on: 'frame', axis: 'x', range: [-36, 36] },
+    { ref: 'steering', part: ['column', 'steering_wheel'], turns_on: 'frame', axis: [0, 0.754, 0.657], at: up(100) },
+    { rack: ['knuckles', 'tie_rod'], lead: 471.2 },
+    { rack: ['column', 'tie_rod'], lead: 412 },
   ],
 } as unknown as ModelChange;

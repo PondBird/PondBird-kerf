@@ -148,6 +148,9 @@ export interface ShapeParams {
    * in order round the loop, anticlockwise looking down Z. The belt's inside rests on them.
    */
   pulleys?: Vec3[];
+  /** Belt that is a roller chain: its size ("#35"), and the middle of every roller in the belt's plane, in order round the loop. */
+  chain?: string;
+  rollers?: Vec2[];
   /** Polygon: number of sides. Star: number of points. Revolve: flat sides round it (a hexagonal or octagonal bar), 0 for round. */
   sides?: number;
   /** Revolve with flat sides: how far the flats are turned about the axis, degrees. At 0 a corner points along the profile's radius (local X). */
@@ -210,6 +213,10 @@ interface NodeBase {
   color?: string | null;
   /** Set on a component from the library (its top-level body), so it can run. */
   component?: ComponentTag;
+  /** What it really weighs, kg: a bought part whose drawn shape and material would say otherwise. */
+  kg?: number;
+  /** A cover of a ready-made component drawn as a body of its own, so it has its own colour: the component's id. */
+  cover?: string;
   /** A piece of a component that turns when it runs: a motor shaft, fan blades, a servo output. */
   rotor?: boolean;
   /** Set on a component fastened to a plate with Mount: what was cut and added, so it can be undone or redone. */
@@ -261,7 +268,7 @@ export interface RouteTag {
 export type AxisDir = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
 
 /** 3D printing (FDM), CNC machining, injection moulding, or not checked (a bought part). */
-export type Process = 'print' | 'cnc' | 'mould' | 'none';
+export type Process = 'print' | 'cnc' | 'fab' | 'mould' | 'none';
 
 export interface MakeSetting {
   process: Process;
@@ -392,6 +399,8 @@ export interface JointMotor {
   torque: number;
   /** W: once it turns fast enough to give this much, its pull falls as it gets faster. Unset: a plain electric motor, whose pull falls evenly from standstill to its top speed. */
   power?: number;
+  /** How far below its top speed, as a share of it, it starts to lose its pull. Unset: 0.2. An engine's governor holds it closer. */
+  droop?: number;
 }
 
 /**
@@ -427,7 +436,7 @@ export interface Joint {
   /** How far it goes each way from where it is drawn: degrees, or mm. */
   range?: [number, number];
   drive?: JointDrive;
-  /** A wheel that steers: degrees each way about the upright through it. The left and right arrow keys turn it. */
+  /** A wheel that steers, or the knuckle that carries it: degrees each way about the upright through it. The left and right arrow keys turn it. */
   steer?: number;
   /** Which way it turns when the machine it rolls along goes forward, for a wheel that something else drives. */
   way?: 1 | -1;

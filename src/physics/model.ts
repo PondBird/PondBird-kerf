@@ -21,7 +21,7 @@ import type { Manifold } from 'manifold-3d';
 import type { Doc, DocNode, PhysicsBodySetting, PhysicsSettings, Vec3 } from '../core/types';
 import type { GeometryEngine } from '../core/kernel';
 import { getMaterial, SOFT_E, surfaceOf } from '../core/materials';
-import { componentOf, CONVEYOR_TOP } from '../core/components';
+import { componentOf, CONVEYOR_TOP, knownKg } from '../core/components';
 import { topLevelOf, worldMatrix } from '../core/doc';
 import { analyzeMechanism, dcModel, solveMechanism, stepperTorque, withoutRotors, TOUCH, type DcModel, type Mechanism } from '../core/mechanism';
 import { pinPairs } from '../core/linkage';
@@ -113,7 +113,7 @@ export interface PhysDrive {
   rolls: boolean;
   keys?: [string, string];
   /** A motor with only so much pull: N·m at most, and W where its power is limited. `speed` is what it reaches with no load. */
-  motor?: { torque: number; power?: number };
+  motor?: { torque: number; power?: number; droop?: number };
 }
 
 export interface PhysJoint {
@@ -132,6 +132,8 @@ export interface PhysJoint {
   drive?: PhysDrive;
   /** Turns about the upright through it too, this far each way (rad), as the front wheels of a car. */
   steer?: number;
+  /** Rad: a knuckle that turns this far each way about its own upright axis when steered. */
+  knuckle?: number;
   /** A wheel on the ground: which way it turns about its axis when its machine goes forward. */
   way?: 1 | -1;
 }
@@ -388,7 +390,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       raw.push({
         kind: turn ? 'hinge' : 'slide', ua, ub, at: v3(j.at), axis: v3(j.axis), id: j.joint.id, name: j.joint.name,
         ...(j.joint.range ? { limits: [j.joint.range[0] * unit, j.joint.range[1] * unit] as [number, number] } : {}),
-        ...(j.joint.steer ? { steer: (j.joint.steer * Math.PI) / 180 } : {}),
+        ...(j.joint.steer ? { [Math.abs(j.axis.z) > 0.7 ? 'knuckle' : 'steer']: (j.joint.steer * Math.PI) / 180 } : {}),
         // the force is in N·m or N; 0 until it is worked out from the machine's weight
         ...(j.joint.way || d?.rolls ? { way: j.joint.way ?? (Math.sign(d!.speed) as 1 | -1) } : {}),
         ...(d ? { drive: { mode: d.mode, speed: d.speed * (turn ? RPM : 1), to: (d.to ?? 0) * unit, force: (d.motor?.torque ?? d.force ?? 0) * (turn ? 1e6 : 1e3), rolls: !!d.rolls, keys: d.keys, ...(d.motor ? { motor: d.motor } : {}) } } : {}),
@@ -585,7 +587,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
         const solid = solids.get(id)!;
         const piece: PhysPiece = { id, role: 'body', node: id, mesh: meshOf(solid, moved), convex: isBeltPart(id) || isConvex(solid) };
         if (isBeltPart(id)) piece.ghost = true;
-        const real = set(id).mass;
+        const real = set(id).mass ?? knownKg(doc, id);
         const density = real ? (real / Math.max(1e-9, solid.volume())) * 1e6 : densityOf(doc, id, n);
         addPiece(piece, density, n.material);
       }

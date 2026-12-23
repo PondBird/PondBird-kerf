@@ -18,8 +18,10 @@ import type { Doc, DocNode, HardwareTag, Process } from './types';
 import type { GeometryEngine } from './kernel';
 import type { DfmReport } from './dfm';
 import { makeOf } from './dfm';
+import { sayStock, stockOf } from './stock';
 import { getMaterial } from './materials';
 import { massProperties } from './analysis';
+import { CHAINS } from './chain';
 import { getComponent } from './components';
 import { cableType, pathLength } from './route';
 
@@ -55,6 +57,12 @@ export const RATES = {
   /** Plain cylinders, tubes and blocks: sawn from bar or plate and faced, minutes and setup $ a batch. */
   sawMinutes: 4,
   sawSetup: 20,
+  /** Cutting, bending, drilling and welding stock, $/h, and minutes for each piece cut, bend, hole and weld. */
+  fab: 70,
+  fabCut: 3,
+  fabBend: 3,
+  fabHole: 2,
+  fabWeld: 6,
   /** Injection moulding machine, $/h. */
   mould: 50,
   /** Electricity per kg of plastic moulded, kWh. */
@@ -244,6 +252,27 @@ function componentPrice(id: string, o: Record<string, string>, fallbackName: str
       const [price, mass, co2] = cells[t] ?? cells.AA;
       return { name: `${t} battery`, price, mass, co2, search: `${t} battery` };
     }
+    // engines, chain drives and kart parts: about what they cost one at a time, steel and aluminium at 3 to 6 kg CO2e/kg
+    case 'petrol-engine': return o.size === '390 cc' ? { name: '390 cc petrol engine', price: 420, mass: 31500, co2: 160, search: '390cc horizontal shaft engine 1 inch keyed shaft' } : { name: '212 cc petrol engine', price: 170, mass: 16000, co2: 85, search: '212cc horizontal shaft engine 3/4 inch keyed shaft' };
+    case 'electric-kart-motor': return { name: 'MY1020 motor, 48 V 1000 W', price: 95, mass: 5100, co2: 30, search: 'MY1020 48V 1000W brushed motor' };
+    case 'centrifugal-clutch': return { name: `Centrifugal clutch, ${o.type}`, price: 35, mass: 1400, co2: 5, search: `centrifugal clutch ${(o.type ?? '').replace(/,/g, '')}` };
+    case 'sprocket': {
+      const t = Number(o.teeth ?? 60), c = CHAINS[o.chain ?? '#35'] ?? CHAINS['#35'], r = c.pitch * t / (2 * Math.PI), m = Math.PI * r * r * c.tooth * 7.85e-3 * 0.8 + 60;
+      return { name: `${t}-tooth ${o.chain ?? '#35'} sprocket, ${o.bore ?? ''} bore`, price: 9 + m * 0.018, mass: m, co2: m / 1000 * 3, search: `${o.chain ?? '#35'} sprocket ${t} tooth ${(o.bore ?? '').replace(' in', ' inch')} bore keyed` };
+    }
+    case 'keyed-shaft': {
+      const inch: Record<string, number> = { '1/2 in': 12.7, '5/8 in': 15.875, '3/4 in': 19.05, '1 in': 25.4, '1-1/4 in': 31.75 }, d = inch[o.diameter] ?? (Number.parseFloat(o.diameter) || 25.4), L = Number(o.length ?? 1000);
+      const m = 0.785 * d * d * L * 7.85e-3;
+      return { name: `${o.diameter} keyed shaft, ${L} mm`, price: 6 + m * 0.011, mass: m, co2: m / 1000 * 3, search: `${(o.diameter ?? '').replace(' in', ' inch')} keyed shaft ${L}mm`, detail: 'cut to length' };
+    }
+    case 'pillow-block': {
+      const m: Record<string, number> = { '3/4 in': 660, '20 mm': 660, '25 mm': 800, '1 in': 800, '30 mm': 1300, '1-1/4 in': 1300, '40 mm': 2000 }, g = m[o.bore] ?? 800;
+      return { name: `Pillow block bearing, ${o.bore}`, price: 6 + g * 0.007, mass: g, co2: g / 1000 * 3.5, search: `UCP pillow block bearing ${(o.bore ?? '').replace(' in', ' inch')}` };
+    }
+    case 'steering-wheel': return { name: 'Kart steering wheel, 300 mm', price: 32, mass: 900, co2: 5, search: 'go kart steering wheel 300mm 3 bolt' };
+    case 'kart-seat': return { name: 'Kart seat', price: 48, mass: 3200, co2: 13, search: 'go kart seat plastic' };
+    case 'kart-tyre': return { name: `Kart tyre ${o.size}`, price: o.size?.startsWith('11') ? 38 : 28, mass: o.size?.startsWith('11') ? 2200 : 1400, co2: 7, search: `${o.size} go kart tire` };
+    case 'kart-wheel': return { name: `5 inch kart wheel, ${o.bore}`, price: o.size?.startsWith('11') ? 45 : 32, mass: o.size?.startsWith('11') ? 3300 : 2600, co2: o.size?.startsWith('11') ? 30 : 24, search: `5 inch go kart rim ${(o.bore ?? '').replace(' in', ' inch').replace(',', '')}` };
     default:
       return { name: fallbackName, price: 5, mass: 50, co2: 1, search: fallbackName, detail: 'no price data: a placeholder of $5' };
   }
@@ -279,6 +308,21 @@ function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: s
       co2Material: printed * 1.1 / 1000 * md.co2, co2Making: hours * RATES.printKw * GRID_CO2, lead,
       how: `3D printed in ${mat.name}`,
       detail: `${fmt1(printed)} g of filament at $${md.kg}/kg, about ${hoursText(hours)} on the printer at $${RATES.print}/h`,
+    };
+  }
+  // cut from bought tube, bar and sheet, bent, drilled and welded
+  if (process === 'fab') {
+    const stock = stockOf(doc, id), s = stock ?? { pieces: [{ kind: 'bar' as const, long: 0, thick: 0, bends: 0 }], holes: 0 };
+    const bends = s.pieces.reduce((t, p) => t + p.bends, 0), welds = s.pieces.length - 1;
+    const minutes = 5 + s.pieces.length * RATES.fabCut + bends * RATES.fabBend + s.holes * RATES.fabHole + welds * RATES.fabWeld;
+    // tube and section cost more a kilo than bar and plate
+    const rate = md.kg * (s.pieces.some((p) => p.kind === 'tube' || p.kind === 'section') ? 1.8 : 1.2), kg = (mass * 1.12) / 1000;
+    const some = (k: number, what: string) => (k ? `, ${k} ${what}${k === 1 ? '' : 's'}` : '');
+    return {
+      unit: Math.max(kg * rate, 1) + minutes / 60 * RATES.fab, setup: 0, mass,
+      co2Material: kg * md.co2, co2Making: minutes / 60 * RATES.cncKw * GRID_CO2, lead: Math.max(3, Math.ceil(minutes * q / 60 / 8)),
+      how: `${stock ? capital(sayStock(s)) : 'Cut and welded'}, ${mat.name}`,
+      detail: `${fmt1(kg * 1000)} g of stock at about ${money(rate)}/kg${some(s.pieces.length, 'cut')}${some(bends, 'bend')}${some(s.holes, 'hole')}${some(welds, 'weld')}: about ${minutes} min in the workshop at ${money(RATES.fab)}/h`,
     };
   }
   // a plain cylinder, tube or block is sawn from bar or plate and faced, not milled from a block
@@ -341,8 +385,15 @@ function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: s
   };
 }
 
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const fmt1 = (v: number) => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
 const hoursText = (h: number) => (h < 1 ? `${Math.max(5, Math.round(h * 60 / 5) * 5)} min` : `${h < 10 ? h.toFixed(1) : Math.round(h)} h`);
+
+/** Pieces of one body, each made by itself: the same programme and fixture for all of them. */
+function eachCost(pieces: Manifold[], cost: (s: Manifold) => Made): Made {
+  const all = pieces.slice(0, 12).map(cost), scale = pieces.length / all.length, sum = (f: (m: Made) => number) => all.reduce((s, m) => s + f(m), 0) * scale;
+  return { ...all[0], unit: sum((m) => m.unit), co2Material: sum((m) => m.co2Material), co2Making: sum((m) => m.co2Making), mass: sum((m) => m.mass), lead: Math.max(...all.map((m) => m.lead)), detail: `${pieces.length} pieces, each: ${all[0].detail}` };
+}
 
 /**
  * Estimates what one assembly costs in a batch of `quantity`, how long until
@@ -424,18 +475,33 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
       buy(`hw:${h.kind}:${h.size}:${h.length ?? ''}`, id, hardwarePrice(h.kind, h.size, h.length), h.count);
       continue;
     }
-    if (n.component) {
-      const def = getComponent(n.component.id);
-      const o = n.component.options ?? {};
-      const b = componentPrice(n.component.id, o, def?.name ?? n.name);
-      buy(`comp:${n.component.id}:${JSON.stringify(Object.entries(o).sort())}`, id, b, 1, def?.category === 'Frame' ? 'Bought, cut to length' : 'Bought');
+    // the covers of an engine come with it
+    if (n.cover) continue;
+    if (n.kind === 'part' && n.params.chain && n.params.rollers) {
+      const c = CHAINS[n.params.chain], m = (n.params.rollers.length * c.pitch) / 1000, per: Record<string, number> = { '#25': 6, '#35': 6, '#41': 7, '#40': 8, '#50': 12 };
+      buy(`chain:${n.params.chain}:${n.params.rollers.length}`, id, {
+        name: `${n.params.chain} roller chain, ${n.params.rollers.length} links`, price: 2 + m * (per[n.params.chain] ?? 8), mass: m * c.kgPerMetre * 1000, co2: m * c.kgPerMetre * 3, search: `${n.params.chain} roller chain`,
+      }, 1);
+      continue;
+    }
+    // a component with holes cut in it is still that component
+    let from: DocNode = n;
+    while (!from.component && from.kind === 'combine' && from.op === 'subtract') from = doc.nodes[from.children[0]];
+    if (from.component) {
+      const def = getComponent(from.component.id);
+      const o = from.component.options ?? {};
+      const b = componentPrice(from.component.id, o, def?.name ?? n.name);
+      buy(`comp:${from.component.id}:${JSON.stringify(Object.entries(o).sort())}`, id, b, 1, def?.category === 'Frame' ? 'Bought, cut to length' : 'Bought');
       continue;
     }
     const solid = opts.solids?.get(id) ?? engine.localSolid(doc, id);
     if (!solid) continue;
     const { process } = makeOf(doc, id);
     const dfm = opts.dfm?.(id) ?? null;
-    const m = madeCost(n, process, solid, doc, id, q, dfm && dfm.process === process ? dfm : null);
+    // a mirrored or repeated part whose copies do not touch is made one at a time
+    const apart = process === 'cnc' && n.kind === 'pattern' ? solid.decompose() : [];
+    const m = apart.length > 1 ? eachCost(apart, (s) => madeCost(n, process, s, doc, id, q, null)) : madeCost(n, process, solid, doc, id, q, dfm && dfm.process === process ? dfm : null);
+    for (const s of apart) s.delete();
     lines.push({
       key: `made:${id}`, ids: [id], name: n.name, kind: 'made', how: m.how, qty: 1, unit: m.unit, setup: m.setup,
       co2Material: m.co2Material, co2Making: m.co2Making, co2Bought: 0, mass: m.mass, lead: m.lead, detail: m.detail,

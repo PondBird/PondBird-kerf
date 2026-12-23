@@ -11,7 +11,8 @@ import { drawQuad } from './sheet';
 import { drawComparison, drawInspect, drawParts, drawTrace, plainPixels } from './picture';
 import { banded, erodeAlong, evenRunsAt, farness, reshapePart, splitParts, type Band, type PicturePart, type Side as BandSide } from './parts';
 import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels } from './vision';
-import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidJoints } from './model-tool';
+import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidCheck, saidJoints } from './model-tool';
+import { checkBuild, isMachine } from '../core/clashes';
 import { sayLink } from '../core/links';
 import { MOTION_DESCRIPTIONS, MOTION_TOOLS, motionSchemas } from './motion-tools';
 import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
@@ -208,7 +209,7 @@ export const schemas = {
   }),
   check_manufacturing: z.object({
     ids: z.array(z.string()).describe('Bodies to check (a part inside a body checks that body). Omit for every body that is not a library component.').optional(),
-    process: z.enum(['print', 'cnc', 'mould', 'none']).describe('First set how these bodies will be made: print (FDM 3D printing), cnc (CNC machining), mould (injection moulding) or none (not checked).').optional(),
+    process: z.enum(['print', 'cnc', 'fab', 'mould', 'none']).describe('First set how these bodies will be made: print (FDM 3D printing), cnc (CNC machining), fab (cut from tube, bar and sheet, bent, drilled and welded, the default for frames), mould (injection moulding) or none (not checked).').optional(),
     up: z.enum(['+x', '-x', '+y', '-y', '+z', '-z']).describe('Printing: which of the body\'s own directions points up on the printer (the opposite face goes on the bed). Moulding: the direction the mould opens along.').optional(),
     fix: z.array(z.string()).describe('Ids of issues to fix, from an earlier check of this design. Their fixes are applied in order and the bodies checked again.').optional(),
   }),
@@ -471,7 +472,7 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   delete_parts: 'Deletes parts and everything inside them. Only delete what the user asked for or what you created in this conversation and no longer need.',
   ungroup: 'Dissolves a combined body (its inputs become separate bodies again) or turns a linear/circular pattern into separate copies.',
   get_properties: 'Measures parts: volume (mm³), mass (g) from the material density, surface area, bounding box, overall size and centre of mass. Call after building something to report its mass and size, or when the user asks about weight, size or material.',
-  check_fit: 'Checks top-level bodies for overlaps (interference volume) and small clearances. Call it for assemblies of separate parts, before telling the user that parts fit together.',
+  check_fit: 'Checks top-level bodies for overlaps (interference volume) and small clearances. Call it for assemblies of separate parts, before telling the user that parts fit together. For a machine it also lists what passes through what as it moves, sprockets and wheels on the wrong size of shaft, and parts held by nothing.',
   capture_view: 'Renders the current design from a standard view and returns the image. Call it after building or changing geometry to check visually that it matches the intent, and whenever the user asks you to look at or review the design.',
   select_parts: 'Selects and frames parts in the user\'s viewport. Use it to point the user at the part you are talking about.',
   setup_simulation: 'Sets up a linear static stress analysis of one body, replacing any previous setup: which flat faces are fixed and which forces act on which flat faces. Faces are chosen by the world direction they face. Returns the faces it picked (centre, normal, area) so you can confirm they are the intended ones. Only flat faces can be picked; curved faces such as hole bores cannot.',
@@ -1533,8 +1534,14 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
       case 'check_fit': {
         const doc = store.doc;
         const ids: string[] = input.ids ?? doc.order.filter((id) => doc.nodes[id].visible && !(doc.nodes[id].kind === 'part' && (doc.nodes[id] as any).shape === 'hole'));
-        const overlaps = findInterference(doc, engine, ids).map((h) => ({ a: h.a, b: h.b, overlap_mm3: h.volume }));
+        // a machine: also what hits as it moves, and whether its parts fit their shafts and are held
+        const machine = isMachine(doc, ids) ? checkBuild(doc, engine, ids, { ms: 6000 }) : null;
         const maxGap = input.max_gap ?? 5;
+        if (machine && ids.length > 14) {
+          const n = machine.clashes.length + machine.problems.length;
+          return ok(n ? `Found ${n} thing${n > 1 ? 's' : ''} to put right` : 'Nothing passes through anything else', { checked: ids.length, ...saidCheck(machine), note: 'For the small clearances too, give the ids of up to 14 bodies.' });
+        }
+        const overlaps = findInterference(doc, engine, ids).map((h) => ({ a: h.a, b: h.b, overlap_mm3: h.volume }));
         const gaps: { a: string; b: string; clearance_mm: number }[] = [];
         for (let i = 0; i < ids.length; i++) {
           for (let j = i + 1; j < ids.length; j++) {
@@ -1544,7 +1551,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           }
         }
         const summary = overlaps.length ? `Found ${overlaps.length} overlap${overlaps.length > 1 ? 's' : ''}` : 'No overlaps found';
-        return ok(summary, { checked: ids, overlaps, small_clearances: gaps });
+        return ok(summary, { checked: ids, overlaps, small_clearances: gaps, ...(machine ? saidCheck(machine) : {}) });
       }
 
       case 'capture_view': {

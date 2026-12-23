@@ -3,7 +3,7 @@ import type { Joint, JointSpec, PhysicsBodySetting } from '../core/types';
 import { sayJoint } from '../core/joints';
 import { sayLink } from '../core/links';
 import { getMaterial, SOFT_E } from '../core/materials';
-import { componentOf } from '../core/components';
+import { componentOf, knownKg } from '../core/components';
 import { topLevelOf } from '../core/doc';
 import { CONVEYOR_ID, DEFAULT_BELT_SPEED, EARTH_G, physicsSettings } from '../physics/model';
 import { ICONS } from './icons';
@@ -332,7 +332,7 @@ export function createPhysicsPanel(app: App) {
         fig('Mass', mb.mass.mass >= 1 ? `${Number(mb.mass.mass.toFixed(2))} kg` : `${Number((mb.mass.mass * 1000).toFixed(1))} g`)) : null,
       how && !beltPart ? h('p', { class: 'rn-kind' }, how) : null,
       holdField(id, set, conveyor, beltPart),
-      conveyor || beltPart ? null : numberField('ph-mass', 'Really weighs (kg, 0 for solid)', Number((set.mass ?? 0).toFixed(3)), 0.1, 1e6, (v) => app.setPhysicsBody(id, { mass: v > 0 ? v : undefined })),
+      conveyor || beltPart ? null : numberField('ph-mass', 'Really weighs (kg, 0 for solid)', Number((set.mass ?? knownKg(app.store.doc, id) ?? 0).toFixed(3)), 0.1, 1e6, (v) => app.setPhysicsBody(id, { mass: v > 0 ? v : undefined })),
       conveyor || beltPart || jointed ? null : moveForm(id),
       belt?.drive ? h('p', { class: 'muted small' }, `${driver} turns it: the belt goes as fast as that roller's rim.`)
         : conveyor || beltPart

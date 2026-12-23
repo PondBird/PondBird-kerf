@@ -14,7 +14,7 @@ import { openPro } from './pro';
 export const componentOpen = (id: string) => FREE_COMPONENTS.has(id) || hasPro();
 
 const CATEGORY_ICON: Record<ComponentCategory, keyof typeof ICONS> = {
-  Motors: 'motor', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
+  Motors: 'motor', Drivetrain: 'belt', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
 };
 
 /** Options picked earlier in this visit, so reopening the library keeps them. */
@@ -60,7 +60,7 @@ export function openLibrary(app: App) {
     h('div', { class: 'dialog-head' },
       h('h2', { id: 'lib-title' }, 'Components'),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: close }, svgIcon(ICONS.close, 16))),
-    h('p', { class: 'lib-intro' }, 'Motors, bearings, fasteners and boards at their real sizes, to design mounts and enclosures around. Each one is inserted as a group of ordinary parts you can edit.'),
+    h('p', { class: 'lib-intro' }, 'Motors, engines, chain sprockets, bearings, fasteners and boards at their real sizes, to design mounts and enclosures around. Each one is inserted as a group of ordinary parts you can edit.'),
     h('div', { class: 'lib-filter' }, search, chips),
     h('div', { class: 'lib-body' }, list, h('div', { class: 'lib-side' }, picture, detail, h('div', { class: 'lib-actions' }, getPro, mountBtn, insertBtn))));
 
@@ -111,6 +111,18 @@ export function openLibrary(app: App) {
     const opts = options();
     const fields = (c.options ?? []).map((o) => {
       const id = `lib-opt-${o.key}`;
+      if (o.range) {
+        const [lo, hi] = o.range;
+        const num = h('input', {
+          id, type: 'number', min: String(lo), max: String(hi), step: 'any', value: opts[o.key], onchange: () => {
+            const v = Number(num.value);
+            num.value = String(Number.isFinite(v) && num.value ? Math.min(hi, Math.max(lo, v)) : opts[o.key]);
+            remembered.set(c.id, { ...options(), [o.key]: num.value });
+            drawPreview();
+          },
+        });
+        return h('div', { class: 'field' }, h('label', { for: id }, `${o.label} (${lo} to ${hi} mm)`), num);
+      }
       const sel = h('select', {
         id, onchange: () => {
           remembered.set(c.id, { ...options(), [o.key]: sel.value });

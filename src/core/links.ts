@@ -7,6 +7,8 @@
  */
 import { Vector3 } from 'three';
 import type { Doc, Joint, JointLink, JointSpec } from './types';
+import { CHAINS } from './chain';
+import { sprocketOf } from './components';
 import { topLevelOf } from './doc';
 import type { GeometryEngine } from './kernel';
 import { liveJoints, rigidSets, type FindBodies } from './joints';
@@ -45,6 +47,8 @@ function shaftFinder(doc: Doc, engine: GeometryEngine) {
 function gearOf(doc: Doc, id: string): { teeth: number; r: number } | null {
   const n = doc.nodes[id];
   if (!n) return null;
+  const s = sprocketOf(doc, id);
+  if (s) return s;
   if (n.kind === 'part') return n.shape === 'gear' && n.params.teeth ? { teeth: n.params.teeth, r: (n.params.module ?? 1) * n.params.teeth / 2 } : null;
   let best: { teeth: number; r: number } | null = null;
   for (const c of Object.values(doc.nodes)) if (c.parent === id) { const g = gearOf(doc, c.id); if (g && (!best || g.r > best.r)) best = g; }
@@ -52,7 +56,14 @@ function gearOf(doc: Doc, id: string): { teeth: number; r: number } | null {
 }
 
 /** A wheel on its shaft: the middle of it on the axis, its radius and how thick it is. */
-function wheelOf(doc: Doc, engine: GeometryEngine, id: string, s: Shaft): { at: Vector3; r: number; half: number; teeth: number | null } {
+function wheelOf(doc: Doc, engine: GeometryEngine, id: string, s: Shaft): { at: Vector3; r: number; half: number; teeth: number | null; chain?: string } {
+  // a sprocket's teeth are to one side of its hub
+  const sp = sprocketOf(doc, id);
+  if (sp) return { at: s.at.clone().addScaledVector(s.axis, new Vector3().setFromMatrixPosition(sp.frame).sub(s.at).dot(s.axis)), r: sp.r, half: CHAINS[sp.chain].tooth / 2, teeth: sp.teeth, chain: sp.chain };
+  return measured(doc, engine, id, s);
+}
+
+function measured(doc: Doc, engine: GeometryEngine, id: string, s: Shaft): { at: Vector3; r: number; half: number; teeth: number | null } {
   const solid = engine.worldSolid(doc, id);
   if (!solid) throw new Error(`${doc.nodes[id]?.name ?? id} has no solid shape`);
   try {
@@ -175,13 +186,16 @@ export function makeLinks(doc: Doc, engine: GeometryEngine, specs: JointSpec[], 
           const sign = kind === 'gears' ? meshSign(A, a.axis, B, b.axis) : Math.sign(a.axis.dot(b.axis));
           put([p, q], size * sign, [ta ?? null, tb ?? null]);
           if (!line) continue;
+          if (kind === 'chain' && !(A.chain && B.chain)) notes.push(`${[!A.chain && named(p), !B.chain && named(q)].filter(Boolean).join(' and ')} cannot carry a chain you could buy: use the component "sprocket" (or "centrifugal-clutch" on a petrol engine) with the same chain size at both ends.`);
+          if (kind === 'chain' && A.chain && B.chain && A.chain !== B.chain) throw new Error(`${named(p)} is for ${A.chain} chain and ${named(q)} for ${B.chain}: give them the same chain`);
+          if (kind === 'gears' && (A.chain || B.chain)) throw new Error(`${named(A.chain ? p : q)} is a sprocket: its teeth fit a chain, not another gear`);
           // drawn where they can work?
           const d = B.at.clone().sub(A.at), off = Math.abs(d.dot(a.axis)), dist = d.addScaledVector(a.axis, -d.dot(a.axis)).length();
           if (kind === 'gears') {
             const inner = dist < Math.max(A.r, B.r), want = inner ? Math.abs(A.r - B.r) : A.r + B.r;
             if (Math.abs(dist - want) > Math.max(0.3, 0.05 * want)) notes.push(`${named(p)} and ${named(q)} are drawn ${n1(dist)} mm apart, but their teeth meet at ${n1(want)} mm: move one so it looks right.`);
           }
-          if (off > A.half + B.half) notes.push(`${named(p)} and ${named(q)} are ${n1(off)} mm out of line along their shafts, so the ${kind === 'gears' ? 'teeth do' : `${kind} does`} not meet: line them up.`);
+          if (off > (A.chain && B.chain ? 1.5 : A.half + B.half)) notes.push(`${named(p)} and ${named(q)} are ${n1(off)} mm out of line along their shafts, so the ${kind === 'gears' ? 'teeth do' : `${kind} does`} not meet: line them up.`);
         }
       }
     } catch (e) {

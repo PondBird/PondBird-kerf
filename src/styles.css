@@ -533,6 +533,9 @@ kbd {
 /* ------------------------------------------------------------------ dialogs: shared header, confirm */
 .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog.settings form { width: min(540px, 92vw); max-height: 86vh; overflow: auto; }
+.dialog.found form { width: min(620px, 92vw); }
+.found-list { margin: 0; padding-left: 18px; max-height: min(52vh, 480px); overflow: auto; display: grid; gap: 8px; color: var(--text-2); }
+.found-list li { overflow-wrap: anywhere; }
 .dialog.confirm form { width: min(420px, 90vw); }
 .dialog.confirm p { margin: 0; color: var(--text-2); }
 .btn.danger:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
@@ -699,7 +702,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .lib-detail h3 { font-size: 16px; margin: 0; }
 .lib-detail p { margin: 0; color: var(--text-2); line-height: 1.45; }
 .lib-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.lib-options select { height: 32px; }
+.lib-options select, .lib-options input { height: 32px; }
 @media (max-width: 720px) {
   .lib-body { grid-template-columns: 1fr; }
   .lib-side { order: -1; }

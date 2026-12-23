@@ -195,6 +195,6 @@ export const TEMPLATES: Template[] = [
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
   { id: 'model-car', name: 'Car you can drive', summary: 'Four turning wheels on a body, the front pair steering. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
-  { id: 'go-kart', name: 'Go-kart with an engine', summary: 'An engine turns the rear axle through a chain, 11 to 55 teeth. Open Simulate, drive it, and change the engine or the gearing.', icon: 'orbit', build: goKartDoc },
+  { id: 'go-kart', name: 'Go-kart with an engine', summary: 'Built from parts you can buy: a 212 cc engine, clutch and chain turn the rear axle, 12 to 60 teeth. Open Simulate and drive it.', icon: 'orbit', build: goKartDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];

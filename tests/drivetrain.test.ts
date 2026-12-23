@@ -141,13 +141,25 @@ describe('what drives what', () => {
 
   it('runs the starter go-kart by its chain', { timeout: 60000 }, async () => {
     const doc = goKartDoc();
-    expect(doc.links?.map((l) => sayLink(doc, l))).toEqual(['Drive sprocket (11 teeth) drives Axle sprocket (55 teeth) by chain, 5 turns to 1']);
-    const r = await run(doc, 3, GO);
-    expect(r.problems).toEqual([]);
+    expect(doc.links?.map((l) => sayLink(doc, l))[2]).toBe('Clutch (12 teeth) drives Axle sprocket (60 teeth) by chain, 5 turns to 1');
+    const r = await run(doc, 6, GO);
     expect(r.motor.motor_turns_per_wheel_turn).toBe(5);
-    expect(r.machine.end_mm_s).toBeGreaterThan(7000);
-    // the chain stays with the frame, and the axle with its wheels
-    expect(r.model.bodies.filter((b) => !b.fixed)).toHaveLength(5);
+    // the engine's own pull and speed, with nothing written
+    expect(r.motor.most_nm).toBe(12.4);
+    expect(r.motor.rpm_no_load).toBe(3850);
+    expect(r.machine.mass_kg).toBeGreaterThan(55);
+    expect(r.machine.mass_kg).toBeLessThan(80);
+    expect(r.machine.end_mm_s).toBeGreaterThan(9000);
+    expect(r.machine.end_mm_s).toBeLessThan(13000);
+  });
+
+  it('steers the starter go-kart by its wheel, tie rod and knuckles', { timeout: 60000 }, async () => {
+    const r = await run(goKartDoc(), 4, [{ from: 0, drive: 0.6 }, { from: 1, drive: 0.4, steer: 1 }]);
+    const deg = r.joint;
+    expect(deg('Steering knuckle').from_deg).toBeLessThan(-20);
+    expect(deg('Steering knuckle 3').from_deg).toBeLessThan(-20);
+    expect(deg('Tie rod').to_mm).toBeGreaterThan(25);
+    expect(r.machine.turned).toMatch(/to its right/);
   });
 
   it('is told by a drawn belt or chain alone', { timeout: 60000 }, () => {

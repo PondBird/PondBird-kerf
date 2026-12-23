@@ -5,6 +5,7 @@ import type { EdgeCuts,
 import { PATH_CORNERS, PIPE_ENDS, SCULPT_KINDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
 import { cleanPath, pathLength, signedArea2 } from './curves';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
+import { CHAINS, CHAIN_SIZES } from './chain';
 import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
 import { missingGlyphs } from './font';
 
@@ -401,6 +402,12 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
         if (q[2] <= 0) throw new Error(`pulleys[${i}] radius must be greater than 0`);
         return [q[0], q[1], q[2]] as Vec3;
       });
+      if (p.chain !== undefined) {
+        if (!CHAINS[p.chain]) throw new Error(`chain must be one of ${CHAIN_SIZES.join(', ')}`);
+        if (!Array.isArray(p.rollers) || p.rollers.length < 6 || p.rollers.length % 2 || p.rollers.length > 2000 || !p.rollers.every((q) => Array.isArray(q) && q.length === 2 && q.every((c) => Number.isFinite(c)))) throw new Error('rollers must be an even number of [x, y] points');
+        out.chain = p.chain;
+        out.rollers = p.rollers.map(([x, y]) => [x, y] as Vec2);
+      }
       for (let i = 0; i < out.pulleys.length; i++) {
         for (let j = i + 1; j < out.pulleys.length; j++) {
           const [a, b] = [out.pulleys[i], out.pulleys[j]];

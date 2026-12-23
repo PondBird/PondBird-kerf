@@ -354,8 +354,9 @@ export function createProperties(app: App) {
     }
     const out = h('div', { class: 'comp-section' }, h('h3', {}, def.name));
     if (def.options?.length) {
-      out.append(h('div', { class: 'grid2' }, def.options.map((o) => selectField(`opt-${o.key}`, o.label, opts[o.key],
-        o.values.map((v) => ({ value: v, label: v })), (v) => app.changeComponent(n.id, { [o.key]: v })))));
+      out.append(h('div', { class: 'grid2' }, def.options.map((o) => (o.range
+        ? numberField(`opt-${o.key}`, o.label, Number(opts[o.key]), 'mm', (v) => app.changeComponent(n.id, { [o.key]: String(v) }), { lengths: true })
+        : selectField(`opt-${o.key}`, o.label, opts[o.key], o.values.map((v) => ({ value: v, label: v })), (v) => app.changeComponent(n.id, { [o.key]: v }))))));
     }
     const m = n.mount;
     if (m) {
@@ -643,6 +644,7 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 function makeFacts(r: DfmReport): string {
   const wall = r.minWall !== undefined ? `Thinnest wall ${fmt(r.minWall, 2)} mm.` : '';
   if (r.process === 'print') return `${wall} ${r.supportArea ? `${fmt(r.supportArea, 0)} mm² of small overhangs print without support.` : 'Nothing needs support.'}`.trim();
+  if (r.process === 'fab') return 'Cut from bought tube, bar or sheet, then bent, drilled and welded.';
   if (r.process === 'cnc') {
     const sides = (r.setups ?? []).map((d) => FACE_NAME[d]);
     return `${wall} ${sides.length ? `Cut from the ${sides.length > 1 ? `${sides.slice(0, -1).join(', ')} and ${sides[sides.length - 1]}` : sides[0]}.` : ''}`.trim();

@@ -10,8 +10,8 @@ import type { Manifold } from 'manifold-3d';
 import type { Doc, DocNode, HardwareTag, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { isGroup } from './types';
 import {
-  COUPLING_BORES, NUTS, PITCH, SCREW_LENGTHS, SHCS, WASHERS, componentOf, componentOptions, couplingLength, getComponent,
-  insertComponent, nominal, type ComponentDef, type MountSpec, type StepperSpec,
+  COUPLING_BORES, NUTS, PITCH, SCREW_LENGTHS, SHCS, WASHERS, componentOf, componentOptions, couplingLength, coversOf, getComponent,
+  insertComponent, nominal, placeComponent, type ComponentDef, type MountSpec, type StepperSpec,
 } from './components';
 import { addPart, combine, composeMatrix, decompose, deleteNodes, descendants, getNode, ungroup } from './doc';
 import { holeSpec } from './holes';
@@ -505,6 +505,26 @@ export function rebuildComponent(doc: Doc, engine: GeometryEngine, id: string, o
   if (!doc.order.includes(id)) throw new Error(`${n.name} is part of another body.`);
   const opts = componentOptions(def, { ...tag.options, ...options });
   const frame = componentOf(doc, id)!.frame;
+  // an engine drawn as several bodies is drawn again as several, each in the place of the old one
+  const covers = coversOf(doc, id);
+  if (covers.length) {
+    const was = def.power?.(componentOptions(def, tag.options)), now = def.power?.(opts);
+    const fresh = placeComponent(doc, def.id, opts, frame, { apart: true });
+    [id, ...covers].forEach((old, i) => {
+      const { visible, color, name } = getNode(doc, old), f = getNode(doc, fresh[i]);
+      for (const d of descendants(doc, old)) delete doc.nodes[d];
+      doc.nodes[old] = { ...f, id: old, visible, color, ...(i ? { name } : {}) } as DocNode;
+      if (isGroup(f)) for (const c of f.children) getNode(doc, c).parent = old;
+      delete doc.nodes[fresh[i]];
+    });
+    doc.order = doc.order.filter((o) => !fresh.includes(o));
+    // what it turns is turned by what the new one gives
+    if (was && now) for (const j of doc.joints ?? []) if (j.on === id && j.drive?.motor && j.drive.motor.torque === was.torque) {
+      j.drive.motor = { torque: now.torque, ...(now.watts ? { power: now.watts } : {}), ...(now.droop ? { droop: now.droop } : {}) };
+      j.drive.speed = Math.sign(j.drive.speed) * now.rpm;
+    }
+    return null;
+  }
   const mount = n.mount;
   const plate = mount ? unmountComponent(doc, id) : null;
   const fresh = insertComponent(doc, def.id, opts, decompose(frame));

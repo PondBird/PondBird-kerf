@@ -27,12 +27,19 @@ describe('components', () => {
       for (const opts of combos) {
         const doc = createDoc();
         const engine = new GeometryEngine();
-        const id = insertComponent(doc, c.id, opts);
+        let id: string;
+        try { id = insertComponent(doc, c.id, opts); } catch (e) {
+          // a small sprocket has no room for a big bore, and says so
+          if (c.id === 'sprocket' && /is too small for a .* bore/.test(String(e))) continue;
+          throw e;
+        }
         expect(doc.order, `${c.id} ${JSON.stringify(opts)}`).toEqual([id]);
         const errors = engine.evaluate(doc).errors;
         expect(errors.size, `${c.id} ${JSON.stringify(opts)}: ${[...errors.values()].join('; ')}`).toBe(0);
         const b = box(engine, doc, id);
         expect(b.volume, `${c.id} ${JSON.stringify(opts)}`).toBeGreaterThan(0);
+        const pieces = engine.worldSolid(doc, id)!.decompose();
+        if (c.category === 'Drivetrain') expect(pieces.length, `${c.id} ${JSON.stringify(opts)} pieces`).toBe(1);
       }
     }
   });
@@ -86,6 +93,6 @@ describe('components', () => {
     const text = componentCatalog();
     expect(text).toContain('- nema-17: NEMA 17 stepper motor.');
     expect(text).toContain('Options: length: 34|40|48|60 (default 40); gearbox: None|5.18:1|13.73:1|26.85:1|51:1 (default None).');
-    expect(text.length).toBeLessThan(7500);
+    expect(text.length).toBeLessThan(12000);
   });
 });

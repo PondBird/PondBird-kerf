@@ -8,6 +8,8 @@ import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
 import { addJointsTo, removeJoints } from './core/jointing';
 import { isLink } from './core/links';
+import { checkBuild, isMachine } from './core/clashes';
+import { listDialog } from './ui/confirm';
 import type { CombineOp, Doc, DriveSetting, Joint, JointSpec, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
@@ -794,7 +796,7 @@ export class App {
   worksMachine(key: string): boolean {
     const joints = this.physics.model?.joints ?? [];
     if (key === 'up' || key === 'down') return joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
-    if (key === 'left' || key === 'right') return joints.some((j) => j.steer);
+    if (key === 'left' || key === 'right') return joints.some((j) => j.steer || j.knuckle);
     return joints.some((j) => j.drive?.keys?.includes(key));
   }
 
@@ -1640,8 +1642,14 @@ export class App {
     });
   }
 
-  /** Highlights overlaps between visible bodies. */
+  /** Checks the visible bodies against each other, once the page has said so: a big machine takes a few seconds. */
   checkFit() {
+    toast('Checking what touches what…', 'info', 1500);
+    requestAnimationFrame(() => window.setTimeout(() => this.runCheckFit(), 20));
+  }
+
+  /** Highlights overlaps between visible bodies. */
+  private runCheckFit() {
     const doc = this.store.doc;
     const ids = doc.order.filter((id) => {
       const n = doc.nodes[id];
@@ -1651,7 +1659,9 @@ export class App {
       toast('Check fit needs at least two separate bodies.');
       return;
     }
-    const hits = findInterference(doc, this.engine, ids);
+    // a machine: what hits as it moves, and whether its parts fit their shafts, count too
+    const machine = isMachine(doc, ids) ? checkBuild(doc, this.engine, ids, { ms: 5000 }) : null;
+    const hits: { a: string; b: string; volume: number }[] = machine ? machine.clashes.filter((c) => !c.when) : findInterference(doc, this.engine, ids);
     const { Manifold } = kernel();
     const shapes = hits.map((hit) => {
       const a = this.engine.worldSolid(doc, hit.a)!, b = this.engine.worldSolid(doc, hit.b)!;
@@ -1661,7 +1671,13 @@ export class App {
       return { geometry };
     });
     this.viewport.showHighlights(shapes);
-    if (!hits.length) toast('No overlaps between visible bodies.');
+    if (machine) {
+      const found = [...machine.clashes.map((c) => c.text), ...machine.problems];
+      const rest = machine.cut ? ' There are too many parts to look at all of them in one go: hide some and check again.' : '';
+      if (!found.length) toast(`Nothing passes through anything else, as drawn or as it moves, and everything fits its shaft.${rest}`, 'info', 7000);
+      else listDialog({ title: `${found.length} ${found.length === 1 ? 'thing stops' : 'things stop'} this being built`, items: found, note: `${shapes.length ? 'Close this to see the overlaps marked in the view.' : ''}${rest}`.trim() }).then(() => window.setTimeout(() => this.viewport.showHighlights([]), 7000));
+      if (found.length) return;
+    } else if (!hits.length) toast('No overlaps between visible bodies.');
     else {
       const list = hits.map((x) => `${doc.nodes[x.a].name} and ${doc.nodes[x.b].name} (${x.volume.toFixed(1)} mm³)`).join('; ');
       toast(`Overlap: ${list}`, 'error', 7000);

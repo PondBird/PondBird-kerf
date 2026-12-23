@@ -131,7 +131,7 @@ export async function tryOut(doc: Doc, model: PhysicsModel, world: PhysicsWorld,
     const parts = [...trainSpeeds(links, m.body, m.axis).keys()];
     const atEnd = told.some((j) => j.limits && parts.includes(j.a) && (() => { const s = seen.get(j.id!)!, u = j.kind === 'hinge' ? 180 / Math.PI : 1; return s.end <= j.limits![0] * u + 1 || s.end >= j.limits![1] * u - 1; })());
     if (held && !atEnd) problems.push(`${m.name} is stalled: its load needs more than the ${r(m.most, 2)} N·m it has. Gear it down (more teeth, or a bigger wheel, on the driven side) or give it more torque.`);
-    if (m.pulls > 3 && m.spun > 0.4 * m.pulls) problems.push(`${m.wheel!.name ?? 'The driven wheel'} spins on the ground instead of gripping it: ${r(m.most, 1)} N·m through ${r(m.ratio, 1)} to 1 is more than the weight on it can hold. Use less torque, less gearing, more weight over the driven wheels, or drive more wheels.`);
+    if (m.pulls > 3 && m.spun > 0.4 * m.pulls) problems.push(`${m.wheel!.name ?? 'The driven wheel'} spins on the ground instead of gripping it: ${r(m.most, 1)} N·m through ${r(m.ratio, 1)} to 1 is more than the weight on it can hold. Use less torque, less gearing, more weight over the driven wheels, or drive more wheels. If someone rides it, their weight counts: it grips better with them on it.`);
     return {
       motor: m.name, rpm_now: r(w * m.sign * 9.5493, 0), rpm_no_load: r(m.top * 9.5493, 0), pulls_nm: r(pull * m.sign, 3), most_nm: r(m.most, 3), watts: r(Math.abs(w * pull), 0),
       ...(m.wheel ? { motor_turns_per_wheel_turn: r(m.ratio, 2), wheel_nm_at_most: r(m.most * m.ratio, 2), top_speed_mm_s: r((m.top / m.ratio) * radius(m.wheel), 0) } : {}),

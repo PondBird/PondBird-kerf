@@ -111,6 +111,8 @@ interface JointRun {
   rate: number;
   /** What its motor pulls with now, N·m, about its axis. */
   pull?: number;
+  /** A knuckle: the inertia its steering has to swing. */
+  load?: number;
   /** The upright pin a steering wheel turns about, and where it points now. */
   steer?: { engine: UnitJoint; knuckle: RigidBody; max: number; now: number };
 }
@@ -174,7 +176,7 @@ export function motorTorque(d: PhysDrive, w: number, throttle: number): number {
   if (!throttle) return (-0.12 * T * Math.max(-top, Math.min(top, w))) / top;
   if (!d.motor!.power) return Math.max(-T, Math.min(T, (T * (want - w)) / top));
   const most = Math.min(T, d.motor!.power / Math.max(Math.abs(w), 1e-3));
-  return most * Math.max(-1, Math.min(1, (want - w) / (0.2 * top)));
+  return most * Math.max(-1, Math.min(1, (want - w) / ((d.motor!.droop ?? 0.2) * top)));
 }
 
 export class PhysicsWorld {
@@ -749,6 +751,16 @@ export class PhysicsWorld {
         const I = Math.max(1, ...principal(this.model.bodies[j.a].mass.inertia).moments);
         const k = I * 1.3 * (2 * Math.PI * 8) ** 2;
         s.engine.configureMotor(s.now, 0, k, 2 * Math.sqrt(k * I * 1.3));
+      }
+      if (j.knuckle) {
+        const want = -j.knuckle * Math.sign(j.axis[2]) * Math.max(-1, Math.min(1, c.steer)), most = 1.6 * dt;
+        run.command += Math.max(-most, Math.min(most, want - run.command));
+        // stiff enough for it and the wheel it carries
+        run.load ??= this.model.joints.reduce((s, k) => (k.b === j.a ? s + Math.max(...principal(this.model.bodies[k.a].mass.inertia).moments) : s), Math.max(1, ...principal(this.model.bodies[j.a].mass.inertia).moments));
+        const k = run.load * 1.3 * (2 * Math.PI * 20) ** 2;
+        engine.configureMotorModel(this.R.MotorModel.ForceBased);
+        engine.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * run.load * 1.3));
+        continue;
       }
       if (!d) continue;
       if (d.mode === 'run') {

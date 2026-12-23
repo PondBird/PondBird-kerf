@@ -3,6 +3,7 @@ import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
 import type { Doc, DocNode, EdgeCuts, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, placeOf, worldMatrix } from './doc';
+import { CHAINS } from './chain';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
@@ -495,6 +496,7 @@ export function buildPart(node: PartNode): Manifold {
       case 'sculpt':
         return sculptSolid(kernel(), p.items!, p.blend ?? 0, p.detail ?? 0);
       case 'belt': {
+        if (p.chain && p.rollers) return chainSolid(p.chain, p.rollers, keep);
         // a band round the pulleys: its inside is the hull of their circles, its outside that grown by the thickness
         const inner = keep(CS.hull(p.pulleys!.map(([x, y, r]) => keep(keep(CS.circle(r, Math.max(48, Math.ceil(r * 3)))).translate([x, y])))));
         const band = keep(keep(inner.offset(p.thickness!, 'Round')).subtract(inner));
@@ -502,6 +504,29 @@ export function buildPart(node: PartNode): Manifold {
       }
     }
   });
+}
+
+/** A roller chain: inner and outer links by turns, with a pin through a roller at every joint. */
+function chainSolid(size: string, rollers: Vec2[], keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const { CrossSection: CS, Manifold: M } = kernel();
+  const c = CHAINS[size], n = rollers.length, W = c.inner / 2, g = c.gauge;
+  const disc = (d: number, sides: number) => rollers.map(([x, y]) => circleOutline(d / 2, sides).map(([u, v]) => [x + u, y + v] as MVec2));
+  // a link's plate: round its two pins, a little narrower between them
+  const plates = (first: number, h: number) => Array.from({ length: n / 2 }, (_, k) => {
+    const [ax, ay] = rollers[first + 2 * k], [bx, by] = rollers[(first + 2 * k + 1) % n], d = Math.hypot(bx - ax, by - ay) || 1, ux = (bx - ax) / d, uy = (by - ay) / d, r = h / 2;
+    const at = (cx: number, cy: number, a: number): MVec2 => [cx + r * (ux * Math.cos(a) - uy * Math.sin(a)), cy + r * (uy * Math.cos(a) + ux * Math.sin(a))];
+    const wrap = (cx: number, cy: number, from: number) => Array.from({ length: 9 }, (_, i) => at(cx, cy, from + (Math.PI * i) / 8));
+    const waist = (s: number): MVec2 => [(ax + bx) / 2 - uy * s * r * 0.72, (ay + by) / 2 + ux * s * r * 0.72];
+    return [...wrap(bx, by, -Math.PI / 2), waist(1), ...wrap(ax, ay, Math.PI / 2), waist(-1)];
+  });
+  const layer = (loops: MVec2[][], from: number, to: number) => keep(keep(keep(new CS(loops, 'NonZero')).extrude(to - from)).translate(0, 0, from));
+  // plates a hair smaller than the pitch, so neighbours of one layer stay clear of each other round a sprocket
+  const h = Math.min(c.plate, c.pitch * 0.95), inner = plates(0, h), outer = plates(1, h * 0.94), gap = 0.1;
+  const o = W + g + gap;
+  return M.union([
+    layer(disc(c.roller, 14), -W - 0.02, W + 0.02), layer(disc(c.pin, 10), -(o + g + 0.7), o + g + 0.7),
+    layer(inner, W, W + g), layer(inner, -W - g, -W), layer(outer, o, o + g), layer(outer, -o - g, -o),
+  ]);
 }
 
 // ---------------------------------------------------------------------------

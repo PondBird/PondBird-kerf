@@ -279,7 +279,7 @@ export function plateParts(doc: Doc, engine: GeometryEngine, plate: Placed[]): A
 export function printableBodies(doc: Doc): string[] {
   return doc.order.filter((id) => {
     const n = doc.nodes[id];
-    if (!n || !n.visible || n.component || n.hardware) return false;
+    if (!n || !n.visible || n.component || n.cover || n.hardware) return false;
     if (n.kind === 'part' && (n.shape === 'hole' || n.shape === 'sweep')) return false;
     return true;
   });

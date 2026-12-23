@@ -14,6 +14,7 @@ import { buildPart, kernel, offsetOutline, type GeometryEngine } from './kernel'
 import { evalWith } from './expr';
 import { profileOutline, type ProfileSpec } from './profile';
 import { buildBelt, pulleyOf, roundEdges, type EdgeRule } from './build';
+import { COMPONENTS, boltsOf, componentInfo, getComponent, placeComponent } from './components';
 import { TriangleBVH } from './bvh';
 import { makeJoints } from './joints';
 import { isLink, letLinksDrive, linkWords, makeLinks, LINK_KINDS } from './links';
@@ -26,7 +27,7 @@ export type Concrete = Record<string, any>;
 // ---------------------------------------------------------------- numbers
 
 /** Settings that hold words, not expressions. */
-const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'around', 'side', 'colors']);
+const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'around', 'side', 'colors', 'component', 'of']);
 const NESTED = ['add', 'cut', 'keep', 'parts'] as const;
 /** The most bodies one model may hold. */
 const MOST = 1500;
@@ -78,6 +79,8 @@ function traceRings(res: Resolver, spec: { trace: string; scale?: number | Vec2;
 }
 
 function evalValue(v: unknown, key: string, vars: Record<string, number>, res: Resolver, where: string): unknown {
+  // a component's options are words as its catalogue has them ("1 in", "#35"), unless they name a size
+  if (key === 'options' && v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, optionValue(x, vars)]));
   if (typeof v === 'string') {
     // a sculpt's "side" is an outline; an inlay's is a word
     if (TEXT.has(key) && !(key === 'side' && v.startsWith('@'))) return key === 'name' || key === 'text' ? fillName(v, vars) : v;
@@ -106,6 +109,11 @@ function evalValue(v: unknown, key: string, vars: Record<string, number>, res: R
     return o;
   }
   return v;
+}
+
+function optionValue(x: unknown, vars: Record<string, number>): unknown {
+  if (typeof x !== 'string' || !(x.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []).some((w) => Object.prototype.hasOwnProperty.call(vars, w))) return x;
+  try { return evalWith(x.replace(/^=/, ''), vars); } catch { return x; }
 }
 
 /** The loops of a repeat: {"i": 4, "x": [0, 12, 30]} runs through every pairing. */
@@ -441,10 +449,99 @@ function wrapped(doc: Doc, m: Maker, c: Concrete, label: string): string {
     return ids.find((id) => pulleyOf(doc, id)) ?? ids[0];
   });
   const got = buildBelt(doc, { bodies, name: c.name ?? (c.ref ? sentence(String(c.ref)) : 'Belt'), ...(c.width ? { width: c.width } : {}), ...(c.thickness ? { thickness: c.thickness } : {}), ...(c.material ? { material: c.material } : {}) });
+  m.notes?.push(...got.notes);
   if (got.left.length) m.warnings.push(`${label}: it does not reach ${got.left.map((id) => doc.nodes[id].name).join(', ')}, which lies inside the loop.`);
   doc.nodes[got.id].color = colorOf(c.color);
   solidOr(doc, m, got.id);
   return got.id;
+}
+
+/** A ready-made component, where a part of the model goes. A mirrored one is two of them, as you would buy. */
+function bought(doc: Doc, m: Maker, c: Concrete): string[] {
+  const def = getComponent(String(c.component ?? ''));
+  if (!def) throw new Error(`there is no component "${c.component}": use one of ${COMPONENTS.map((x) => x.id).join(', ')}`);
+  const odd = Object.keys(c).find((k) => !COMMON.includes(k) && k !== 'component' && k !== 'options');
+  if (odd) throw new Error(def.options?.some((o) => o.key === odd) ? `"${odd}" goes inside "options": {"options": {"${odd}": ${JSON.stringify(c[odd])}}}` : `a component has no "${odd}": it takes component, options, at, axis, spin, turn, mirror, color and name`);
+  const options = { ...(c.options ?? {}) } as Record<string, unknown>;
+  const at = new Vector3(...vec('at', c.at ?? c.position ?? [0, 0, 0])), turn = new Matrix4();
+  let way: unknown = c.axis;
+  if (c.from !== undefined || c.to !== undefined || c.span !== undefined) {
+    // something sold by length, from one end to the other
+    if (!def.options?.some((o) => o.key === 'length' && o.range)) throw new Error(`${def.name} comes in fixed sizes: place it with "at", not from, to or span`);
+    if (c.span !== undefined) {
+      const s = c.span as [number, number], k = 'xyz'.indexOf(String(c.axis ?? 'z').replace('-', ''));
+      if (!Array.isArray(s) || s.length !== 2 || s[1] === s[0]) throw new Error('span must be [from, to] along its length');
+      options.length = Math.abs(s[1] - s[0]);
+      at.setComponent(k, (s[0] + s[1]) / 2);
+    } else {
+      const a = new Vector3(...vec('from', c.from)), b = new Vector3(...vec('to', c.to)), d = b.clone().sub(a), k = [0, 1, 2].find((i) => Math.abs(Math.abs(d.getComponent(i)) - d.length()) < 1e-6);
+      if (!(d.length() > 1e-6)) throw new Error('from and to are the same point');
+      if (k === undefined) turn.makeRotationFromQuaternion(new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), d.clone().normalize()));
+      else way = `${d.getComponent(k) < 0 ? '-' : ''}${'xyz'[k]}`;
+      options.length = d.length();
+      at.copy(a).add(b).multiplyScalar(0.5);
+    }
+  }
+  if (way !== undefined && way !== null) {
+    if (typeof way !== 'string' || !AXES[way]) throw new Error('axis must be x, y, z, -x, -y or -z');
+    // what stands on a foot keeps standing, its shaft turned to face that way
+    if (def.along === 'x') {
+      const a = { x: 0, y: 90, '-x': 180, '-y': -90 }[way];
+      if (a === undefined) throw new Error(`the shaft of a ${def.name.toLowerCase()} lies level: axis x, y, -x or -y. Use "turn" to stand it another way`);
+      turn.copy(rot(0, 0, a));
+    } else turn.copy(AXES[way]());
+  }
+  if (c.spin) turn.multiply(def.along === 'x' ? rot(c.spin, 0, 0) : rot(0, 0, c.spin));
+  const more = c.turn ?? c.rotation;
+  if (more) turn.premultiply(composeMatrix([0, 0, 0], vec('turn', more)));
+  let frames = [turn.setPosition(at)];
+  for (const axis of (c.mirror ? [c.mirror].flat() : []) as string[]) {
+    if (!MIRROR_PLANE[axis]) throw new Error('mirror must be "x", "y" or "z": the direction it is flipped along');
+    const k = 'xyz'.indexOf(axis), about = Array.isArray(c.mirror_at) ? c.mirror_at[k] : c.mirror_at ?? 0;
+    const flip = new Matrix4().makeScale(k === 0 ? -1 : 1, k === 1 ? -1 : 1, k === 2 ? -1 : 1), over = new Vector3();
+    over.setComponent(k, 2 * about);
+    // turned over twice, so it is the same thing facing the other way, not a left-handed one nobody makes
+    frames = [...frames, ...frames.map((f) => flip.clone().setPosition(over).multiply(f).multiply(new Matrix4().makeScale(1, -1, 1)))];
+    m.copies = (m.copies ?? 1) * 2;
+  }
+  const color = colorOf(c.color);
+  return frames.flatMap((f) => {
+    const name = String(c.name ?? (c.ref ? sentence(String(c.ref)) : def.name));
+    const ids = placeComponent(doc, def.id, options, f, { name: uniqueName(doc, name), apart: !m.self });
+    if (color) doc.nodes[ids[0]].color = color;
+    ids.forEach((id) => solidOr(doc, m, id));
+    return ids;
+  });
+}
+
+/** The holes a component's bolts go through, in the plate it stands on. */
+function boltHoles(doc: Doc, m: Maker, c: Concrete): string[] {
+  const odd = Object.keys(c).find((k) => !['shape', 'of', 'slot', 'depth', 'ref', 'name'].includes(k));
+  if (odd) throw new Error(`bolt_holes has no "${odd}": it takes of, slot and depth`);
+  const refs = [c.of].flat().filter((x): x is string => typeof x === 'string');
+  if (!refs.length) throw new Error('bolt_holes needs "of": the ref of the component bolted here');
+  const out: string[] = [];
+  for (const ref of refs) {
+    const ids = (m.bodies?.(ref) ?? []).filter((id) => doc.nodes[id]);
+    if (!ids.length) throw new Error(`there is no part "${ref}" before it to bolt on: list the component before the plate`);
+    let any = false;
+    for (const id of ids) {
+      const info = componentInfo(doc, id), b = info && boltsOf(info.def, info.options);
+      if (!info || !b) continue;
+      any = true;
+      const deep = c.depth ?? 40, slot = c.slot ?? 0;
+      for (const [x, y] of b.at) {
+        // from just inside the foot, on through the plate
+        const f = info.frame.clone().multiply(new Matrix4().makeTranslation(x, y, b.face + (b.into * (deep - 1)) / 2));
+        if (slot) f.multiply(rot(0, 0, 90));
+        const t = decompose(f);
+        out.push(addPart(doc, slot ? { shape: 'slot', params: normalizeParams('slot', { length: b.d + slot, width: b.d, height: deep + 1 }), position: t.position, rotation: t.rotation }
+          : { shape: 'cylinder', params: normalizeParams('cylinder', { diameter: b.d, height: deep + 1 }), position: t.position, rotation: t.rotation }));
+      }
+    }
+    if (!any) throw new Error(`"${ref}" has no bolt holes of its own`);
+  }
+  return out;
 }
 
 const VIEWS: Record<string, NonNullable<Layout['view']> & { plane: [number, number] }> = {
@@ -603,7 +700,7 @@ const area2 = (ring: Vec2[]) => ring.reduce((s, [x, y], i) => { const [a, b] = r
 
 /** The parts a part is laid on. */
 export function laidOn(p: PartSpec): string[] {
-  const under = p.shape === 'inlay' || p.shape === 'surface_pattern' ? p.on : p.shape === 'belt' ? p.around : [];
+  const under = p.shape === 'inlay' || p.shape === 'surface_pattern' ? p.on : p.shape === 'belt' ? p.around : p.shape === 'bolt_holes' ? p.of : [];
   const own = (Array.isArray(under) ? under : [under]).filter((x): x is string => typeof x === 'string');
   return [...own, ...NESTED.flatMap((k) => (Array.isArray(p[k]) ? (p[k] as PartSpec[]).flatMap(laidOn) : []))];
 }
@@ -703,6 +800,12 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
     ids = laidPattern(doc, m, c, label);
   } else if (c.shape === 'belt') {
     ids = [wrapped(doc, m, c, label)];
+  } else if (c.shape === 'bolt_holes') {
+    if (!/, cut \d+$/.test(label)) throw new Error('bolt_holes goes inside the "cut" of the plate the component is bolted to');
+    ids = boltHoles(doc, m, c);
+  } else if (c.shape === 'component' || c.component) {
+    ids = bought(doc, m, c);
+    c = { ...c, mirror: undefined };
   } else {
     if (!c.shape) throw new Error('needs a shape, or parts for a group');
     if (c.shape === 'sculpt' && m.coarse) c = { ...c, detail: Math.max(c.detail ?? 0, reach(c.items ?? []) / 24) };
@@ -718,7 +821,7 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
   if (c.add?.length) each((id) => { const name = doc.nodes[id].name; const tools = inside(c.add, 'add', id); const made = keepLook(combine(doc, 'union', id, tools), id); doc.nodes[made].name = name; return made; });
   if (c.cut?.length) each((id) => {
     const tools = inside(c.cut, 'cut', id);
-    if (!m.coarse) for (const [i, t] of tools.entries()) if (apart(doc, m, id, t)) m.warnings.push(`${label}: cut ${i + 1} does not reach it, so it cuts nothing away.`);
+    if (!m.coarse && !c.cut.some((k: Concrete) => k.shape === 'bolt_holes')) for (const [i, t] of tools.entries()) if (apart(doc, m, id, t)) m.warnings.push(`${label}: cut ${i + 1} does not reach it, so it cuts nothing away.`);
     const name = doc.nodes[id].name;
     const made = keepLook(cutInto(doc, id, tools), id);
     doc.nodes[made].name = name;
@@ -828,12 +931,12 @@ function withRefs(parts: PartSpec[], taken: Set<string>): PartSpec[] {
     if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`parts[${i}] must be an object with a shape`);
     let ref = typeof p.ref === 'string' && p.ref ? p.ref : '';
     if (!ref) {
-      const base = String(p.name ?? p.shape ?? 'group').replace(/\{[^}]*\}/g, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'part';
+      const base = String(p.name ?? p.component ?? p.shape ?? 'group').replace(/\{[^}]*\}/g, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'part';
       ref = base;
       for (let n = 2; taken.has(ref); n++) ref = `${base}_${n}`;
     }
     taken.add(ref);
-    return { ...p, ref };
+    return { ...p, ...(p.component && !p.parts ? { shape: 'component' } : {}), ref };
   });
 }
 
@@ -861,7 +964,8 @@ export function changeProgram(old: ModelProgram | undefined, ch: ModelChange): {
     const i = program.parts.findIndex((q) => q.ref === ref);
     if (i < 0) program.parts.push(p);
     // a part sent again with only some settings keeps the rest
-    else program.parts[i] = p.shape || p.parts ? p : Object.fromEntries(Object.entries({ ...program.parts[i], ...p }).filter(([, v]) => v !== null));
+    else program.parts[i] = p.shape === 'component' && p.component === program.parts[i].component ? { ...program.parts[i], ...p, options: { ...(program.parts[i].options as object ?? {}), ...(p.options as object ?? {}) } }
+      : p.shape || p.parts ? p : Object.fromEntries(Object.entries({ ...program.parts[i], ...p }).filter(([, v]) => v !== null));
   }
   return { program, sent: seen, gone };
 }
@@ -1020,7 +1124,8 @@ function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: Mo
   for (const p of program.parts) {
     const round = p.shape === 'belt' && program.made[p.ref as string] ? laidOn(p) : [];
     if (round.length < 2 || specs.some((s) => (s.chain ?? s.belt) !== undefined && round.every((r) => linkWords(s).includes(r)))) continue;
-    specs.push({ ref: `${p.ref}_drive`, belt: round });
+    const chain = program.made[p.ref as string].ids.some((id) => { const n = doc.nodes[id]; return n?.kind === 'part' && !!n.params.chain; });
+    specs.push({ ref: `${p.ref}_drive`, [chain ? 'chain' : 'belt']: round });
     refOf.push(`${p.ref}_drive`);
   }
   const find = (what: string): string[][] => {

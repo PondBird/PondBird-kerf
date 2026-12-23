@@ -9,18 +9,19 @@
 import { Matrix4, Vector3 } from 'three';
 import { kernel, type GeometryEngine } from './kernel';
 import { TriangleBVH } from './bvh';
-import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
+import { descendants, getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { getMaterial } from './materials';
 import { holeGeometry } from './holes';
+import { isFabricated } from './stock';
 import { findResize, MIN_SIZE } from './pushpull';
 import type { AxisDir, Doc, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from './types';
 
-export const PROCESSES: Process[] = ['print', 'cnc', 'mould', 'none'];
+export const PROCESSES: Process[] = ['print', 'cnc', 'fab', 'mould', 'none'];
 export const PROCESS_LABEL: Record<Process, string> = {
-  print: '3D printing (FDM)', cnc: 'CNC machining', mould: 'Injection moulding', none: 'Not checked',
+  print: '3D printing (FDM)', cnc: 'CNC machining', fab: 'Cut, bent and welded from stock', mould: 'Injection moulding', none: 'Not checked',
 };
-const PROCESS_NOUN: Record<Process, string> = { print: 'printing', cnc: 'machining', mould: 'moulding', none: '' };
-const READY: Record<Process, string> = { print: 'Ready to print', cnc: 'Ready to machine', mould: 'Ready to mould', none: 'Not checked' };
+const PROCESS_NOUN: Record<Process, string> = { print: 'printing', cnc: 'machining', fab: 'cutting and welding', mould: 'moulding', none: '' };
+const READY: Record<Process, string> = { print: 'Ready to print', cnc: 'Ready to machine', fab: 'Ready to cut and weld', mould: 'Ready to mould', none: 'Not checked' };
 
 export const AXIS_DIRS: AxisDir[] = ['+z', '-z', '+x', '-x', '+y', '-y'];
 const DIR: Record<AxisDir, Vec3> = {
@@ -87,7 +88,7 @@ const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2
 
 /** How a body is made when nobody has said: bought parts and glass are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
-  if (n.component || n.hardware || n.route || n.clip) return 'none';
+  if (n.component || n.cover || n.hardware || n.route || n.clip || (n.kind === 'part' && n.params.chain)) return 'none';
   const m = getMaterial(n.material);
   // blown, pressed or cut by a glazier
   if (m.group === 'Glass') return 'none';
@@ -99,7 +100,9 @@ export function defaultProcess(n: DocNode): Process {
 
 export function makeOf(doc: Doc, id: string): { process: Process; up: AxisDir } {
   const n = getNode(doc, id);
-  return { process: n.make?.process ?? defaultProcess(n), up: n.make?.up ?? '+z' };
+  const own = n.make?.process ?? defaultProcess(n);
+  // a frame of bent tube is not milled from a block
+  return { process: !n.make?.process && own === 'cnc' && isFabricated(doc, id) ? 'fab' : own, up: n.make?.up ?? '+z' };
 }
 
 /** Changes `doc`: applies a fix from a report made from the same design. */
@@ -199,7 +202,7 @@ export function checkBody(doc: Doc, engine: GeometryEngine, id: string, opts: { 
   if (opts.timing) { opts.timing.sample = performance.now() - t0; opts.timing.tris = bvh.count; opts.timing.samples = S.count; }
   const ctx: Ctx = { doc, engine, id, bvh, S, process, up, material: n.material, issues: report.issues, places: placements(doc, id), report };
 
-  const steps: [string, (c: Ctx) => void][] = [['walls', walls], ['holes', holes]];
+  const steps: [string, (c: Ctx) => void][] = process === 'fab' ? [['tube', tubeStock]] : [['walls', walls], ['holes', holes]];
   // a pipe on its own is bent from tube or rod, not cut from a block
   if (process === 'cnc') steps.push(['corners', corners], n.kind === 'part' && n.shape === 'pipe' ? ['tube', tubeStock] : ['reach', reach]);
   else if (process === 'print') steps.push(['overhangs', overhangs], ['size', printSize]);
@@ -601,8 +604,8 @@ function roundProfile(contours: Vec2[][], r: number, cut: boolean): { points: Ve
 // ---------------------------------------------------------------------------
 
 function tubeStock(c: Ctx) {
-  const n = c.doc.nodes[c.id];
-  if (n.kind !== 'part') return;
+  const n = [c.id, ...descendants(c.doc, c.id)].map((id) => c.doc.nodes[id]).find((x) => x.kind === 'part' && x.shape === 'pipe');
+  if (n?.kind !== 'part') return;
   const p = n.params;
   const d = p.diameter ?? 10, w = p.wall ?? 0;
   const stock = w > 0 && w * 2 < d ? `Ø${fmt(d, 1)} × ${fmt(w, 1)} mm wall tube` : `Ø${fmt(d, 1)} mm rod`;

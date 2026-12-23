@@ -23,3 +23,19 @@ export function confirmDialog(opts: { title: string; message: string; confirm: s
     yes.focus();
   });
 }
+
+/** A list of what was found, to read and close. */
+export function listDialog(opts: { title: string; items: string[]; note?: string }): Promise<void> {
+  return new Promise((resolve) => {
+    const done = h('button', { class: 'btn primary', type: 'submit' }, 'Close');
+    const dlg = h('dialog', { class: 'dialog found', 'aria-labelledby': 'found-title', onclose: () => { dlg.remove(); resolve(); } },
+      h('form', { method: 'dialog' },
+        h('h2', { id: 'found-title' }, opts.title),
+        h('ul', { class: 'found-list', tabindex: '0' }, opts.items.map((t) => h('li', {}, t))),
+        opts.note ? h('p', { class: 'muted small' }, opts.note) : null,
+        h('div', { class: 'dialog-actions' }, done)));
+    document.body.append(dlg);
+    dlg.showModal();
+    done.focus();
+  });
+}

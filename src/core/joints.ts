@@ -10,6 +10,7 @@
  */
 import { Vector3 } from 'three';
 import type { Doc, Joint, JointDrive, JointSpec, Vec3 } from './types';
+import { engineAt, turningLine } from './components';
 import { topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { addIntegrals, aboutAxis, massFrom, meshIntegrals, principal, type V3 } from '../physics/mass';
@@ -246,6 +247,13 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
         const body = kind === 'fixed' ? null : roundness(doc, engine, parts);
         if (kind !== 'fixed' && !body) throw new Error(`${named(parts[0])} has no solid shape`);
         let axis = s.axis !== undefined ? direction(s.axis, 'axis') : null;
+        // a ready-made shaft, sprocket or wheel says itself what it turns about
+        const line = kind === 'turn' && !at0 && body ? turningLine(doc, parts) : null;
+        if (line && (!axis || Math.abs(line.dir.dot(axis)) > 0.999)) {
+          if (!axis) axis = Math.max(line.dir.x, line.dir.y, line.dir.z) > -Math.min(line.dir.x, line.dir.y, line.dir.z) ? line.dir.clone() : line.dir.clone().negate();
+          body!.centre.copy(line.at.clone().addScaledVector(line.dir, body!.centre.clone().sub(line.at).dot(line.dir)));
+          body!.about = () => true;
+        }
         if (!axis && kind === 'slide') throw new Error('a slide needs its "axis": the way it goes');
         if (!axis && kind === 'turn') {
           axis = body!.axis;
@@ -274,11 +282,18 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
           if (kind === 'turn' && (j.range[0] < -175 || j.range[1] > 175)) { j.range = [Math.max(-175, j.range[0]), Math.min(175, j.range[1])]; notes.push(`${j.name}: a hinge's range goes to 175° each way; leave range out for one that goes all the way round.`); }
         }
         if (s.steer !== undefined && s.steer !== false) {
-          if (kind !== 'turn') throw new Error('only a part that turns, a wheel, can steer');
-          if (Math.abs(axis.z) > 0.7) throw new Error('a wheel that steers has its axle level');
+          if (kind !== 'turn') throw new Error('only a part that turns, a wheel or the knuckle it sits on, can steer');
           j.steer = Math.min(60, Math.abs(num(s.steer, 'steer')));
+          // a knuckle: it turns about an upright pivot itself, and the wheel turns on it
+          if (Math.abs(axis.z) > 0.7) j.range ??= [-j.steer, j.steer];
         }
-        const motor = s.motor !== undefined && s.motor !== null ? motorOf(s.motor) : null;
+        // on the shaft of a ready-made engine or motor, it is turned by what that engine gives
+        const engineHere = kind === 'turn' && s.motor !== false ? engineAt(doc, p, axis) : null;
+        if (s.motor === true && !engineHere) throw new Error('there is no engine or motor component whose shaft it sits on: put it on the shaft\'s line, or write what the motor gives, {"torque": 2, "rpm": 3000}');
+        const free = s.rpm === undefined && !s.swing && s.to === undefined && s.keys === undefined && s.toward === undefined && s.follows === undefined;
+        const told = s.motor !== undefined && s.motor !== null && typeof s.motor !== 'boolean' ? motorOf(s.motor) : null;
+        if (told && engineHere && Math.abs(told.torque - engineHere.power.torque) > 0.2 * engineHere.power.torque) notes.push(`${j.name}: ${engineHere.name} really gives ${engineHere.power.torque} N·m, not ${told.torque}. Leave "motor" out to use what it gives.`);
+        const motor = told ?? (engineHere && (s.motor === true || free) ? { torque: engineHere.power.torque, rpm: engineHere.power.rpm * engineHere.sign, power: engineHere.power.watts, droop: engineHere.power.droop } : null);
         if (motor) {
           if (kind !== 'turn') throw new Error('a motor turns things: give the part it turns "turns_on", and use a rack or screw to make it slide');
           if (s.swing || s.to !== undefined || s.keys !== undefined) { s = { ...s, torque: s.torque ?? motor.torque, rpm: s.rpm ?? Math.min(60, motor.rpm) }; }
@@ -292,7 +307,7 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
           const drive: JointDrive = { mode: s.keys !== undefined ? 'keys' : s.swing ? 'swing' : s.to !== undefined ? 'to' : 'run', speed: speed === undefined ? (kind === 'slide' ? 50 : s.toward !== undefined ? 120 : 20) : num(speed, kind === 'slide' ? 'mm_s' : 'rpm') };
           const push = s.torque ?? s.force;
           if (push !== undefined) drive.force = Math.abs(num(push, 'torque'));
-          if (motor && drive.mode === 'run') drive.motor = { torque: motor.torque, ...(motor.power ? { power: motor.power } : {}) };
+          if (motor && drive.mode === 'run') drive.motor = { torque: motor.torque, ...(motor.power ? { power: motor.power } : {}), ...(motor.droop ? { droop: motor.droop } : {}) };
           if (drive.mode === 'swing') {
             if (!j.range) throw new Error(`swing goes back and forth over "range": give it, [from, to] in ${unit}`);
           }
@@ -372,7 +387,7 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
 }
 
 /** A motor as it is written: how hard it pulls (N·m), how fast it turns with no load (rpm), and its power. */
-function motorOf(v: unknown): { torque: number; rpm: number; power?: number } {
+function motorOf(v: unknown): { torque: number; rpm: number; power?: number; droop?: number } {
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('motor is an object: {"torque": 2, "rpm": 3000}, with "watts" for one of limited power');
   const m = v as Record<string, unknown>;
   const odd = Object.keys(m).find((k) => !['torque', 'nm', 'rpm', 'watts', 'power', 'kw', 'hp'].includes(k));

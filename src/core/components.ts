@@ -9,17 +9,58 @@
  * what matters for mounts, clearances and enclosures.
  */
 import { Matrix4, Vector3 } from 'three';
-import type { Doc, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
-import { addPart, combine, composeMatrix, createPattern, decompose, descendants, getNode, worldMatrix } from './doc';
+import type { Doc, Vec2, Vec3 } from './types';
+import { combine, composeMatrix, createDoc, createPattern, decompose, descendants, getNode, worldMatrix } from './doc';
+import { pitchRadius } from './chain';
+import { holeSpec } from './holes';
+import { DRIVE_COMPONENTS } from './drive-components';
+import { STEEL, block, body, cut, cyl, finish, hexagon, join, part, rotor, round } from './component-kit';
 
-export type ComponentCategory = 'Motors' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
-export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Bearings', 'Couplings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
+export type ComponentCategory = 'Motors' | 'Drivetrain' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
+export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Drivetrain', 'Bearings', 'Couplings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
 
 export interface ComponentOption {
   key: string;
   label: string;
   values: string[];
   default: string;
+  /** Sold cut to length: any number from one to the other will do, and `values` are the usual ones. */
+  range?: [number, number];
+}
+
+/** What pushes, for a motor or engine: its hardest pull (N·m), its speed with nothing to turn, its power. */
+export interface PowerSpec {
+  torque: number;
+  rpm: number;
+  watts?: number;
+  /** How far its speed drops, as a share of that, before it pulls with all it has: small for one with a governor. */
+  droop?: number;
+  /** Which way its shaft turns about the way it points, for one that only turns one way. */
+  turns?: 1 | -1;
+  /** It cannot pull away from rest by itself. */
+  needsClutch?: boolean;
+}
+
+/** How a component goes on a shaft, or the shaft it has: a diameter, along its turning axis through its origin, from one place to another. */
+export interface FitSpec {
+  bore?: number;
+  shaft?: number;
+  /** The size as it is sold: "1 in". */
+  size: string;
+  from: number;
+  to: number;
+  /** The shaft turns freely in it: a bearing. */
+  turns?: boolean;
+}
+
+/** Bolts through a component's foot: where they are, and which way the plate under it lies on Z. */
+export interface BoltSpec {
+  size: string;
+  /** Clearance hole. */
+  d: number;
+  at: Vec2[];
+  face: number;
+  into: 1 | -1;
 }
 
 /** A DC motor (or gear motor), described at its output shaft by datasheet values at its rated voltage. */
@@ -156,67 +197,31 @@ export interface ComponentDef {
   mount?(o: Record<string, string>): MountSpec;
   /** How it connects to a board's pins in the digital twin. */
   io?(o: Record<string, string>): IoSpec;
+  /** Which of its own axes its shaft or bore runs along. */
+  along?: 'x' | 'z';
+  /** The same thing as separate bodies, each in its own colour, the main one first. */
+  pieces?(doc: Doc, o: Record<string, string>): string[];
+  /** What it weighs, kg, where that is not what its drawn shape would. */
+  mass?(o: Record<string, string>): number;
+  power?(o: Record<string, string>): PowerSpec;
+  /** The teeth it has for a roller chain, about its own Z at its origin. */
+  sprocket?(o: Record<string, string>): { chain: string; teeth: number };
+  fit?(o: Record<string, string>): FitSpec;
+  bolts?(o: Record<string, string>): BoltSpec;
 }
 
 // ---------------------------------------------------------------------------
 // Building helpers
 // ---------------------------------------------------------------------------
 
-interface PartSpec {
-  name: string;
-  params: ShapeParams;
-  at?: Vec3;
-  rot?: Vec3;
-  material?: string;
-}
-
-const part = (doc: Doc, shape: ShapeType, s: PartSpec) =>
-  addPart(doc, { shape, name: s.name, params: s.params, position: s.at ?? [0, 0, 0], rotation: s.rot ?? [0, 0, 0], material: s.material });
-
-/** Marks a piece that turns when the component runs. */
-function rotor(doc: Doc, id: string): string {
-  getNode(doc, id).rotor = true;
-  return id;
-}
-
 const Z_AXIS = { at: [0, 0, 0] as Vec3, dir: [0, 0, 1] as Vec3 };
 /** The + and - wire connections, either side of a point. */
 const wires = (x: number, y: number, z: number, dx = 0, dy = 0): [Vec3, Vec3] => [[x + dx, y + dy, z], [x - dx, y - dy, z]];
-
-type Look = { material: string; color: string };
-
-/** Names the finished component and gives it its colour and material, inside and out. */
-function finish(doc: Doc, id: string, name: string, look: Look): string {
-  const n = getNode(doc, id);
-  n.name = name;
-  n.color = look.color;
-  for (const c of [id, ...descendants(doc, id)]) getNode(doc, c).material = look.material;
-  return id;
-}
 
 /** Height of a conveyor belt's top surface above its base, mm. */
 export const CONVEYOR_TOP = 60;
 /** The conveyor component's rollers: diameter, the belt's thickness, and how high their axles are. mm. */
 export const CONVEYOR_ROLLER = { diameter: 30, belt: 2, z: CONVEYOR_TOP - 2 - 30 / 2 };
-
-/** Joins parts into one body (or returns the single part). */
-const join = (doc: Doc, name: string, ids: string[]) => (ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0]);
-
-/** Joins parts into the finished component. */
-const body = (doc: Doc, name: string, ids: string[], look: Look) => finish(doc, join(doc, name, ids), name, look);
-
-/** Cuts `tools` out of `target`, keeping the result's name. */
-function cut(doc: Doc, target: string, tools: string[], name: string): string {
-  return combine(doc, 'subtract', target, tools, name);
-}
-
-/** A cylinder standing on z0, `h` tall. */
-const cyl = (doc: Doc, name: string, d: number, z0: number, h: number, x = 0, y = 0) =>
-  part(doc, 'cylinder', { name, params: { diameter: d, height: h }, at: [x, y, z0 + h / 2] });
-
-/** A box spanning [x0, x1] × [y0, y1] × [z0, z1]. */
-const block = (doc: Doc, name: string, x0: number, x1: number, y0: number, y1: number, z0: number, z1: number) =>
-  part(doc, 'box', { name, params: { width: x1 - x0, depth: y1 - y0, height: z1 - z0 }, at: [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2] });
 
 /** A round shaft from z0 to z1 with a D-flat over its last `flatLength` mm, `across` mm across the flat. */
 function dShaft(doc: Doc, d: number, z0: number, z1: number, across: number, flatLength: number): string {
@@ -233,22 +238,6 @@ function faceHoles(doc: Doc, size: string, fit: 'tap' | 'normal', depth: number,
   }));
   return ids.length > 1 ? combine(doc, 'union', ids[0], ids.slice(1), name) : ids[0];
 }
-
-function hexagon(acrossFlats: number): Vec2[] {
-  const R = acrossFlats / Math.sqrt(3);
-  return Array.from({ length: 6 }, (_, i) => {
-    const a = (Math.PI / 3) * i + Math.PI / 6;
-    return [round(R * Math.cos(a)), round(R * Math.sin(a))] as Vec2;
-  });
-}
-
-const round = (v: number) => {
-  const x = Number(v.toFixed(4));
-  return Object.is(x, -0) ? 0 : x;
-};
-
-
-const STEEL = { material: 'steel_1018', color: '#a9b0b7' };
 
 /** Lens colours of LEDs; also the colour they glow. */
 export const LED_COLORS: Record<string, string> = { Red: '#e5322b', Green: '#2fbf4a', Blue: '#2f6fe5', Yellow: '#f2c230', White: '#f4f4f0' };
@@ -1004,6 +993,7 @@ export const COMPONENTS: ComponentDef[] = [
       return { kind: 'battery', volts, ohms, mah, maxAmps, terminals };
     },
   },
+  ...DRIVE_COMPONENTS,
 ];
 
 const byId = new Map(COMPONENTS.map((c) => [c.id, c]));
@@ -1024,9 +1014,17 @@ export function componentOptions(def: ComponentDef, given: Record<string, unknow
   for (const o of def.options ?? []) {
     const v = given[o.key];
     if (v === undefined || v === null || v === '') { out[o.key] = o.default; continue; }
-    const norm = (x: string) => x.toLowerCase().replace(/\s+/g, '');
+    const norm = (x: string) => x.toLowerCase().replace(/["”]|inch(es)?\b/g, 'in').replace(/\s+/g, '');
     const want = norm(String(v));
-    const match = o.values.find((x) => norm(x) === want);
+    const long = o.range ? Number(want.replace(/mm$/, '')) : NaN;
+    if (o.range && Number.isFinite(long)) {
+      if (long < o.range[0] || long > o.range[1]) throw new Error(`${def.name}: ${o.key} must be from ${o.range[0]} to ${o.range[1]}`);
+      out[o.key] = String(Math.round(long * 100) / 100);
+      continue;
+    }
+    // "1 in" for "1 in, keyed", when only one is
+    const near = o.values.filter((x) => norm(x).startsWith(want) || norm(x).split(',').includes(want));
+    const match = o.values.find((x) => norm(x) === want) ?? o.values.find((x) => norm(x) === `${want}mm`) ?? (near.length === 1 ? near[0] : undefined);
     if (!match) throw new Error(`${def.name}: ${o.key} must be one of ${o.values.join(', ')}`);
     out[o.key] = match;
   }
@@ -1042,19 +1040,32 @@ export function insertComponent(
   doc: Doc, id: string, options: Record<string, unknown> = {},
   place: { position?: Vec3; rotation?: Vec3; name?: string } = {},
 ): string {
+  return placeComponent(doc, id, options, composeMatrix(place.position ?? [0, 0, 0], place.rotation ?? [0, 0, 0]), { name: place.name })[0];
+}
+
+/** Adds a component with its own frame at `frame`. `apart`: as the separate coloured bodies it is made of, if it has them, the main one first. */
+export function placeComponent(doc: Doc, id: string, options: Record<string, unknown>, frame: Matrix4, o: { name?: string; apart?: boolean } = {}): string[] {
   const def = byId.get(id);
   if (!def) throw new Error(`Unknown component "${id}". Use one of: ${COMPONENTS.map((c) => c.id).join(', ')}`);
   const opts = componentOptions(def, options);
-  const top = def.build(doc, opts);
-  const n = getNode(doc, top);
-  if (place.name?.trim()) n.name = place.name.trim();
-  // remember where the component's own origin is inside the body, so it still runs after moves
-  n.component = { id, options: opts, origin: decompose(worldMatrix(doc, top).invert()) };
-  const T = composeMatrix(place.position ?? [0, 0, 0], place.rotation ?? [0, 0, 0]);
-  const t = decompose(T.multiply(worldMatrix(doc, top)));
-  n.position = t.position;
-  n.rotation = t.rotation;
-  return top;
+  const ids = o.apart && def.pieces ? def.pieces(doc, opts) : [def.build(doc, opts)];
+  const kg = def.mass?.(opts);
+  ids.forEach((top, i) => {
+    const n = getNode(doc, top);
+    // most of an engine is its block; its covers share the rest
+    if (kg !== undefined) n.kg = ids.length === 1 ? kg : i ? (0.25 * kg) / (ids.length - 1) : 0.75 * kg;
+    if (!i) {
+      if (o.name?.trim()) n.name = o.name.trim();
+      // remember where the component's own origin is inside the body, so it still runs after moves
+      n.component = { id, options: opts, origin: decompose(worldMatrix(doc, top).invert()) };
+    }
+    // part of what was bought, not something to make
+    else n.cover = id;
+    const t = decompose(frame.clone().multiply(worldMatrix(doc, top)));
+    n.position = t.position;
+    n.rotation = t.rotation;
+  });
+  return ids;
 }
 
 /** Moves a top-level body so its lowest point is at z and its centre over (x, y). */
@@ -1080,10 +1091,86 @@ export function componentOf(doc: Doc, id: string): { def: ComponentDef; behaviou
   return { def, behaviour, frame: worldMatrix(doc, id).multiply(composeMatrix(tag.origin.position, tag.origin.rotation)) };
 }
 
+/** A component's options, filled in, and its description, for a body that is one. */
+export function componentInfo(doc: Doc, id: string): { def: ComponentDef; options: Record<string, string>; frame: Matrix4 } | null {
+  const c = componentOf(doc, id);
+  if (!c) return null;
+  try { return { def: c.def, options: componentOptions(c.def, doc.nodes[id].component!.options), frame: c.frame }; } catch { return null; }
+}
+
+/**
+ * The covers that came with a component drawn as several bodies, in the order
+ * they are made: those that still sit where they were made, so a second engine
+ * keeps its own.
+ */
+export function coversOf(doc: Doc, id: string): string[] {
+  const c = componentInfo(doc, id);
+  if (!c?.def.pieces || !doc.order.some((x) => doc.nodes[x]?.cover === c.def.id)) return [];
+  const bare = createDoc(), was = placeComponent(bare, c.def.id, c.options, c.frame, { apart: true }).slice(1);
+  const spot = (d: Doc, x: string) => new Vector3().setFromMatrixPosition(worldMatrix(d, x));
+  const free = doc.order.filter((x) => doc.nodes[x].cover === c.def.id);
+  const found = was.map((w) => free.find((x) => doc.nodes[x].name === bare.nodes[w].name && spot(doc, x).distanceTo(spot(bare, w)) < 0.5));
+  return found.every((x) => x) ? found as string[] : [];
+}
+
+/** The line a component turns about: a shaft, a sprocket or a wheel by its own bore, not by its balance, which a keyway moves. */
+export function turningLine(doc: Doc, ids: string[]): { at: Vector3; dir: Vector3 } | null {
+  for (const id of ids) {
+    const c = componentInfo(doc, id);
+    if (!c || !(c.def.fit || c.def.sprocket || c.def.id === 'kart-tyre') || c.def.power) continue;
+    return { at: new Vector3().setFromMatrixPosition(c.frame), dir: new Vector3(c.def.along === 'x' ? 1 : 0, 0, c.def.along === 'x' ? 0 : 1).transformDirection(c.frame) };
+  }
+  return null;
+}
+
+/** An engine or motor whose shaft runs along a line through a point (world): what it pulls with, and which way it turns about that line. */
+export function engineAt(doc: Doc, at: Vector3, axis: Vector3): { body: string; name: string; power: PowerSpec; sign: 1 | -1 } | null {
+  for (const id of doc.order) {
+    if (!doc.nodes[id]?.visible) continue;
+    const c = componentInfo(doc, id), power = c?.def.power?.(c.options);
+    if (!c || !power) continue;
+    const dir = new Vector3(c.def.along === 'x' ? 1 : 0, 0, c.def.along === 'x' ? 0 : 1).transformDirection(c.frame), o = new Vector3().setFromMatrixPosition(c.frame);
+    const along = dir.dot(axis) / (axis.length() || 1), gap = at.clone().sub(o), up = gap.dot(dir), off = gap.addScaledVector(dir, -up).length(), fit = c.def.fit?.(c.options);
+    if (Math.abs(along) < 0.98 || off > 3 || (fit && (up < fit.from - 60 || up > fit.to + 60))) continue;
+    return { body: id, name: doc.nodes[id].name, power, sign: ((power.turns ?? 1) * Math.sign(along)) as 1 | -1 };
+  }
+  return null;
+}
+
+/** Where a component is bolted down, from its own bolts or the screws Mount gives it. */
+export function boltsOf(def: ComponentDef, o: Record<string, string>): BoltSpec | null {
+  if (def.bolts) return def.bolts(o);
+  const m = def.mount?.(o);
+  if (!m?.screws || m.screws.kind === 'standoff') return null;
+  return { size: m.screws.size, d: holeSpec(m.screws.size)?.normal ?? 3.4, at: m.screws.at, face: m.face, into: m.into };
+}
+
+/** A sprocket: its chain, teeth and pitch radius, and its own frame (it turns about Z, its teeth's middle at the origin). */
+export interface SprocketAt { chain: string; teeth: number; r: number; frame: Matrix4 }
+
+/** The sprocket a body is, or holds. */
+export function sprocketOf(doc: Doc, id: string): SprocketAt | null {
+  for (const n of [id, ...descendants(doc, id)]) {
+    if (!doc.nodes[n]?.component) continue;
+    const c = componentInfo(doc, n), s = c?.def.sprocket?.(c.options);
+    if (s) return { ...s, r: pitchRadius(s.chain, s.teeth), frame: c!.frame };
+  }
+  return null;
+}
+
+/** What a body really weighs in kg where a bought part says so, or null if its shape and material do. */
+export function knownKg(doc: Doc, id: string): number | null {
+  const n = doc.nodes[id];
+  if (!n) return null;
+  if (n.kg !== undefined) return n.kg;
+  // holes cut in it leave it what it is
+  return n.kind === 'combine' && n.op === 'subtract' ? knownKg(doc, n.children[0]) : null;
+}
+
 /** The catalogue as text for the assistant. */
 export function componentCatalog(): string {
   return COMPONENTS.map((c) => {
-    const opts = c.options?.map((o) => `${o.key}: ${o.values.join('|')} (default ${o.default})`).join('; ');
+    const opts = c.options?.map((o) => `${o.key}: ${o.values.join('|')}${o.range ? ` or any from ${o.range[0]} to ${o.range[1]}` : ''} (default ${o.default})`).join('; ');
     return `- ${c.id}: ${c.name}. ${c.summary} Origin: ${c.origin}.${opts ? ` Options: ${opts}.` : ''}`;
   }).join('\n');
 }
