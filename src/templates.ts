@@ -4,6 +4,7 @@ import { buildBelt } from './core/build';
 import { GeometryEngine } from './core/kernel';
 import { buildProgram } from './core/program';
 import type { Doc } from './core/types';
+import { KART } from './kart';
 
 /**
  * NEMA 17 stepper motor mount: a base plate with adjustment slots, an upright
@@ -172,6 +173,14 @@ export function modelCarDoc(): Doc {
   return doc;
 }
 
+/** A go-kart that drives because its engine turns its axle, by a chain. */
+export function goKartDoc(): Doc {
+  const doc = createDoc('Go-kart');
+  const { errors } = buildProgram(doc, new GeometryEngine(), 'Go-kart', KART);
+  if (errors.length) throw new Error(errors.join('; '));
+  return doc;
+}
+
 export interface Template {
   id: string;
   name: string;
@@ -186,5 +195,6 @@ export const TEMPLATES: Template[] = [
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
   { id: 'model-car', name: 'Car you can drive', summary: 'Four turning wheels on a body, the front pair steering. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
+  { id: 'go-kart', name: 'Go-kart with an engine', summary: 'An engine turns the rear axle through a chain, 11 to 55 teeth. Open Simulate, drive it, and change the engine or the gearing.', icon: 'orbit', build: goKartDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];

@@ -28,6 +28,10 @@ export interface LiveJoint {
 export function pruneJoints(doc: Doc): void {
   // ids are used again, so what was set for a part that is gone must not pass to a new one
   if (doc.physics && Object.keys(doc.physics.bodies ?? {}).some((id) => !doc.nodes[id])) doc.physics = { ...doc.physics, bodies: Object.fromEntries(Object.entries(doc.physics.bodies).filter(([id]) => doc.nodes[id])) };
+  if (doc.links) {
+    doc.links = doc.links.filter((l) => l.parts.every((p) => doc.nodes[p]));
+    if (!doc.links.length) delete doc.links;
+  }
   if (!doc.joints) return;
   const names = new Set<string>();
   doc.joints = doc.joints.flatMap((j) => {
@@ -164,7 +168,7 @@ function roundness(doc: Doc, engine: GeometryEngine, ids: string[]) {
   return { centre, axis: main < 0 ? axis.negate() : axis, about };
 }
 
-const KNOWN = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'at', 'axis', 'range', 'rpm', 'mm_s', 'swing', 'to', 'torque', 'force', 'steer', 'toward', 'keys', 'follows', 'ratio', 'loose', 'copy']);
+const KNOWN = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'at', 'axis', 'range', 'rpm', 'mm_s', 'swing', 'to', 'torque', 'force', 'steer', 'toward', 'keys', 'follows', 'ratio', 'loose', 'copy', 'motor']);
 const ON = { turns_on: 'turn', slides_on: 'slide', fixed_to: 'fixed' } as const;
 
 /** Finds the bodies a name stands for: one list for each copy of a repeated part. Throws when there are none. */
@@ -177,6 +181,8 @@ export interface MadeJoints {
   errors: string[];
   /** Bodies said to be loose. */
   loose: string[];
+  /** Joints that roll somewhere, with no speed given: whatever is linked to them may be what drives them. */
+  guessed: Set<string>;
   /** Which spec each joint is from: -1 for what is fixed because nothing said otherwise. */
   specOf: number[];
 }
@@ -186,11 +192,13 @@ export interface MadeJoints {
  * unless a joint already says where they go.
  */
 export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[], find: FindBodies, o: { rest?: string[]; model?: string; taken?: Joint[]; laid?: Map<string, string> } = {}): MadeJoints {
-  const joints: Joint[] = [], notes: string[] = [], errors: string[] = [], loose: string[] = [], specOf: number[] = [];
+  const joints: Joint[] = [], notes: string[] = [], errors: string[] = [], loose: string[] = [], specOf: number[] = [], guessed = new Set<string>();
   const refs = new Map<string, string[]>();
   const ids = new Set((o.taken ?? []).map((j) => j.id));
   const newId = (base: string) => { let id = base; for (let n = 2; ids.has(id); n++) id = `${base}_${n}`; ids.add(id); return id; };
   const named = (id: string) => doc.nodes[id]?.name ?? id;
+  // a belt or chain runs round by itself: it is held by the frame, not carried by what it touches
+  const isBelt = (id: string) => { const n = doc.nodes[id]; return n?.kind === 'part' && n.shape === 'belt'; };
   const num = (v: unknown, what: string): number => { if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${what} must be a number`); return v; };
   specs.forEach((s, at) => {
     const label = String(s.ref ?? s.name ?? (Array.isArray(s.part ?? s.parts) ? (s.part ?? s.parts as string[] as any)[0] : s.part ?? s.parts) ?? `joint ${at + 1}`);
@@ -214,7 +222,9 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
         if (!g[k]) throw new Error(`the joint repeats more often than ${what}, which has ${g.length} copies`);
         return [g[k]];
       };
-      const groups = list.map((n) => pick(find(n), n));
+      const all = list.map((n) => pick(find(n), n));
+      const groups = all.filter((g) => !g.flat().every(isBelt));
+      if (!groups.length) { notes.push(`${named(all.flat(2)[0])} runs round by itself with what it goes round: it needs no joint.`); return; }
       const most = Math.max(...groups.map((g) => g.length));
       if (kind !== 'fixed' && groups.some((g) => g.length !== most)) throw new Error(`the parts listed have different numbers of copies (${groups.map((g, i) => `${list[i]} ${g.length}`).join(', ')}): give each its own joint`);
       // fixed things need no pairing: they are all held by the same part
@@ -268,6 +278,12 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
           if (Math.abs(axis.z) > 0.7) throw new Error('a wheel that steers has its axle level');
           j.steer = Math.min(60, Math.abs(num(s.steer, 'steer')));
         }
+        const motor = s.motor !== undefined && s.motor !== null ? motorOf(s.motor) : null;
+        if (motor) {
+          if (kind !== 'turn') throw new Error('a motor turns things: give the part it turns "turns_on", and use a rack or screw to make it slide');
+          if (s.swing || s.to !== undefined || s.keys !== undefined) { s = { ...s, torque: s.torque ?? motor.torque, rpm: s.rpm ?? Math.min(60, motor.rpm) }; }
+          else s = { ...s, rpm: motor.rpm };
+        }
         const speed = kind === 'slide' ? s.mm_s : s.rpm;
         if (kind === 'slide' && s.rpm !== undefined) throw new Error('a slide goes at "mm_s", not rpm');
         if (kind === 'turn' && s.mm_s !== undefined) throw new Error('a part that turns goes at "rpm", not mm_s');
@@ -276,6 +292,7 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
           const drive: JointDrive = { mode: s.keys !== undefined ? 'keys' : s.swing ? 'swing' : s.to !== undefined ? 'to' : 'run', speed: speed === undefined ? (kind === 'slide' ? 50 : s.toward !== undefined ? 120 : 20) : num(speed, kind === 'slide' ? 'mm_s' : 'rpm') };
           const push = s.torque ?? s.force;
           if (push !== undefined) drive.force = Math.abs(num(push, 'torque'));
+          if (motor && drive.mode === 'run') drive.motor = { torque: motor.torque, ...(motor.power ? { power: motor.power } : {}) };
           if (drive.mode === 'swing') {
             if (!j.range) throw new Error(`swing goes back and forth over "range": give it, [from, to] in ${unit}`);
           }
@@ -293,6 +310,8 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
             if (Math.abs(goes) < 0.2) throw new Error('its axle points the way it should roll: a wheel rolls square to its axle, so check "axis" and "toward"');
             drive.speed = Math.abs(drive.speed) * Math.sign(goes) * (speed !== undefined && (speed as number) < 0 ? -1 : 1);
             drive.rolls = true;
+            j.way = Math.sign(goes) as 1 | -1;
+            if (speed === undefined) guessed.add(j.id);
           }
           if (!drive.speed) throw new Error('its speed is 0');
           j.drive = drive;
@@ -315,7 +334,9 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
   });
   // everything else goes with what carries the moving parts
   const spoken = new Set([...(o.taken ?? []), ...joints].flatMap((j) => j.parts));
-  const base = joints.find((j) => j.kind !== 'fixed' && j.on && !spoken.has(j.on))?.on ?? joints.find((j) => j.kind !== 'fixed' && j.on)?.on;
+  // (what stands on the ground, if a joint says something does)
+  const grounded = o.rest?.length ? joints.find((j) => j.kind === 'fixed' && j.on === null)?.parts[0] : undefined;
+  const base = grounded ?? joints.find((j) => j.kind !== 'fixed' && j.on && !spoken.has(j.on))?.on ?? joints.find((j) => j.kind !== 'fixed' && j.on)?.on;
   let rest = (o.rest ?? []).filter((id) => id !== base && !spoken.has(id) && !loose.includes(id));
   // a skin goes with the part it is laid on, and what touches only a moving part goes with that
   const moving = joints.filter((j) => j.kind !== 'fixed');
@@ -328,7 +349,7 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
       for (let again = true; again;) {
         again = false;
         for (const id of rest) {
-          if (carrier.has(id)) continue;
+          if (carrier.has(id) || isBelt(id)) continue;
           const laid = o.laid?.get(id);
           const by = laid ? (carrier.has(laid) ? laid : undefined)
             : still.some((s) => s !== id && !carrier.has(s) && touch(id, s)) ? undefined : [...carrier.keys()].find((c) => touch(id, c));
@@ -347,7 +368,23 @@ export function makeJoints(doc: Doc, engine: GeometryEngine, specs: JointSpec[],
     joints.push({ id: newId([o.model, 'rest'].filter(Boolean).join(':')), name: `Everything else fixed to ${named(base)}`, kind: 'fixed', parts: rest, on: base, at: [0, 0, 0], axis: [0, 0, 1] });
     specOf.push(-1);
   }
-  return { joints, notes, errors, loose, specOf };
+  return { joints, notes, errors, loose, guessed, specOf };
+}
+
+/** A motor as it is written: how hard it pulls (N·m), how fast it turns with no load (rpm), and its power. */
+function motorOf(v: unknown): { torque: number; rpm: number; power?: number } {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('motor is an object: {"torque": 2, "rpm": 3000}, with "watts" for one of limited power');
+  const m = v as Record<string, unknown>;
+  const odd = Object.keys(m).find((k) => !['torque', 'nm', 'rpm', 'watts', 'power', 'kw', 'hp'].includes(k));
+  if (odd) throw new Error(`motor has no "${odd}": it takes torque (N·m), rpm and watts`);
+  const get = (k: string) => { const x = m[k]; if (x === undefined || x === null) return undefined; if (typeof x !== 'number' || !Number.isFinite(x)) throw new Error(`motor.${k} must be a number`); return x; };
+  const rpm = get('rpm');
+  const kw = get('kw'), hp = get('hp');
+  const power = get('watts') ?? get('power') ?? (kw !== undefined ? kw * 1000 : hp !== undefined ? hp * 746 : undefined);
+  const torque = get('torque') ?? get('nm') ?? (power && rpm ? (3 * power) / (Math.abs(rpm) * Math.PI / 30) : undefined);
+  if (!rpm) throw new Error('motor needs "rpm": how fast it turns with nothing to move');
+  if (!torque) throw new Error('motor needs "torque" (N·m, the most it pulls with), or "watts"');
+  return { torque: Math.abs(torque), rpm, ...(power ? { power: Math.abs(power) } : {}) };
 }
 
 /** Whether two bodies touch, their solids kept while it is asked. */
@@ -376,6 +413,6 @@ export function sayJoint(doc: Doc, j: Joint): string {
   const u = j.kind === 'slide' ? ' mm' : '°', v = j.kind === 'slide' ? 'mm/s' : 'rpm';
   const n = (x: number) => String(Number(x.toFixed(1)));
   const d = j.drive;
-  const drive = !d ? '' : d.mode === 'swing' ? `, back and forth at ${n(Math.abs(d.speed))} ${v}` : d.mode === 'to' ? `, goes to ${n(d.to ?? 0)}${u}` : d.mode === 'keys' ? `, moved with ${d.keys!.map((k) => k.toUpperCase()).join(' and ')}` : `, driven at ${n(Math.abs(d.speed))} ${v}`;
+  const drive = !d ? '' : d.motor ? `, turned by a motor: ${n(d.motor.torque)} N·m, ${Math.round(Math.abs(d.speed)).toLocaleString('en')} rpm${d.motor.power ? `, ${Math.round(d.motor.power).toLocaleString('en')} W` : ''}` : d.mode === 'swing' ? `, back and forth at ${n(Math.abs(d.speed))} ${v}` : d.mode === 'to' ? `, goes to ${n(d.to ?? 0)}${u}` : d.mode === 'keys' ? `, moved with ${d.keys!.map((k) => k.toUpperCase()).join(' and ')}` : `, driven at ${n(Math.abs(d.speed))} ${v}`;
   return `${j.kind === 'turn' ? 'turns' : 'slides'} on ${on}${drive}${j.steer ? `, steers ${n(j.steer)}° each way` : ''}${j.range ? `, from ${n(j.range[0])} to ${n(j.range[1])}${u}` : ''}`;
 }

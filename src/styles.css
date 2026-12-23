@@ -754,6 +754,8 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .ph-joint select, .ph-joint input, .ph-make select { width: 100%; min-width: 0; }
 .ph-joint .rn-name { cursor: pointer; }
 .ph-joint .btn-row { margin: 0 -6px -4px; }
+.ph-link { white-space: normal; line-height: 1.4; }
+.ph-pull { font-variant-numeric: tabular-nums; }
 .ph-make { display: flex; flex-direction: column; gap: 8px; }
 
 /* driving a machine in Simulate */

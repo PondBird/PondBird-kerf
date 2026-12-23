@@ -9,6 +9,7 @@ import { addJointsTo, removeJoints } from '../core/jointing';
 import { buildPhysicsModel } from '../physics/model';
 import type { TrialStep } from '../physics/trial';
 import { buildModel, saidJoints } from './model-tool';
+import { isLink, linkWords, sayLink } from '../core/links';
 import { num, ok, type ToolContext, type ToolOutcome } from './toolkit';
 
 export const motionSchemas = {
@@ -30,8 +31,8 @@ export const motionSchemas = {
 };
 
 export const MOTION_DESCRIPTIONS = {
-  add_joints: `Makes parts of a design that is already there move: wheels on a car, a propeller, a door, a piston, an arm. (A model made with build_model takes the same "joints" there.) They work in the Simulate tab. A part that has been merged into another body cannot move on it: rebuild it as its own body first. Each joint is written as for build_model.`,
-  test_motion: 'Runs the design with real physics for a few seconds without showing it, and reports what happened: each joint\'s asked and actual speed or travel, how far and which way each machine went (x right, y back, so toward the front is −y), how much it turned and tipped, and problems (a wheel off the ground, a part that fell off, a drive that stalls, a body dragging). Always run it after making something that should move, fix what it reports, and run it again; never tell the user it works without it. Changes nothing in the design.',
+  add_joints: `Makes parts of a design that is already there move: wheels on a car, a propeller, a door, a piston, an arm, with the motors, gears, chains and differentials that drive them. (A model made with build_model takes the same "joints" there.) They work in the Simulate tab. A part that has been merged into another body cannot move on it: rebuild it as its own body first. Each joint is written as for build_model.`,
+  test_motion: 'Runs the design with real physics for a few seconds without showing it, and reports what happened: each joint\'s asked and actual speed or travel, each motor\'s speed, pull, gearing and the top speed that gives, how far and which way each machine went (x right, y back, so toward the front is −y), how much it turned and tipped, and problems (a wheel off the ground, a part that fell off, a motor that stalls, wheels that spin without gripping, a body dragging). Always run it after making something that should move, fix what it reports, and run it again; never tell the user it works without it. Changes nothing in the design.',
 };
 
 export const MOTION_TOOLS: Record<string, (ctx: ToolContext, input: any, signal?: AbortSignal) => Promise<ToolOutcome>> = {
@@ -39,7 +40,7 @@ export const MOTION_TOOLS: Record<string, (ctx: ToolContext, input: any, signal?
   test_motion: testMotion,
 };
 
-const words = (s: JointSpec) => [s.part ?? s.parts, s.turns_on ?? s.slides_on ?? s.fixed_to].flat().filter((x) => typeof x === 'string') as string[];
+const words = (s: JointSpec) => isLink(s) ? linkWords(s) : [s.part ?? s.parts, s.turns_on ?? s.slides_on ?? s.fixed_to].flat().filter((x) => typeof x === 'string') as string[];
 const isGround = (x: string) => /^(the )?(ground|world|floor|wall|bench)$/i.test(x.trim());
 
 async function addJoints(ctx: ToolContext, input: { joints?: JointSpec[]; fix_rest?: boolean; remove?: string[] }): Promise<ToolOutcome> {
@@ -51,17 +52,18 @@ async function addJoints(ctx: ToolContext, input: { joints?: JointSpec[]; fix_re
   const home = specs.length && !input.remove?.length && input.fix_rest !== false
     ? Object.entries(store.doc.models ?? {}).find(([, m]) => names.every((w) => m.made[w] && !store.doc.nodes[w]))?.[0] : undefined;
   if (home) return buildModel(ctx, { model: home, joints: specs });
-  const { made, errors, notes } = store.apply(specs.length ? 'Add joints' : 'Remove joints', (d: Doc) => {
+  const { made, links, errors, notes } = store.apply(specs.length ? 'Add joints' : 'Remove joints', (d: Doc) => {
     if (input.remove?.length) removeJoints(d, input.remove);
-    return specs.length ? addJointsTo(d, engine, specs, input.fix_rest !== false) : { made: [], errors: [], notes: [] };
+    return specs.length ? addJointsTo(d, engine, specs, input.fix_rest !== false) : { made: [], links: [], errors: [], notes: [] };
   });
   const doc = store.doc;
   const ids = made.filter((j) => j.kind !== 'fixed').flatMap((j) => j.parts).filter((id) => doc.nodes[id]);
   if (ids.length) ctx.focus([...new Set(ids)]);
   const moving = made.filter((j) => j.kind !== 'fixed').length;
-  return ok(specs.length ? `Added ${moving} moving joint${moving === 1 ? '' : 's'}${errors.length ? `, ${errors.length} failed` : ''}` : 'Took joints away', {
-    joints: saidJoints(doc, specs.length ? made : doc.joints ?? []), ...(errors.length ? { failed: errors } : {}), ...(notes.length ? { notes } : {}),
-    ...(moving ? { try_it: 'Run test_motion to see that it really moves.' } : {}),
+  const drives = specs.length ? links : doc.links ?? [];
+  return ok(specs.length ? `Added ${moving} moving joint${moving === 1 ? '' : 's'}${links.length ? ` and ${links.length} drive${links.length === 1 ? '' : 's'}` : ''}${errors.length ? `, ${errors.length} failed` : ''}` : 'Took joints away', {
+    joints: saidJoints(doc, specs.length ? made : doc.joints ?? []), ...(drives.length ? { drives: drives.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), ...(errors.length ? { failed: errors } : {}), ...(notes.length ? { notes } : {}),
+    ...(moving || links.length ? { try_it: 'Run test_motion to see that it really moves.' } : {}),
   });
 }
 

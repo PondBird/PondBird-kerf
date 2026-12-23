@@ -361,6 +361,8 @@ export interface Doc {
   physics?: PhysicsSettings;
   /** How parts move on each other in Simulate: wheels on axles, sliding rods, arms, and what is fixed to what. */
   joints?: Joint[];
+  /** Gears, chains, belts and the like between what turns on joints. */
+  links?: JointLink[];
   /** Models the assistant wrote as named sizes and parts (see core/program), by name. */
   models?: Record<string, ModelProgram>;
   /** Outlines taken from pictures, by name, for those models: in mm, [across, up]. */
@@ -381,6 +383,33 @@ export interface JointDrive {
   rolls?: boolean;
   /** 'keys': the two letters that move it one way and the other. */
   keys?: [string, string];
+  /** 'run': a motor or engine with only so much pull, so its speed depends on its load. `speed` is what it reaches with none. */
+  motor?: JointMotor;
+}
+
+export interface JointMotor {
+  /** The most it turns with, N·m. */
+  torque: number;
+  /** W: once it turns fast enough to give this much, its pull falls as it gets faster. Unset: a plain electric motor, whose pull falls evenly from standstill to its top speed. */
+  power?: number;
+}
+
+/**
+ * Shafts that drive each other: gears in mesh, a chain or belt round two
+ * wheels, a differential, a pinion on a rack, a screw in a nut. Each part is
+ * fixed to something that turns (or slides) on a joint.
+ */
+export interface JointLink {
+  id: string;
+  name: string;
+  kind: 'gears' | 'chain' | 'belt' | 'differential' | 'rack' | 'screw';
+  /** What drives and what is driven. A differential: what drives it, then its two outputs. */
+  parts: string[];
+  /** Turns of the driven one for each turn of the first, about their joints' axes (its sign says which way). Racks and screws: mm for each turn. */
+  ratio: number;
+  /** Teeth of each, where known. */
+  teeth?: (number | null)[];
+  from?: Joint['from'];
 }
 
 /** Parts that move together on another part, and how. */
@@ -400,6 +429,8 @@ export interface Joint {
   drive?: JointDrive;
   /** A wheel that steers: degrees each way about the upright through it. The left and right arrow keys turn it. */
   steer?: number;
+  /** Which way it turns when the machine it rolls along goes forward, for a wheel that something else drives. */
+  way?: 1 | -1;
   /** Turns with another joint, as geared to it: this many turns for each of its turns. */
   follows?: { joint: string; ratio: number };
   /** The model of build_model it belongs to, its name there, and what it was made from. */

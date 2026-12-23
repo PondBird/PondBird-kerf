@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import { buildProgram, looseBodies } from '../core/program';
 import { sayJoint } from '../core/joints';
+import { sayLink } from '../core/links';
 import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import type { Doc, Joint, ModelProgram, PartSpec } from '../core/types';
 
@@ -14,7 +15,7 @@ export const modelSchemas = {
     model: z.string().describe('A short name for it, such as "chair". The same name again changes that model').optional(),
     vars: z.record(z.string(), z.union([z.number(), z.string()])).describe('Named sizes in mm, e.g. {"W": 420, "seat_h": 450, "leg": 32, "inner": "W - 2*leg"}').optional(),
     parts: z.array(z.record(z.string(), z.unknown())).describe('The parts, each an object as described. When changing a model, only the parts that are new or different').optional(),
-    joints: z.array(z.record(z.string(), z.unknown())).describe('How its parts move, each an object as described (wheels, propellers, hinges, pistons, arms). When changing a model, only the joints that are new or different; an empty list takes them all away').optional(),
+    joints: z.array(z.record(z.string(), z.unknown())).describe('How its parts move and what drives them, each an object as described (wheels, propellers, hinges, pistons, arms, motors, gears, chains, differentials). When changing a model, only the joints that are new or different; an empty list takes them all away').optional(),
     remove: z.array(z.string()).describe('Refs of parts or joints to take out of an existing model').optional(),
   }),
 };
@@ -31,6 +32,7 @@ export const PART_GUIDE = `Any number may be an expression in the named sizes: "
 - sculpt, for organic and flowing bodies (animals, figures, handles, cushions, shoes, car bodies, mice): "items" that melt into each other over "blend" mm: {"kind": "ball", "at", "size": [x,y,z]}, {"kind": "limb", "path": [[x,y,z,thickness], ...]} (a tapered, bending arm, leg, tail, neck), box and cylinder {"size", "round", "taper"}, torus {"size": [w,h,thickness]}, {"kind": "outline", "rings": outline as [x,z], "depth", "puff": 0 to 1 (flat sheet to full round body) or "round"}, {"kind": "views", "front": outline [x,z], "side": outline [y,z], "top": outline [x,y]} (a body with those outlines from each side; squareness 0 round to 1 boxy). Each takes "turn", "stretch", "op": "cut" or "keep", its own "blend" (0 for a crisp join), "mirror": "x". "detail" sets the finest size (default 1/90 of the body).
 - inlay, for what lies on another part's surface and follows its curve (a screen, grille, coloured band or panel, window, label, stripe, button plate): "on": the ref of that part (listed before it), "outline": "@name" from outline_in_picture, which lands exactly where that picture shows it, or points with "side" front or back ([x, z]), left or right ([y, z]), top or bottom ([x, y]); "raise": how far it stands out in mm.
 - surface_pattern, for one detail repeated over another part's surface (scales, studs, bricks, tiles, rivets, spikes, seeds, petals, leaves, feathers, knurling, fur tufts), and inside a part's own "cut" for dimples, holes and grooves: every copy sits on the skin, faces out of it, curves with it and shrinks where the body narrows. "on": ref of that part (left out inside "cut" and "add": the part itself). "detail": a part, or a list of them each with its colour, written about [0, 0, 0] with x across, y up the surface and z out of it; its numbers may use "across" and "along", the room of each copy in mm, so {"shape": "box", "size": ["across-1", "along-1", 3], "at": [0, 0, 1.5]} makes tight bricks. One layout: rows round the body's axis ("axis" z, "at" a point it passes through, or "spine": points through the middle of a bent body) with "rows" and "columns" (they shrink with the body) or "spacing" [across, along] (all one size), "span" [from, to] along the axis, "stagger": true to shift every other row by half (interlocking diamonds reach 0.5*across and 1*along from their middle); a grid as seen from one "side", inside an "outline" if given; "scatter": how many, spread evenly at random; "path" [[x,y,z], ...] with "count" or "spacing"; or "points". Rows may change on the way up: "row_size" [0.5, 1, 1.4], "row_tilt" [20, 50, 80] (degrees leaned up the surface, for leaves, petals and feathers), "colors" ["#b5842a", "#34502b"] in bands; "vary" 0 to 1 for natural unevenness; "bend": false keeps copies flat. The result says how many there are and their room.
+- belt, for a drive belt, chain or track: "around": the refs of two or more round parts listed before it (sprockets, pulleys, gears, rollers) on parallel axles; "thickness", "width". It wraps round them and drives them together. gear: module, teeth, thickness, bore_diameter; two mesh when they have the same module and their axes are module*(teeth1+teeth2)/2 apart.
 - "material": "glass" (clear, its colour is its tint) or "glass_tinted" (dark, as in car windows) is see-through; so are bottles, lamps, lenses and screens made of it.
 - An outline saved by outline_in_picture or trace_image is "@name", or {"trace": "name", "scale": 1, "move": [a, b], "grow": -2} moved, scaled or grown.
 - "cut": [parts] takes shapes away, "add": [parts] joins them on, "keep": [parts] keeps only what lies inside them; each entry is written like a part, in the same coordinates. "round": 2 or {"size": 2, "which": "top"} and "bevel" work on the finished part's edges.
@@ -45,6 +47,9 @@ export const JOINT_GUIDE = `Each joint is an object: "part" (what moves: a ref, 
 - fixed_to: only for a part that belongs to another than the main body (a lamp on a moving arm), or to hold a stand to the "ground". What touches only a moving part goes with it without being told.
 - What drives it: "rpm" (turning) or "mm_s" (sliding), negative the other way, runs it all the time; with "swing": true it goes back and forth over its "range" [from, to] (degrees or mm from where it is drawn); with "to": 40 it goes there and stays; with "keys": ["q", "a"] the user moves it by holding those keys. No drive leaves it free. Its strength is worked out from the weight it moves; give "torque" (N·m) or "force" (N) only to set a real one.
 - Wheels: "toward": "-y" (the way the vehicle goes, usually its front) with "rpm" on the driven ones: this rolls them the right way whichever way their axles point, and lets the arrow keys drive. "steer": 30 on the ones that steer, degrees each way. Speed in mm/s = rpm × π × diameter / 60, so 500 rpm on a 650 mm wheel is 17 m/s; start with 1 to 5 of its own lengths a second.
+- "motor": {"torque": 10, "rpm": 4000} instead of "rpm": a real motor or engine. Put it on what its shaft turns (the pinion or sprocket, or the wheel itself for a motor in the hub), which turns_on the motor's body. "torque" is the most it pulls with in N·m, "rpm" its speed with nothing to move, "watts" its power if that is limited (an engine, or an electric motor with a controller). Its speed then depends on the load, the weight and the gearing, as in the real thing, it stalls when it is too weak, and the arrow keys are its throttle when it drives wheels.
+- Links are entries of their own, and say how one shaft drives another; each part named must itself turn on something, or be fixed_to something that does. Speeds come from the teeth or sizes, directions from where the parts sit:
+  {"gears": ["pinion", "axle_gear"]} meshing gears, any number in a row, also bevel gears, ring gears and plain discs; {"chain": ["sprocket", "axle_sprocket"]} or {"belt": [...]} (a part of shape belt does this by itself); {"differential": "ring_gear", "to": ["rear_wheels"]} shares one shaft between a left and a right wheel (one ref with two copies, or two refs) so the outer one can go faster round a bend; {"rack": ["pinion", "rack"]} where the rack slides_on something; {"screw": ["leadscrew", "nut"], "lead": 5} mm for each turn. "ratio": 9 gives a gearbox or worm drive whose teeth are not drawn: 9 turns of the first for 1 of the second.
 - "follows": "minute_hand", "ratio": -0.0833 turns with an earlier joint as if geared. "range" also limits a free joint. "loose": true with "part" leaves it unattached (a load, a ball). "repeat": 6 makes six joints with i = 0 to 5 for a repeated part whose copies need their own "at" or "axis".`;
 
 export const MODEL_DESCRIPTION = `Builds a whole model in one call from named sizes and a list of parts, each its own body with its colour. The best way to make anything with more than two or three parts, and anything copied from a picture: write every part you can see, with the sizes named, so later corrections are one number. Calling it again with the same model name and only the vars, parts (by ref) or remove that differ rebuilds just those and keeps the rest (send a part with only the settings that change; null drops one). Returns each part's ids and box, parts that failed (the rest are still made), cuts that miss, and bodies left floating.
@@ -55,7 +60,7 @@ ${PART_GUIDE}
 ${JOINT_GUIDE}
 
 Example: {"model": "stool", "vars": {"H": 450, "R": 160, "t": 30, "splay": 40}, "parts": [{"ref": "seat", "shape": "revolve", "profile": [["R-8", 0], ["R", 8], ["R", "t-8"], ["R-10", "t"], [0, "t-6"]], "at": [0, 0, "H-t"], "color": "#b07a45"}, {"ref": "legs", "shape": "cone", "bottom_diameter": 22, "top_diameter": 32, "from": ["(R-40+splay)*cos(i*90+45)", "(R-40+splay)*sin(i*90+45)", 0], "to": ["(R-40)*cos(i*90+45)", "(R-40)*sin(i*90+45)", "H-t+2"], "repeat": 4, "name": "Leg {i+1}", "color": "#8a5a30"}, {"ref": "ring", "shape": "torus", "major_diameter": "2*(R-40+splay*0.6)", "minor_diameter": 10, "at": [0, 0, "H*0.4"], "color": "#888888"}]}
-Example of a car's joints: "joints": [{"part": "front_wheel", "turns_on": "body", "steer": 30}, {"part": "rear_wheel", "turns_on": "body", "rpm": 300, "toward": "-y"}]`;
+Example of a kart's joints, its motor driving a solid rear axle through gears: "joints": [{"part": "axle", "turns_on": "frame", "toward": "-y"}, {"part": ["rear_wheels", "axle_gear"], "fixed_to": "axle"}, {"part": "front_wheels", "turns_on": "frame", "steer": 28}, {"part": "pinion", "turns_on": "motor", "motor": {"torque": 20, "rpm": 4000}}, {"gears": ["pinion", "axle_gear"]}]`;
 
 /** The numbers given as text in a list, put right: a whole model or its parts may arrive as JSON text. */
 function asParts(v: unknown): PartSpec[] | undefined {
@@ -97,7 +102,7 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const data = {
     model: name, id: ids[0], size_mm: hi.map((v, k) => r(v - lo[k], 1)), from: lo.map((v) => r(v, 1)), to: hi.map((v) => r(v, 1)),
     bodies: ids.length, parts: was && parts.length > 30 ? parts.filter((p) => 'rebuilt' in p) : parts,
-    ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), try_it: 'Run test_motion to see that it really moves.' } : {}),
+    ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), ...(rep.links.length ? { drives: rep.links.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), try_it: 'Run test_motion to see that it really moves.' } : {}),
     ...(rep.notes.length ? { laid_out: rep.notes } : {}), ...(rep.errors.length ? { failed: rep.errors } : {}), ...(warnings.length ? { warnings } : {}),
   };
   const moving = rep.joints.filter((j) => j.kind !== 'fixed').length;
@@ -124,8 +129,8 @@ export function describeModels(doc: Doc): string {
   });
   const outlines = kept.length ? `\nOutlines kept for build_model: ${kept.join(', ')}` : '';
   const list = Object.entries(doc.models ?? {}).filter(([, m]) => Object.values(m.made).some((x) => x.ids.some((id) => doc.nodes[id])));
-  const loose = (doc.joints ?? []).filter((j) => !j.from);
-  const moves = loose.length ? `\nJoints: ${saidJoints(doc, loose).join('; ')}` : '';
+  const loose = (doc.joints ?? []).filter((j) => !j.from), links = (doc.links ?? []).filter((l) => !l.from);
+  const moves = (loose.length ? `\nJoints: ${saidJoints(doc, loose).join('; ')}` : '') + (links.length ? `\nDrives: ${links.map((l) => `${sayLink(doc, l)} (${l.id})`).join('; ')}` : '');
   if (!list.length) return moves + outlines;
   const short = (m: ModelProgram) => ({ vars: m.vars, ...(m.joints ? { joints: m.joints } : {}), parts: m.parts.map((p) => ({ ref: p.ref, ids: (m.made[p.ref as string]?.ids ?? []).slice(0, 4), ...(JSON.stringify(p).length < 260 ? { spec: Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'ref')) } : { shape: p.shape ?? 'group' }) })) });
   const text = JSON.stringify(Object.fromEntries(list.map(([k, m]) => [k, short(m)])));

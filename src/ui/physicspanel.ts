@@ -1,6 +1,7 @@
 import type { App } from '../app';
 import type { Joint, JointSpec, PhysicsBodySetting } from '../core/types';
 import { sayJoint } from '../core/joints';
+import { sayLink } from '../core/links';
 import { getMaterial, SOFT_E } from '../core/materials';
 import { componentOf } from '../core/components';
 import { topLevelOf } from '../core/doc';
@@ -33,7 +34,9 @@ export function createPhysicsPanel(app: App) {
   let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; belt?: { index: number; el: HTMLElement } } | null = null;
   let behind: HTMLElement | null = null;
   /** What each joint is doing, filled in as the physics runs. */
-  let liveJoints: { id: string; turn: boolean; driven: boolean; el: HTMLElement }[] = [];
+  let liveJoints: { id: string; turn: boolean; driven: boolean; el: HTMLElement; motor?: { most: number; el: HTMLElement } }[] = [];
+  /** The "connect two turning parts" form being filled in. */
+  let linking: { how: 'gears' | 'chain' | 'belt'; from: string; to: string } | null = null;
   /** The "make it move" form being filled in, for one part. */
   let making: { id: string; how: 'turns_on' | 'slides_on' | 'fixed_to'; on: string; axis: string; at: string } | null = null;
   let lastTick = 0;
@@ -137,7 +140,11 @@ export function createPhysicsPanel(app: App) {
     const ids = group.map((x) => x.id);
     const name = group.length > 1 ? `${j.name.replace(/ \d+$/, '')} (${group.length})` : j.name;
     const now = h('span', { class: 'rn-speed' }, '–');
-    liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, el: now });
+    const pull = h('span', {}, '–');
+    liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, el: now, ...(d?.motor ? { motor: { most: d.motor.torque, el: pull } } : {}) });
+    // turned by another part, through gears, a chain or a belt
+    const pm = app.physics.model, at = pm?.joints.find((x) => x.id === j.id)?.a;
+    const geared = !d && at !== undefined && !!pm!.links.some((l) => l.terms.some((t) => t.body === at));
     const unit = turn ? 'rpm' : 'mm/s', place = turn ? '°' : 'mm';
     const span: [number, number] = turn ? [-45, 45] : [0, 50];
     const mode = h('select', {
@@ -145,13 +152,18 @@ export function createPhysicsPanel(app: App) {
       onchange: () => app.setJoints(ids, `Change what drives ${j.name}`, (x) => {
         const m = mode.value;
         if (m === 'free') { delete x.drive; return; }
+        if (m === 'motor') {
+          // strong enough to start with for its size, to be set to the real one's figures
+          x.drive = { mode: 'run', speed: x.drive?.speed ?? 300 * (x.way ?? 1), ...(x.way ? { rolls: true } : {}), motor: { torque: x.drive?.force ? Number(x.drive.force.toPrecision(2)) : startTorque(x) } };
+          return;
+        }
         const keys = m === 'keys' ? x.drive?.keys ?? freeKeys() : undefined;
-        x.drive = { speed: x.drive?.speed ?? (turn ? 30 : 50), ...(x.drive?.force ? { force: x.drive.force } : {}), mode: m as 'run', ...(m === 'run' && x.drive?.rolls ? { rolls: true } : {}), ...(keys ? { keys } : {}), ...(m === 'to' ? { to: x.drive?.to ?? x.range?.[1] ?? span[1] } : {}) };
+        x.drive = { speed: x.drive?.speed ?? (turn ? 30 : 50) * (x.way ?? 1), ...(x.drive?.force ? { force: x.drive.force } : {}), mode: m as 'run', ...(m === 'run' && (x.way || x.drive?.rolls) ? { rolls: true } : {}), ...(keys ? { keys } : {}), ...(m === 'to' ? { to: x.drive?.to ?? x.range?.[1] ?? span[1] } : {}) };
         if (m === 'swing') x.range ??= [...span];
       }),
     },
-    ([['free', 'Nothing: it moves freely'], ['run', d?.rolls ? 'All the time, or the arrow keys' : 'Runs all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as const)
-      .map(([v, label]) => h('option', { value: v, selected: (d?.mode ?? 'free') === v }, label)));
+    ([['free', geared ? 'What it is connected to' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
+      .map(([v, label]) => h('option', { value: v, selected: (d?.motor ? 'motor' : d?.mode ?? 'free') === v }, label)));
     const ranged = d?.mode === 'swing' || !!j.range;
     const range = j.range ?? span;
     return h('article', { class: 'rn-card ph-joint', 'aria-current': String(group.some((x) => x.parts.some((p) => app.store.selection.includes(p)))) },
@@ -160,11 +172,15 @@ export function createPhysicsPanel(app: App) {
       h('p', { class: 'rn-kind' }, `${sayJoint(doc, j).replace(/^./, (c) => c.toUpperCase())}.`),
       h('div', { class: 'field' }, h('label', { for: `ph-drive-${i}` }, 'Driven by'), mode),
       d ? h('div', { class: 'ph-pair' },
-        numberField(`ph-jspeed-${i}`, `Speed (${unit})`, Number(Math.abs(d.speed).toFixed(2)), turn ? 10 : 5, 100000, (v) => {
+        numberField(`ph-jspeed-${i}`, d.motor ? 'Top speed (rpm)' : `Speed (${unit})`, Number(Math.abs(d.speed).toFixed(2)), turn ? 10 : 5, 100000, (v) => {
           if (v) app.setJoints(ids, `Change the speed of ${j.name}`, (x) => { if (x.drive) x.drive.speed = Math.sign(x.drive.speed || 1) * v; });
         }),
         d.mode === 'to' ? numberField(`ph-jto-${i}`, `Goes to (${place})`, d.to ?? 0, turn ? 5 : 1, 100000, (v) => app.setJoints(ids, `Change where ${j.name} goes`, (x) => { if (x.drive) x.drive.to = v; }))
           : h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Direction'), h('button', { class: 'btn small', type: 'button', onclick: () => app.setJoints(ids, `Turn ${j.name} the other way`, (x) => { if (x.drive) x.drive.speed *= -1; }) }, 'Reverse'))) : null,
+      d?.motor ? h('div', { class: 'ph-pair' },
+        numberField(`ph-jtorque-${i}`, 'Pull (N·m)', d.motor.torque, 1, 1e6, (v) => app.setJoints(ids, `Change the pull of ${j.name}`, (x) => { if (x.drive?.motor && v) x.drive.motor.torque = Math.abs(v); })),
+        numberField(`ph-jpower-${i}`, 'Power (W, 0 no limit)', d.motor.power ?? 0, 100, 1e8, (v) => app.setJoints(ids, `Change the power of ${j.name}`, (x) => { if (x.drive?.motor) { if (v) x.drive.motor.power = Math.abs(v); else delete x.drive.motor.power; } }))) : null,
+      d?.motor ? h('p', { class: 'rn-kind ph-pull' }, 'Pulling with ', pull, ` of ${Number(d.motor.torque.toPrecision(3)).toLocaleString('en')} N·m. It slows under load and stalls when that is not enough.`) : null,
       ranged ? h('div', { class: 'ph-pair' },
         ([0, 1] as const).map((k) => numberField(`ph-jrange-${i}-${k}`, `${k ? 'To' : 'From'} (${place})`, range[k], turn ? 5 : 1, turn ? 175 : 100000, (v) => app.setJoints(ids, `Change how far ${j.name} goes`, (x) => {
           const r = [...(x.range ?? range)] as [number, number];
@@ -176,6 +192,60 @@ export function createPhysicsPanel(app: App) {
         ranged ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.setJoints(ids, `Let ${j.name} go all the way`, (x) => { delete x.range; if (x.drive?.mode === 'swing') x.drive.mode = 'run'; }) }, 'No limits')
           : h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.setJoints(ids, `Limit ${j.name}`, (x) => { x.range = [...span]; }) }, 'Limit how far'),
         h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.removeJoints(ids) }, 'Remove')));
+  }
+
+  /** A motor's pull to begin with, N·m: what turns this part's machine about as hard as its weight on that radius. */
+  function startTorque(j: Joint): number {
+    const m = app.physics.model, at = m?.joints.find((x) => x.id === j.id);
+    const all = m && at ? m.machines.find((g) => g.includes(at.a)) ?? [at.a] : [];
+    const kg = all.reduce((s, i) => s + (m!.bodies[i].fixed ? 0 : m!.bodies[i].mass.mass), 0);
+    const b = app.viewport.sceneBounds([j.parts[0]]);
+    const r = Math.max(b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z) / 2000;
+    return Number(Math.max(0.001, 0.3 * 9.81 * (kg || 1) * r).toPrecision(2));
+  }
+
+  /** Gears, chains and the rest: what drives what, and how much faster or slower. */
+  function linkCards(): HTMLElement[] {
+    const doc = app.store.doc, links = doc.links ?? [];
+    return links.map((l, i) => {
+      const say = sayLink(doc, l), turns = l.kind !== 'rack' && l.kind !== 'screw';
+      return h('article', { class: 'rn-card ph-joint', 'aria-current': String(l.parts.some((p) => app.store.selection.includes(p))) },
+        h('button', { class: 'rn-name ph-link', type: 'button', title: 'Select both', onclick: () => app.store.select(l.parts.filter((p) => doc.nodes[p])) }, say),
+        l.kind === 'differential' ? null : numberField(`ph-ratio-${i}`, turns ? 'Turns of the first for one of the second' : 'Travel for each turn (mm)',
+          Number((turns ? 1 / Math.abs(l.ratio) : Math.abs(l.ratio)).toFixed(3)), turns ? 0.5 : 1, 10000, (v) => { if (v) app.setLinkRatio(l.id, turns ? 1 / Math.abs(v) : Math.abs(v)); }),
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn small ghost', type: 'button', onclick: () => app.removeJoints([l.id]) }, 'Remove')));
+    });
+  }
+
+  /** Connects two parts that turn, so one drives the other. */
+  function linkForm(groups: Joint[][]): HTMLElement | null {
+    const doc = app.store.doc;
+    const turning = groups.filter((g) => g[0].kind === 'turn').map((g): [string, string] => [g[0].parts[0], g.length > 1 ? `${g[0].name.replace(/ \d+$/, '')} (first)` : g[0].name]);
+    if (turning.length < 2) return null;
+    if (linking && ![linking.from, linking.to].every((id) => turning.some(([t]) => t === id))) linking = null;
+    if (!linking) {
+      return h('button', { class: 'btn small', type: 'button', onclick: () => {
+        const motor = groups.find((g) => g[0].drive?.motor)?.[0].parts[0] ?? turning[0][0];
+        const sel = app.store.selection.map((id) => topLevelOf(doc, id));
+        const to = turning.find(([id]) => id !== motor && sel.includes(id)) ?? turning.find(([id]) => id !== motor)!;
+        linking = { how: 'gears', from: motor, to: to[0] };
+        render();
+      } }, 'Connect two turning parts');
+    }
+    const m = linking;
+    const pick = (key: 'how' | 'from' | 'to', label: string, options: [string, string][]) => {
+      const sel = h('select', { id: `ph-link-${key}`, onchange: () => { (m as Record<string, string>)[key] = sel.value; } },
+        options.map(([v, text]) => h('option', { value: v, selected: m[key] === v }, text)));
+      return h('div', { class: 'field' }, h('label', { for: `ph-link-${key}` }, label), sel);
+    };
+    return h('div', { class: 'ph-make' },
+      pick('from', 'What drives', turning),
+      pick('how', 'Through', [['gears', 'gears: they turn opposite ways'], ['chain', 'a chain: the same way'], ['belt', 'a belt: the same way']]),
+      pick('to', 'What it drives', turning),
+      h('p', { class: 'muted small' }, 'The ratio comes from their teeth, or their sizes. You can change it after.'),
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn small primary', type: 'button', onclick: () => { const spec = { [m.how]: [m.from, m.to] } as JointSpec; linking = null; app.addJoint(spec); render(); } }, 'Connect them'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { linking = null; render(); } }, 'Cancel')));
   }
 
   /** Makes the selected part turn or slide on another. */
@@ -294,7 +364,8 @@ export function createPhysicsPanel(app: App) {
       if (sel.length === 1) parts.push(partCard(sel[0]));
       else parts.push(h('p', { class: 'muted small' }, 'Click a part to see its speed, make it turn or slide on another, and set how it starts: spinning, launched, loose or held in place.'));
     }
-    if (groups.length) parts.push(h('h3', { class: 'rn-sub' }, 'Moving parts'), ...groups.map(jointCard), h('h3', { class: 'rn-sub' }, 'The world'), ...world);
+    if (groups.length) parts.push(h('h3', { class: 'rn-sub' }, 'Moving parts'), ...groups.map(jointCard),
+      ...((doc.links ?? []).length ? [h('h3', { class: 'rn-sub' }, 'What drives what')] : []), ...linkCards(), linkForm(groups), h('h3', { class: 'rn-sub' }, 'The world'), ...world);
     const notes = p.model?.notes ?? [];
     if (notes.length) {
       parts.push(h('h3', { class: 'rn-sub' }, 'Check these'),
@@ -320,6 +391,7 @@ export function createPhysicsPanel(app: App) {
     if (w) for (const j of liveJoints) {
       const r = w.jointReadout(j.id);
       if (!r) continue;
+      if (j.motor) j.motor.el.textContent = `${Number(Math.abs(r.pull ?? 0).toPrecision(2)).toLocaleString('en')} N·m`;
       j.el.textContent = j.driven ? (j.turn ? `${Math.round(Math.abs(r.speed)).toLocaleString('en')} rpm` : speedText(Math.abs(r.speed))) : `${Math.round(r.place)}${j.turn ? '°' : ' mm'}`;
     }
     if (live && w) {

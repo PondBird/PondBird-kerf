@@ -22,7 +22,7 @@ import type { Doc, DocNode, PhysicsBodySetting, PhysicsSettings, Vec3 } from '..
 import type { GeometryEngine } from '../core/kernel';
 import { getMaterial, SOFT_E, surfaceOf } from '../core/materials';
 import { componentOf, CONVEYOR_TOP } from '../core/components';
-import { worldMatrix } from '../core/doc';
+import { topLevelOf, worldMatrix } from '../core/doc';
 import { analyzeMechanism, dcModel, solveMechanism, stepperTorque, withoutRotors, TOUCH, type DcModel, type Mechanism } from '../core/mechanism';
 import { pinPairs } from '../core/linkage';
 import { rigidSets } from '../core/joints';
@@ -109,8 +109,11 @@ export interface PhysDrive {
   speed: number;
   to: number;
   force: number;
+  /** Moves the machine it is on along the ground: the arrow keys work it. */
   rolls: boolean;
   keys?: [string, string];
+  /** A motor with only so much pull: N·m at most, and W where its power is limited. `speed` is what it reaches with no load. */
+  motor?: { torque: number; power?: number };
 }
 
 export interface PhysJoint {
@@ -129,6 +132,8 @@ export interface PhysJoint {
   drive?: PhysDrive;
   /** Turns about the upright through it too, this far each way (rad), as the front wheels of a car. */
   steer?: number;
+  /** A wheel on the ground: which way it turns about its axis when its machine goes forward. */
+  way?: 1 | -1;
 }
 
 export interface PhysMotor {
@@ -147,6 +152,8 @@ export interface PhysMotor {
   stepper?: { omega: number; torque: number };
   /** Servos: angle to head for from the start (rad), whether it sweeps 0 to 180°, and its torque (N·m). */
   servo?: { target: number; sweep: boolean; torque: number; omega: number };
+  /** It drives wheels on the ground: which way it turns to go forward. */
+  way?: 1 | -1;
 }
 
 export interface PhysGear {
@@ -163,6 +170,31 @@ export interface PhysGear {
   supportA: number;
   supportB: number;
 }
+
+/** One of the shafts (or slides) a link ties together. */
+export interface PhysTerm {
+  body: number;
+  /** What it turns or slides in, or -1. */
+  support: number;
+  axis: V3;
+  at: V3;
+  /** Its share: the link keeps the sum of every share × speed at 0, each speed being about (or along) its axis against its support. */
+  c: number;
+  slides?: boolean;
+}
+
+/** Gears, a chain or belt, a differential, a rack or a screw: speeds that have to add up to nothing. */
+export interface PhysLink {
+  id?: string;
+  name?: string;
+  terms: PhysTerm[];
+}
+
+/** A gear pair as a link. */
+export const gearLink = (g: PhysGear): PhysLink => ({ terms: [
+  { body: g.a, support: g.supportA, axis: g.axisA, at: g.atA, c: -g.ratio },
+  { body: g.b, support: g.supportB, axis: g.axisB, at: g.atB, c: 1 },
+] });
 
 /** A straight run of a belt that things ride on: a box just proud of it, moving along `dir` as the belt goes forward. */
 export interface PhysBeltRun {
@@ -194,6 +226,8 @@ export interface PhysicsModel {
   joints: PhysJoint[];
   motors: PhysMotor[];
   gears: PhysGear[];
+  /** The design's own links between shafts. */
+  links: PhysLink[];
   belts: PhysBelt[];
   /** Bodies that joints make one machine: what already touches or overlaps in it does not push itself apart. */
   machines: number[][];
@@ -315,7 +349,11 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const u = uf.add();
       groupUnit.set(g.index, u);
       unitGroup.set(u, g.index);
-      for (const b of bodies) unitOf.set(b, u);
+      // what joints say is on the shaft comes before what only touches it, such as its bearings
+      const own = [...new Set(bodies.map((b) => sets.of.get(b)).filter((s) => s !== undefined))];
+      const geared = g.gears.map((x) => sets.of.get(x.body));
+      const main = own.find((s) => sets.moving.has(s) && geared.includes(s)) ?? own.find((s) => sets.moving.has(s)) ?? own.find((s) => !sets.ground.has(s) && !mech.drivers.some((d) => sets.of.get(d.id) === s));
+      for (const b of bodies) { const s = sets.of.get(b); if (s === undefined || s === main) unitOf.set(b, u); }
     }
     for (const id of present) if (!unitOf.has(id)) unitOf.set(id, uf.add());
     const isGroup = (u: number) => unitGroup.has(u);
@@ -352,7 +390,8 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
         ...(j.joint.range ? { limits: [j.joint.range[0] * unit, j.joint.range[1] * unit] as [number, number] } : {}),
         ...(j.joint.steer ? { steer: (j.joint.steer * Math.PI) / 180 } : {}),
         // the force is in N·m or N; 0 until it is worked out from the machine's weight
-        ...(d ? { drive: { mode: d.mode, speed: d.speed * (turn ? RPM : 1), to: (d.to ?? 0) * unit, force: (d.force ?? 0) * (turn ? 1e6 : 1e3), rolls: !!d.rolls, keys: d.keys } } : {}),
+        ...(j.joint.way || d?.rolls ? { way: j.joint.way ?? (Math.sign(d!.speed) as 1 | -1) } : {}),
+        ...(d ? { drive: { mode: d.mode, speed: d.speed * (turn ? RPM : 1), to: (d.to ?? 0) * unit, force: (d.motor?.torque ?? d.force ?? 0) * (turn ? 1e6 : 1e3), rolls: !!d.rolls, keys: d.keys, ...(d.motor ? { motor: d.motor } : {}) } } : {}),
       });
       hinged.add(pairKey(ua, ub));
     }
@@ -432,7 +471,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     // a belt is held by what holds its rollers (a motor's case, a frame), or stays where it is drawn
     const beltFixed = new Set<string>();
     for (const id of present) {
-      if (!isBeltPart(id)) continue;
+      if (!isBeltPart(id) || sets.of.has(id)) continue;
       const bu = unitOf.get(id)!;
       const drive = mech.belts.find((b) => b.id === id);
       let held = -1;
@@ -631,6 +670,9 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     // ---------------------------------------------------------------- motors
     const motors: PhysMotor[] = [];
     let maxOmega = 0;
+    /** How fast each motor may turn something. */
+    const fast = new Map<PhysMotor, number>();
+    const upTo = (m: PhysMotor, w: number) => fast.set(m, Math.max(fast.get(m) ?? 0, w));
     for (const d of mech.drivers) {
       const mj = motorJoint.get(d.id);
       const rotor = bodyOfGroup(d.group);
@@ -644,16 +686,16 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const spec = d.spec;
       if (spec.kind === 'dc') {
         m.dc = dcModel(spec);
-        maxOmega = Math.max(maxOmega, spec.rpm * RPM * Math.abs(volts) / spec.volts);
+        upTo(m, spec.rpm * RPM * Math.abs(volts) / spec.volts);
       } else if (spec.kind === 'fan') {
         // a fan's speed follows the supply: a stiff motor with the fan's rated speed and current
         const w0 = spec.rpm * RPM;
         m.dc = { R: spec.volts / (spec.amps * 4), ke: (spec.volts * 0.75) / w0, kt: (spec.volts * 0.75) / w0, friction: 0 };
-        maxOmega = Math.max(maxOmega, w0);
+        upTo(m, w0);
       } else if (spec.kind === 'stepper') {
         const rpm = powered ? drive.rpm ?? 60 : 0;
         m.stepper = { omega: rpm * RPM, torque: stepperTorque(spec, Math.abs(rpm), st?.volts ?? 0) };
-        maxOmega = Math.max(maxOmega, Math.abs(rpm) * RPM);
+        upTo(m, Math.abs(rpm) * RPM);
       } else if (spec.kind === 'servo') {
         const target = ((drive.angle ?? 90) - 90) * (Math.PI / 180);
         m.servo = { target, sweep: !!drive.sweep, torque: powered ? spec.stallTorque : 0, omega: spec.rpm * RPM };
@@ -682,6 +724,28 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       gears.push({ a: lead.a, b: mine.a, ratio: f.ratio, axisA: lead.axis, axisB: mine.axis, atA: lead.at, atB: mine.at, supportA: lead.b, supportB: mine.b });
     }
 
+    // ---------------------------------------------------------------- the design's links: gears, chains, differentials, racks, screws
+    const links: PhysLink[] = [];
+    const bodyWith = (id: string) => rootIndex.get(uf.find(unitOf.get(topLevelOf(doc, id)) ?? -1)) ?? (unitOf.has(topLevelOf(doc, id)) ? rootIndex.get(unitOf.get(topLevelOf(doc, id))!) : undefined);
+    for (const l of doc.links ?? []) {
+      const on = l.parts.map((p): Omit<PhysTerm, 'c'> | null => {
+        const body = bodyWith(p);
+        if (body === undefined) return null;
+        const j = joints.find((x) => x.a === body && x.id && (x.kind === 'hinge' || x.kind === 'slide'));
+        if (j) return { body, support: j.b, axis: j.axis, at: j.at, ...(j.kind === 'slide' ? { slides: true } : {}) };
+        const g = mech.groups.find((x) => x.bodies.includes(topLevelOf(doc, p)));
+        return g ? { body, support: supportOf(body), axis: v3(g.axis.dir), at: v3(g.axis.origin) } : null;
+      });
+      if (on.some((t) => !t) || new Set(on.map((t) => t!.body)).size < on.length) continue;
+      const r = l.kind === 'rack' || l.kind === 'screw' ? l.ratio / (2 * Math.PI) : l.ratio;
+      const c = l.kind === 'differential' ? [-2 * r, 1, 1] : [-r, 1];
+      links.push({ id: l.id, name: l.name, terms: on.map((t, i) => ({ ...t!, c: c[i] })) });
+    }
+    // gears whose shapes are in mesh as well are linked once
+    const told = links.length;
+    const tied = (a: number, b: number) => told > 0 && trainSpeeds(links, a, [0, 0, 1]).has(b);
+    for (let i = gears.length - 1; i >= 0; i--) if (tied(gears[i].a, gears[i].b)) gears.splice(i, 1);
+
     // ---------------------------------------------------------------- belts
     // the rollers a belt goes round turn together, like gears in mesh but the same way round;
     // what sits on it rides along at the speed of the roller that drives it
@@ -694,7 +758,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const axisOf = (g: number) => v3(mech.groups[g].axis.dir);
       for (const p of on.slice(1)) {
         const a = bodyOfGroup(on[0].group)!, c = bodyOfGroup(p.group)!;
-        if (a === c) continue;
+        if (a === c || tied(a, c)) continue;
         const sa = Math.sign(mech.groups[on[0].group].axis.dir.dot(b.axis)), sb = Math.sign(mech.groups[p.group].axis.dir.dot(b.axis));
         gears.push({
           a, b: c, ratio: (on[0].radius / p.radius) * sa * sb, axisA: axisOf(on[0].group), axisB: axisOf(p.group),
@@ -738,12 +802,16 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const t = g && mech.trains[g.train];
       if (!t) continue;
       const w = m.dc ? Math.abs(m.volts) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
-      for (const gi of t.groups) maxOmega = Math.max(maxOmega, w * Math.abs(mech.groups[gi].ratio / (g.ratio || 1)));
+      for (const gi of t.groups) upTo(m, w * Math.abs(mech.groups[gi].ratio / (g.ratio || 1)));
     }
     for (const b of bodies) if (b.spin) maxOmega = Math.max(maxOmega, Math.abs(b.spin.omega));
-    // round parts are smooth discs, so these need no finer steps than this
-    const machines = finishJoints(bodies, joints, physicsSettings(doc).gravity);
-    for (const j of joints) if (j.kind === 'hinge' && j.drive) maxOmega = Math.max(maxOmega, Math.min(40, Math.abs(j.drive.speed)) / (bodies[j.a].round ? 4 : 1));
+    // round parts are smooth discs, and teeth in mesh do not touch in the engine, so what drives along needs no finer steps than this
+    const machines = finishJoints(bodies, joints, physicsSettings(doc).gravity, motors, [...links, ...gears.map(gearLink)]);
+    for (const [m, w] of fast) maxOmega = Math.max(maxOmega, m.way ? Math.max(Math.min(40, w) / 4, w * WHIRL) : w);
+    for (const j of joints) if (j.kind === 'hinge' && j.drive) maxOmega = Math.max(maxOmega, Math.min(40, Math.abs(j.drive.speed)) / (bodies[j.a].round || j.drive.motor ? 4 : 1));
+    // the engine turns nothing by more than an eighth of a turn a step
+    const every = [...links, ...gears.map(gearLink)];
+    for (const j of joints) if (j.drive?.motor) for (const s of trainSpeeds(every, j.a, j.axis).values()) maxOmega = Math.max(maxOmega, Math.abs(j.drive.speed * s.speed) * WHIRL);
     for (const m of motors) {
       const told = sets.of.size && !bodies[m.housing].bodies.some((id) => sets.of.has(id)) && bodies[m.housing].bodies.length === 1 && !bodies[m.housing].fixed;
       if (told && !joints.some((j) => j.kind !== 'weld' && (j.a === m.housing || j.b === m.housing) && j.a !== m.rotor && j.b !== m.rotor)) notes.push(`${m.name} is held by nothing, so it would turn itself instead of what is on its shaft. Fix it to the frame with a joint.`);
@@ -759,7 +827,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const tie = (a: number, b: number) => { if (a >= 0 && b >= 0) link[top(a)] = top(b); };
       for (const j of joints) tie(j.a, j.b);
       for (const m of motors) tie(m.rotor, m.housing);
-      for (const g of gears) { tie(g.a, g.b); tie(g.a, g.supportA); tie(g.b, g.supportB); }
+      for (const g of [...links, ...gears.map(gearLink)]) for (const t of g.terms) { tie(t.body, t.support); tie(t.body, g.terms[0].body); }
       for (const b of belts) for (const t of b.through) tie(b.body, t);
       const lowest = new Map<number, number>(), held = new Set<number>();
       bodies.forEach((b, i) => {
@@ -793,6 +861,13 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const J = Math.max(tau * 0.02 * 1e6, 1e-3 * body.mass.mass * 25);
       body.mass = { ...body.mass, inertia: addDisc(body.mass.inertia, m.axis, J) };
     }
+    for (const j of joints) {
+      const m = j.drive?.motor;
+      if (!m || bodies[j.a].fixed) continue;
+      // with nothing to turn it reaches its speed in a hundredth of a second or so, as motors do
+      const J = (SPIN_UP * m.torque * 1e6) / Math.max(Math.abs(j.drive!.speed), 1);
+      bodies[j.a].mass = { ...bodies[j.a].mass, inertia: addDisc(bodies[j.a].mass.inertia, j.axis, J) };
+    }
 
     // ---------------------------------------------------------------- floor and notes
     let lo = Infinity;
@@ -808,10 +883,10 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     for (const t of mech.trains) if (t.jammed) notes.push(t.jammed);
     for (const m of motors) if (m.volts === 0 && (m.kind === 'dc' || m.kind === 'fan')) notes.push(`${m.name} has no power. Wire it in Run.`);
 
-    const rolls = joints.find((j) => j.drive?.rolls || j.steer);
-    const goes = rolls ? machines.find((m) => m.includes(rolls.a)) : undefined;
+    const rolls = joints.find((j) => j.drive?.rolls || j.steer)?.a ?? motors.find((m) => m.way)?.rotor;
+    const goes = rolls !== undefined ? machines.find((m) => m.includes(rolls)) : undefined;
     const driven = goes ? mainOf(bodies, joints, goes) : null;
-    return { bodies, joints, motors, gears, belts, machines, driven, floor, size, maxOmega, gravity, notes };
+    return { bodies, joints, motors, gears, links, belts, machines, driven, floor, size, maxOmega, gravity, notes };
   } finally {
     for (const s of solids.values()) s.delete();
     for (const s of disposables) s.delete();
@@ -822,8 +897,37 @@ const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 /** What a machine is told by: its heaviest body that is not a wheel. */
 export function mainOf(bodies: PhysBody[], joints: PhysJoint[], machine: number[]): number {
-  const wheels = new Set(joints.filter((j) => j.kind === 'hinge' && (j.drive?.rolls || j.steer || bodies[j.a].round)).map((j) => j.a));
+  const wheels = new Set(joints.filter((j) => j.kind === 'hinge' && (j.way || j.steer || bodies[j.a].round)).map((j) => j.a));
   return [...machine].sort((a, b) => Number(wheels.has(a)) - Number(wheels.has(b)) || bodies[b].mass.mass - bodies[a].mass.mass)[0];
+}
+
+/** How much of a shaft's speed counts toward the size of a step (see PhysicsWorld's dt: 0.05 / maxOmega), so it turns by no more than 0.7 rad in one. */
+const WHIRL = 0.05 / 0.7;
+/** Seconds a motor with nothing on its shaft takes to get going: a few steps, so its pull is even. */
+const SPIN_UP = 0.012;
+
+/**
+ * How fast every body a train of links ties together turns, for one that turns
+ * at 1 about `axis`: told as what each does about its own axis. Two outputs of a
+ * differential count as turning together, as they do going straight.
+ */
+export function trainSpeeds(links: PhysLink[], body: number, axis: V3): Map<number, { axis: V3; speed: number }> {
+  const out = new Map<number, { axis: V3; speed: number }>([[body, { axis, speed: 1 }]]);
+  const about = (t: PhysTerm) => { const s = out.get(t.body); return s && s.speed * (t.slides ? 1 : Math.sign(dot3(s.axis, t.axis)) || 1); };
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const l of links) {
+      const known = l.terms.filter((t) => out.has(t.body));
+      if (!known.length || known.length === l.terms.length) continue;
+      // everything on the far side of the first (a differential's two wheels) goes at one speed
+      const [first, ...rest] = l.terms, share = rest.reduce((s, t) => s + t.c, 0);
+      const w = out.has(first.body) ? (-first.c * about(first)!) / share : about(known[0])!;
+      if (!out.has(first.body)) out.set(first.body, { axis: first.axis, speed: (-share * w) / first.c });
+      for (const t of rest) if (!out.has(t.body)) out.set(t.body, { axis: t.axis, speed: w });
+      grew = true;
+    }
+  }
+  return out;
 }
 
 /** How fast a machine gathers speed when nothing says how hard its wheels push, mm/s². */
@@ -834,11 +938,12 @@ const PICK_UP = 2500;
  * machine, which are round about their axle, and how hard a drive has to push
  * to move what it carries when the design does not say.
  */
-function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number): number[][] {
+function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number, motors: PhysMotor[], links: PhysLink[]): number[][] {
   // machines: what joints tie together
   const link = bodies.map((_, i) => i);
   const top = (i: number): number => (link[i] === i ? i : (link[i] = top(link[i])));
   for (const j of joints) if (!bodies[j.a].fixed && !bodies[j.b].fixed) link[top(j.a)] = top(j.b);
+  for (const l of links) for (const t of l.terms) if (!bodies[t.body].fixed && !bodies[l.terms[0].body].fixed) link[top(t.body)] = top(l.terms[0].body);
   const members = new Map<number, number[]>();
   bodies.forEach((_, i) => members.set(top(i), [...(members.get(top(i)) ?? []), i]));
   const g = Math.max(1000, gravity * 1000);
@@ -850,10 +955,37 @@ function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number):
   for (const j of joints) {
     if (j.kind !== 'hinge') continue;
     const b = bodies[j.a];
-    if (b.round || b.gears || b.soft || b.fixed) continue;
+    if (b.round || (b.gears && !j.id) || b.soft || b.fixed) continue;
     const discs = roundDiscs(b, j.at, j.axis);
     const own = members.get(top(j.a))!;
     if (discs && !bodies.some((o, i) => i !== j.a && i !== j.b && !own.includes(i) && inDiscs(o, j.at, j.axis, discs))) b.round = { at: j.at, axis: j.axis, discs };
+  }
+  // ---- what the motors drive along the ground
+  const trains = new Map<number, Map<number, { axis: V3; speed: number }>>();
+  const trainOf = (j: PhysJoint) => { if (!trains.has(j.a)) trains.set(j.a, trainSpeeds(links, j.a, j.axis)); return trains.get(j.a)!; };
+  const turnedBy = (j: PhysJoint) => {
+    const t = trainOf(j);
+    return joints.some((k) => k.kind === 'hinge' && k.drive?.motor && !k.drive.keys && t.has(k.a)) || motors.some((m) => (m.dc || m.stepper) && m.kind !== 'fan' && t.has(m.rotor));
+  };
+  // a wheel nobody gave a direction: one a motor turns, standing on the ground with its axle level, goes toward the front
+  for (const j of joints) {
+    if (j.kind !== 'hinge' || j.way || j.limits || bodies[j.b].fixed || bodies[j.a].fixed || !bodies[j.a].round || Math.abs(j.axis[2]) > 0.3 || !turnedBy(j)) continue;
+    const own = members.get(top(j.a))!;
+    if (own.some((i) => bodies[i].fixed)) continue;
+    const R = j.at[2] - lowest(bodies[j.a]), ground = Math.min(...own.map((i) => (bodies[i].pieces.length ? lowest(bodies[i]) : Infinity)));
+    if (lowest(bodies[j.a]) > ground + 0.1 * R) continue;
+    // rolling, a wheel goes along its axle × up: the front is at −y, or at −x for one that rolls that way
+    j.way = (Math.abs(j.axis[0]) >= Math.abs(j.axis[1]) ? Math.sign(j.axis[0]) : -Math.sign(j.axis[1])) as 1 | -1;
+  }
+  for (const j of joints) {
+    if (!j.way) continue;
+    const t = trainOf(j);
+    const forward = (body: number, axis: V3) => { const s = t.get(body)!; return (Math.sign(s.speed * j.way! * (dot3(s.axis, axis) || 1)) || 1) as 1 | -1; };
+    for (const k of joints) {
+      if (k.kind !== 'hinge' || !t.has(k.a) || !k.drive || k.drive.mode !== 'run' || k.drive.rolls) continue;
+      k.drive = { ...k.drive, rolls: true, speed: Math.abs(k.drive.speed) * forward(k.a, k.axis) * Math.sign(k.drive.speed) };
+    }
+    for (const m of motors) if (!m.way && (m.dc || m.stepper) && m.kind !== 'fan' && t.has(m.rotor)) m.way = forward(m.rotor, m.axis);
   }
   for (const j of joints) {
     const d = j.drive;
@@ -861,8 +993,10 @@ function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number):
     const all = members.get(top(j.a))!;
     if (d.rolls) {
       const mass = all.reduce((s, i) => s + bodies[i].mass.mass, 0);
-      const R = Math.max(1, j.at[2] - lowest(bodies[j.a]));
-      const wheels = joints.filter((k) => k.drive?.rolls && top(k.a) === top(j.a)).length;
+      // through gears, what it feels is the wheel's radius over the ratio
+      const wheel = j.way ? j : joints.find((k) => k.way && trainOf(k).has(j.a));
+      const R = Math.max(1, wheel ? wheel.at[2] - lowest(bodies[wheel.a]) : 1) / (wheel && wheel !== j ? Math.abs(trainOf(wheel).get(j.a)!.speed) || 1 : 1);
+      const wheels = joints.filter((k) => k.drive?.rolls && !k.drive.motor && top(k.a) === top(j.a)).length;
       d.force = Math.max((mass * PICK_UP * R) / Math.max(1, wheels), 100);
       continue;
     }

@@ -568,9 +568,12 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
 }
 
 /** Bodies that turn without a joint: gears, and what sits on a motor's shaft. */
-export function turnsAlready(doc: Doc, engine: GeometryEngine): Set<string> {
+export function turnsAlready(doc: Doc, engine: GeometryEngine, jointed: Set<string> = new Set()): Set<string> {
   const any = Object.values(doc.nodes).some((n) => (n.kind === 'part' && (n.shape === 'gear' || n.shape === 'belt')) || (n.parent === null && componentOf(doc, n.id)?.behaviour));
-  return new Set(any ? analyzeMechanism(doc, engine).groups.flatMap((g) => g.bodies) : []);
+  if (!any) return new Set();
+  const mech = analyzeMechanism(doc, engine);
+  // only what a motor turns: and where a joint says what turns there, what it does not name does not
+  return new Set(mech.groups.filter((g) => mech.trains[g.train]?.drivers.length && !g.bodies.some((b) => jointed.has(b))).flatMap((g) => g.bodies));
 }
 
 function hasRotorAncestor(doc: Doc, id: string, top: string): boolean {

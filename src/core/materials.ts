@@ -64,6 +64,19 @@ export function getMaterial(id: string | undefined): Material {
   return byId.get(id ?? '') ?? byId.get(DEFAULT_MATERIAL)!;
 }
 
+/** Everyday names for materials, for models that say "steel" or "wood". */
+const PLAIN: Record<string, string> = {
+  aluminum: 'aluminum_6061', aluminium: 'aluminum_6061', steel: 'steel_1018', iron: 'steel_1018', metal: 'steel_1018', stainless: 'stainless_304', stainless_steel: 'stainless_304',
+  brass: 'brass_c360', copper: 'copper_c110', titanium: 'titanium_ti64', nylon: 'nylon_pa12', acetal: 'acetal_pom', pom: 'acetal_pom', plastic: 'abs', acrylic: 'polycarbonate',
+  foam: 'eva_foam', wood: 'oak', tinted_glass: 'glass_tinted', tpu_95a: 'tpu',
+};
+
+/** The material a word means: its id, or an everyday name for it. Unknown words come back as they are. */
+export function materialNamed(word: string): string {
+  const w = word.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return byId.has(word) ? word : byId.has(w) ? w : PLAIN[w] ?? word;
+}
+
 export function isMaterialId(id: string): boolean {
   return byId.has(id);
 }

@@ -6,16 +6,17 @@
  * their sizes.
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
-import type { Doc, Joint, JointSpec, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
+import type { Doc, Joint, JointLink, JointSpec, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { SHAPE_TYPES } from './types';
-import { DEFAULT_MATERIAL, isMaterialId } from './materials';
+import { DEFAULT_MATERIAL, isMaterialId, materialNamed, MATERIALS } from './materials';
 import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams, uniqueName } from './doc';
 import { buildPart, kernel, offsetOutline, type GeometryEngine } from './kernel';
 import { evalWith } from './expr';
 import { profileOutline, type ProfileSpec } from './profile';
-import { roundEdges, type EdgeRule } from './build';
+import { buildBelt, pulleyOf, roundEdges, type EdgeRule } from './build';
 import { TriangleBVH } from './bvh';
 import { makeJoints } from './joints';
+import { isLink, letLinksDrive, linkWords, makeLinks, LINK_KINDS } from './links';
 import { turnsAlready } from './mechanism';
 import { MOST_PLACES, layOut, type Layout, type Spot } from './surface';
 
@@ -25,7 +26,7 @@ export type Concrete = Record<string, any>;
 // ---------------------------------------------------------------- numbers
 
 /** Settings that hold words, not expressions. */
-const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'side', 'colors']);
+const TEXT = new Set(['ref', 'name', 'shape', 'color', 'material', 'kind', 'op', 'mirror', 'corners', 'ends', 'head', 'fit', 'text', 'axis', 'plane', 'which', 'section', 'trace', 'on', 'around', 'side', 'colors']);
 const NESTED = ['add', 'cut', 'keep', 'parts'] as const;
 /** The most bodies one model may hold. */
 const MOST = 1500;
@@ -214,8 +215,9 @@ function baseOf(c: Concrete): { shape: ShapeType; params: ShapeParams; place: Ma
   const given = { ...(c.params ?? {}), ...c } as Concrete;
   delete given.params;
   if (shape === 'profile_sweep') shape = 'sweep';
+  if (shape === 'gear' && given.bore !== undefined) { given.bore_diameter ??= given.bore; delete given.bore; }
   if (shape === 'ellipsoid' ? false : !SHAPE_TYPES.includes(shape as ShapeType) && shape !== 'sweep') {
-    throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep' && t !== 'belt').join(', ')}, sweep, ellipsoid, inlay, surface_pattern, or a group with parts`);
+    throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep').join(', ')}, sweep, ellipsoid, inlay, surface_pattern, or a group with parts`);
   }
   const keys = shape === 'ellipsoid' ? [] : (SHAPE_KEYS[(shape === 'sweep' ? 'profile_sweep' : shape) as ShapeType] as string[]);
   const known = new Set([...COMMON, ...keys, ...(EXTRA[shape] ?? [])]);
@@ -427,6 +429,24 @@ function inlay(doc: Doc, m: Maker, c: Concrete): string {
   return id;
 }
 
+/** A belt or chain round the wheels, pulleys or sprockets it names. */
+function wrapped(doc: Doc, m: Maker, c: Concrete, label: string): string {
+  const odd = Object.keys(c).find((k) => !COMMON.includes(k) && !['around', 'width', 'thickness'].includes(k));
+  if (odd) throw new Error(`belt has no "${odd}": it takes around, width and thickness, and the settings every part has`);
+  const refs = (Array.isArray(c.around) ? c.around : []) as string[];
+  if (refs.length < 2 || refs.some((q) => typeof q !== 'string')) throw new Error('a belt or chain needs "around": the refs of the two or more round parts it goes round');
+  const bodies = refs.map((ref) => {
+    const ids = m.bodies?.(ref)?.filter((id) => doc.nodes[id]);
+    if (!ids?.length) throw new Error(`there is no part "${ref}" before it to go round`);
+    return ids.find((id) => pulleyOf(doc, id)) ?? ids[0];
+  });
+  const got = buildBelt(doc, { bodies, name: c.name ?? (c.ref ? sentence(String(c.ref)) : 'Belt'), ...(c.width ? { width: c.width } : {}), ...(c.thickness ? { thickness: c.thickness } : {}), ...(c.material ? { material: c.material } : {}) });
+  if (got.left.length) m.warnings.push(`${label}: it does not reach ${got.left.map((id) => doc.nodes[id].name).join(', ')}, which lies inside the loop.`);
+  doc.nodes[got.id].color = colorOf(c.color);
+  solidOr(doc, m, got.id);
+  return got.id;
+}
+
 const VIEWS: Record<string, NonNullable<Layout['view']> & { plane: [number, number] }> = {
   front: { right: [1, 0, 0], up: [0, 0, 1], toward: [0, -1, 0], plane: [0, 2] }, back: { right: [-1, 0, 0], up: [0, 0, 1], toward: [0, 1, 0], plane: [0, 2] },
   right: { right: [0, 1, 0], up: [0, 0, 1], toward: [1, 0, 0], plane: [1, 2] }, left: { right: [0, -1, 0], up: [0, 0, 1], toward: [-1, 0, 0], plane: [1, 2] },
@@ -583,7 +603,8 @@ const area2 = (ring: Vec2[]) => ring.reduce((s, [x, y], i) => { const [a, b] = r
 
 /** The parts a part is laid on. */
 export function laidOn(p: PartSpec): string[] {
-  const own = p.shape === 'inlay' || p.shape === 'surface_pattern' ? (Array.isArray(p.on) ? p.on : [p.on]).filter((x): x is string => typeof x === 'string') : [];
+  const under = p.shape === 'inlay' || p.shape === 'surface_pattern' ? p.on : p.shape === 'belt' ? p.around : [];
+  const own = (Array.isArray(under) ? under : [under]).filter((x): x is string => typeof x === 'string');
   return [...own, ...NESTED.flatMap((k) => (Array.isArray(p[k]) ? (p[k] as PartSpec[]).flatMap(laidOn) : []))];
 }
 
@@ -650,6 +671,10 @@ function apart(doc: Doc, m: Maker, a: string, b: string): boolean {
 /** Makes a worked-out part in the document. A group makes several bodies unless as_one. */
 export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] {
   const label = where || String(c.ref ?? c.name ?? c.shape ?? 'part');
+  if (typeof c.material === 'string') {
+    c = { ...c, material: materialNamed(c.material) };
+    if (!isMaterialId(c.material)) throw new Error(`unknown material "${c.material}": use one of ${MATERIALS.map((x) => x.id).join(', ')}`);
+  }
   const siblings = new Map<string, string[]>();
   const inside = (list: Concrete[], what: string, self?: string) => list.flatMap((k, i) => {
     try {
@@ -666,7 +691,9 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
   const color = colorOf(c.color);
   if (c.parts) {
     if (c.shape && c.shape !== 'group') throw new Error('a group has parts instead of a shape');
-    ids = inside(c.parts, 'part');
+    // what a group's parts are not named themselves, they are called after it
+    const called = c.name ?? (c.ref ? sentence(String(c.ref)) : undefined);
+    ids = inside(c.parts.map((k: Concrete) => (called && !k.name && !k.ref ? { ...k, name: called } : k)), 'part');
     if (!ids.length) throw new Error('the group has no parts');
     if (c.as_one && ids.length > 1) ids = [combine(doc, 'union', ids[0], ids.slice(1), c.name)];
     if (color) ids.forEach((id) => { doc.nodes[id].color ??= color; });
@@ -674,6 +701,8 @@ export function makePart(doc: Doc, m: Maker, c: Concrete, where = ''): string[] 
     ids = [inlay(doc, m, c)];
   } else if (c.shape === 'surface_pattern') {
     ids = laidPattern(doc, m, c, label);
+  } else if (c.shape === 'belt') {
+    ids = [wrapped(doc, m, c, label)];
   } else {
     if (!c.shape) throw new Error('needs a shape, or parts for a group');
     if (c.shape === 'sculpt' && m.coarse) c = { ...c, detail: Math.max(c.detail ?? 0, reach(c.items ?? []) / 24) };
@@ -786,10 +815,12 @@ export interface ModelReport {
   notes: string[];
   /** How its parts move, when it has joints. */
   joints: Joint[];
+  /** What drives what between them. */
+  links: JointLink[];
 }
 
 /** What a joint is called: its ref, or the part it moves. */
-export const jointRef = (j: JointSpec) => String(j.ref ?? j.name ?? [j.part ?? j.parts].flat()[0] ?? 'joint');
+export const jointRef = (j: JointSpec) => String(j.ref ?? j.name ?? (isLink(j) ? `${LINK_KINDS.find((k) => j[k] !== undefined)} ${linkWords(j).join(' and ')}` : [j.part ?? j.parts].flat()[0]) ?? 'joint');
 
 /** The parts with a ref each: given ones kept, the rest named from their name or shape. */
 function withRefs(parts: PartSpec[], taken: Set<string>): PartSpec[] {
@@ -879,7 +910,7 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   const made: ModelReport['made'] = [];
   const first = doc.order.findIndex((id) => Object.values(old?.made ?? {}).some((x) => x.ids.includes(id)));
   // parts on joints: a mirrored one is made as two parts
-  m.moves = new Set((program.joints ?? []).flatMap((j) => (j.fixed_to === undefined ? [j.part ?? j.parts].flat().map(String) : [])));
+  m.moves = new Set((program.joints ?? []).flatMap((j) => (j.fixed_to === undefined && !isLink(j) ? [j.part ?? j.parts].flat().map(String) : [])));
   for (const ref of gone) { deleteNodes(doc, (old?.made[ref]?.ids ?? []).filter((id) => doc.nodes[id])); delete program.made[ref]; }
   for (const p of program.parts) {
     const ref = p.ref as string;
@@ -940,11 +971,13 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
     } catch (e) { errors.push((e as Error).message); }
   }
   const joints = modelJoints(doc, engine, name, program, vars, errors, m.warnings);
-  return { made, errors, warnings: m.warnings, vars, notes: m.notes ?? [], joints };
+  return { made, errors, warnings: m.warnings, vars, notes: m.notes ?? [], joints, links: (doc.links ?? []).filter((l) => l.from?.model === name) };
 }
 
 /** Settings of a joint that hold words. */
-const JOINT_WORDS = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'follows', 'keys']);
+const JOINT_WORDS = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'follows', 'keys', ...LINK_KINDS]);
+/** Whether a joint's setting is kept as it is written: words, a direction by name, and what a link goes to. */
+const saysWords = (s: JointSpec, k: string) => JOINT_WORDS.has(k) || ((k === 'axis' || k === 'toward') && typeof s[k] === 'string') || (k === 'to' && isLink(s));
 
 /** The bodies of a model's part, one list for each of its copies. */
 export function copiesOf(program: ModelProgram, ref: string): string[][] | null {
@@ -959,6 +992,10 @@ function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: Mo
   const was = (doc.joints ?? []).filter((j) => j.from?.model === name);
   const others = (doc.joints ?? []).filter((j) => j.from?.model !== name);
   const put = (list: Joint[]) => { if (list.length) doc.joints = list; else delete doc.joints; };
+  const otherLinks = (doc.links ?? []).filter((l) => l.from?.model !== name);
+  const putLinks = (list: JointLink[]) => { if (list.length) doc.links = list; else delete doc.links; };
+  const oldLinks = doc.links ?? [];
+  putLinks(otherLinks);
   if (!program.joints?.length) { if (was.length) put(others); return []; }
   const res: Resolver = { outlines: doc.outlines ?? {} };
   const specs: JointSpec[] = [];
@@ -971,13 +1008,20 @@ function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: Mo
         const s: JointSpec = {};
         for (const [k, x] of Object.entries(raw)) {
           if (k === 'repeat' || x === null || x === undefined) continue;
-          s[k] = JOINT_WORDS.has(k) || ((k === 'axis' || k === 'toward') && typeof x === 'string') ? x : evalValue(x, '#', v, res, `joint ${label}.${k}`);
+          s[k] = saysWords(raw, k) ? x : evalValue(x, '#', v, res, `joint ${label}.${k}`);
         }
         if (runs.length > 1) s.copy = i;
         specs.push(s);
         refOf.push(label);
       });
     } catch (e) { errors.push((e as Error).message); }
+  }
+  // a belt or chain that is drawn drives what it goes round, told or not
+  for (const p of program.parts) {
+    const round = p.shape === 'belt' && program.made[p.ref as string] ? laidOn(p) : [];
+    if (round.length < 2 || specs.some((s) => (s.chain ?? s.belt) !== undefined && round.every((r) => linkWords(s).includes(r)))) continue;
+    specs.push({ ref: `${p.ref}_drive`, belt: round });
+    refOf.push(`${p.ref}_drive`);
   }
   const find = (what: string): string[][] => {
     const own = copiesOf(program, what);
@@ -994,19 +1038,34 @@ function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: Mo
     mine?.forEach((g, i) => g.forEach((id) => { const under = on && (on[i] ?? on[0])[0]; if (under) laid.set(id, under); }));
   }
   put(others);
-  const turning = turnsAlready(doc, engine);
+  const jointed = new Set(specs.flatMap((s) => (s.turns_on === undefined ? [] : [s.part ?? s.parts].flat().flatMap((p) => { try { return find(String(p)).flat(); } catch { return []; } }))));
+  const turning = turnsAlready(doc, engine, jointed);
   const rest = program.parts.flatMap((p) => program.made[p.ref as string]?.ids ?? []).filter((id) => doc.nodes[id] && !turning.has(id));
-  const got = makeJoints(doc, engine, specs, find, { rest, model: name, laid });
+  const own = specs.map((s, i) => ({ s, ref: refOf[i] }));
+  const moving = own.filter((x) => !isLink(x.s)), linking = own.filter((x) => isLink(x.s));
+  const got = makeJoints(doc, engine, moving.map((x) => x.s), find, { rest, model: name, laid });
   errors.push(...got.errors);
   warnings.push(...got.notes);
   const old = new Map(was.map((j) => [j.id, j]));
   const joints = got.joints.map((j, n) => {
     const i = got.specOf[n];
-    const from = { model: name, ref: i < 0 ? 'rest' : refOf[i], key: i < 0 ? '' : JSON.stringify(specs[i]) };
+    const from = { model: name, ref: i < 0 ? 'rest' : moving[i].ref, key: i < 0 ? '' : JSON.stringify(moving[i].s) };
     const o = old.get(j.id);
     return o && o.from?.key === from.key && j.kind !== 'fixed' ? { ...j, drive: o.drive, range: o.range, steer: o.steer, name: o.name, from } : { ...j, from };
   });
   put([...others, ...joints]);
+  if (linking.length) {
+    const l = makeLinks(doc, engine, linking.map((x) => x.s), find, { model: name, taken: otherLinks });
+    errors.push(...l.errors);
+    warnings.push(...l.notes);
+    putLinks([...otherLinks, ...l.links.map((k, i) => {
+      const from = { model: name, ref: linking[l.specOf[i]].ref, key: JSON.stringify(linking[l.specOf[i]].s) };
+      // a ratio set by hand stays while the model says the same: one from teeth follows them
+      const o = oldLinks.find((x) => x.id === k.id && x.from?.key === from.key);
+      return o && k.teeth && !o.teeth ? { ...k, ratio: Math.sign(k.ratio) * Math.abs(o.ratio), teeth: undefined, from } : { ...k, from };
+    })]);
+  }
+  letLinksDrive(doc, engine, got.guessed, turning);
   if (got.loose.length) {
     doc.physics = { gravity: 9.81, floor: true, speed: 1, ...doc.physics, bodies: { ...(doc.physics?.bodies ?? {}) } };
     for (const id of got.loose) doc.physics.bodies[id] = { ...doc.physics.bodies[id], hold: 'loose' };

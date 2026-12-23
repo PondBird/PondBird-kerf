@@ -7,6 +7,7 @@ import {
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
 import { addJointsTo, removeJoints } from './core/jointing';
+import { isLink } from './core/links';
 import type { CombineOp, Doc, DriveSetting, Joint, JointSpec, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
 import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
@@ -745,7 +746,7 @@ export class App {
     }
     const doc = this.store.doc;
     const set = physicsSettings(doc);
-    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null]);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null, doc.links ?? null]);
     if (!p.world || stamp !== p.stamp) this.buildPhysics(stamp);
     p.world?.setGravity(set.gravity);
     this.viewport.setPhysicsPlayback(p.playing, set.speed ?? 1);
@@ -792,7 +793,7 @@ export class App {
   /** Whether a key works the machine that is running: an arrow for wheels, or a letter a joint is moved with. */
   worksMachine(key: string): boolean {
     const joints = this.physics.model?.joints ?? [];
-    if (key === 'up' || key === 'down') return joints.some((j) => j.drive?.rolls);
+    if (key === 'up' || key === 'down') return joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
     if (key === 'left' || key === 'right') return joints.some((j) => j.steer);
     return joints.some((j) => j.drive?.keys?.includes(key));
   }
@@ -835,7 +836,7 @@ export class App {
 
   /** Makes a part turn or slide on another, or fixes it there. */
   addJoint(spec: JointSpec) {
-    const made = this.tryApply('Make a part move', (d) => addJointsTo(d, this.engine, [spec], true));
+    const made = this.tryApply(isLink(spec) ? 'Connect moving parts' : 'Make a part move', (d) => addJointsTo(d, this.engine, [spec], true));
     if (!made) return;
     if (made.errors.length) toast(made.errors[0], 'error');
     else if (made.notes.length) this.setStatus(made.notes[0]);
@@ -844,6 +845,14 @@ export class App {
   /** Changes what joints do: their speed, drive, range or steering. */
   setJoints(ids: string[], label: string, fn: (j: Joint) => void) {
     this.tryApply(label, (d) => { for (const j of d.joints ?? []) if (ids.includes(j.id)) fn(j); });
+  }
+
+  /** Changes how fast one shaft turns another. */
+  setLinkRatio(id: string, ratio: number) {
+    this.tryApply('Change a ratio', (d) => {
+      const l = d.links?.find((x) => x.id === id);
+      if (l && ratio) { l.ratio = Math.sign(l.ratio || 1) * Math.abs(ratio); delete l.teeth; }
+    });
   }
 
   removeJoints(ids: string[]) {

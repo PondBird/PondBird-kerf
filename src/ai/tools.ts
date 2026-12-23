@@ -12,6 +12,7 @@ import { drawComparison, drawInspect, drawParts, drawTrace, plainPixels } from '
 import { banded, erodeAlong, evenRunsAt, farness, reshapePart, splitParts, type Band, type PicturePart, type Side as BandSide } from './parts';
 import { compareSilhouettes, cropPixels, depthDirection, findSubject, fitForOverlap, maskBox, quickOverlap, sideProfile, silhouette, simplifyTo, subjectTilt, traceOutline, transpose, turnedView, unturnPixels, viewBasis, type FittedMask, type Mask, type Pixels } from './vision';
 import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidJoints } from './model-tool';
+import { sayLink } from '../core/links';
 import { MOTION_DESCRIPTIONS, MOTION_TOOLS, motionSchemas } from './motion-tools';
 import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
 import { checkBuilds, colorOf } from '../core/program';
@@ -1725,6 +1726,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           bodies: model.bodies.map((b) => ({ bodies: b.bodies, held: b.fixed, ...(b.soft ? { bends: true } : {}), mass_g: r(b.mass.mass * 1000, 1) })),
           hinges: model.joints.filter((j) => j.kind !== 'weld').length,
           ...(store.doc.joints?.length ? { joints: saidJoints(store.doc, store.doc.joints) } : {}),
+          ...(store.doc.links?.length ? { drives: store.doc.links.map((l) => sayLink(store.doc, l)) } : {}),
           motors: model.motors.map((m) => ({ id: m.driver, volts: r(m.volts, 2) })),
           belts: model.belts.map((b) => ({
             id: b.id, name: b.name,

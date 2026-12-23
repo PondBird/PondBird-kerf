@@ -6,7 +6,7 @@ Parametric 3D design, real-world physics simulation and stress testing for engin
 
 ## Website
 
-The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket`, `gear-drive` and `gear-pair`.
+The site has two pages: the home page (`index.html`, styles in `src/home/`) and the app (`app/index.html`). Links like `app/?template=shelf-bracket` open the app with a template loaded; the template ids are `motor-mount`, `shelf-bracket`, `gear-drive`, `belt-conveyor`, `model-car`, `go-kart` and `gear-pair`.
 
 It is published with GitHub Pages. Every push to `main` runs `.github/workflows/deploy.yml`, which tests and builds both pages and puts the result on the `gh-pages` branch. Pages serves that branch (Settings → Pages → Build and deployment → Deploy from a branch → `gh-pages`, folder `/ (root)`).
 
@@ -79,6 +79,7 @@ Without accounts, to use the assistant on the website, each person connects thei
 - Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
 - Per part: hold it in place, let it rest loose, or start it spinning (a top at 3000 rpm stays up and precesses; one that is not spinning falls over) or launched at a speed. Belts and the conveyor component carry what sits on them at their driving roller's rim speed (or a speed you set when no motor drives them), and keep their rollers turning together. The Belt conveyor template shows two parcels riding off the end.
 - Joints make machines: a part turns on, slides on or is fixed to another, with a drive (all the time, back and forth, to a place, or while a key is held), limits, steering, or in step with another joint. Click a part in Simulate and choose Make it turn or slide, or let the assistant give `build_model` its `joints`; it then runs `test_motion`, which tries the machine out unseen and reports speeds, distance, and what went wrong. Wheels that drive a machine along follow the arrow keys, and the view goes along with it. The Car you can drive template shows it.
+- Drivetrains: a joint can have a `motor` with a torque, a no-load speed and a power limit, and `gears`, `chain`, `belt`, `differential`, `rack` and `screw` entries link the joints. Ratios come from the teeth or radii of the parts, directions from where they sit, and the forces go both ways, so a machine's speed and pull follow from its motor, gearing and weight: it accelerates, stalls and spins its wheels as the real one would. DC motors from the library drive wheels the same way through meshing gears. `test_motion` reports each motor's speed and pull, the ratio to the wheels and the top speed that gives. The Go-kart with an engine template drives its rear axle by a chain.
 - Drag any part to pull it about. Restart puts everything back where the design has it.
 
 **Stress test**
@@ -156,7 +157,7 @@ src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results
 src/ui         toolbar, parts tree, properties, stress test workflow, Run and Simulate panels, assistant, key setup,
                settings, start screen, help
 src/home       home page styles and screenshots
-src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, gear pair)
+src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, belt conveyor, car, go-kart, gear pair)
 tests          geometry, solver and end-to-end simulation tests (npm test)
 ```
 
