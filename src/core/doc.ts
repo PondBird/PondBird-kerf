@@ -1,5 +1,5 @@
 import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
-import type {
+import type { EdgeCuts,
   CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, ShapeParams, ShapeType, Vec2, Vec3,
 } from './types';
 import { PATH_CORNERS, PIPE_ENDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
@@ -288,6 +288,22 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       if (p.chamfer !== undefined) out.chamfer = nonNeg('chamfer', p.chamfer);
       if ((out.edge_radius ?? 0) > 0 && (out.chamfer ?? 0) > 0) throw new Error('Use edge_radius or chamfer, not both: set one of them to 0');
       if (Math.max(out.edge_radius ?? 0, out.chamfer ?? 0) * 2 >= out.height) throw new Error(`edge_radius and chamfer must be less than half the height (${out.height / 2} mm)`);
+      if (p.edge_cuts !== undefined && p.edge_cuts !== null) {
+        if (typeof p.edge_cuts !== 'object' || Array.isArray(p.edge_cuts)) throw new Error('edge_cuts is an object such as {"up": {"kind": "bevel", "size": 4}, "down": {"kind": "round", "size": 2}}');
+        const cuts: EdgeCuts = {};
+        for (const [side, c] of Object.entries(p.edge_cuts as Record<string, unknown>)) {
+          if (!['up', 'down', 'left', 'right'].includes(side)) throw new Error(`edge_cuts sides are up, down, left and right, not "${side}"`);
+          if (!c) continue;
+          const e = c as Record<string, unknown>;
+          const kind = oneOf(`edge_cuts.${side}.kind`, e.kind ?? 'bevel', ['bevel', 'round'] as const);
+          const size = nonNeg(`edge_cuts.${side}.size`, e.size);
+          if (!size) continue;
+          const depth = e.depth === undefined ? undefined : pos(`edge_cuts.${side}.depth`, e.depth);
+          if ((depth ?? size) * 2 >= out.height) throw new Error(`edge_cuts.${side} must reach less than half the height (${out.height / 2} mm) into the part`);
+          cuts[side as keyof EdgeCuts] = { kind, size, ...(depth !== undefined ? { depth } : {}) };
+        }
+        if (Object.keys(cuts).length) out.edge_cuts = cuts;
+      }
       const xs = out.points.map((q) => q[0]), ys = out.points.map((q) => q[1]);
       hollow(out, p, Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)), out.height);
       if (out.wall! > 0 && Math.max(out.edge_radius ?? 0, out.chamfer ?? 0) > 0) throw new Error('A hollow extrusion cannot have rounded or bevelled face edges: set wall to 0, or edge_radius and chamfer to 0');

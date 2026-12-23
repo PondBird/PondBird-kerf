@@ -157,6 +157,60 @@ export async function drawParts(px: Pixels, parts: Array<{ n: number; ring: Vec2
   return toDataUrl(el);
 }
 
+/**
+ * One part seen close up: the picture round it enlarged, its outline, dashed lines where its bands of
+ * shade meet (the edges between faces), and beside it how light it is across, lined up with the picture
+ * (lighter to the right, or upward), its main face's level as a line.
+ */
+export async function drawInspect(px: Pixels, box: { x0: number; y0: number; x1: number; y1: number }, ring: Vec2[], across: 'up-down' | 'left-right', span: [number, number], cuts: number[], profile: Vec2[]): Promise<string> {
+  const pad = Math.max(6, Math.round(0.12 * Math.min(box.x1 - box.x0, box.y1 - box.y0)));
+  const c = { x0: Math.max(0, box.x0 - pad), y0: Math.max(0, box.y0 - pad), x1: Math.min(px.width, box.x1 + pad), y1: Math.min(px.height, box.y1 + pad) };
+  const cw = c.x1 - c.x0, ch = c.y1 - c.y0;
+  const wide = across === 'up-down';
+  const z = Math.max(1, Math.min(760 / Math.max(cw, ch), Math.max(2, 220 / (wide ? ch : cw))));
+  const W = Math.round(cw * z), H = Math.round(ch * z), plot = 190;
+  const { el, g } = canvas(wide ? W + plot : W, wide ? H : H + plot);
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, wide ? W + plot : W, wide ? H : H + plot);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(put(px) as CanvasImageSource, c.x0, c.y0, cw, ch, 0, 0, W, H);
+  const at = ([x, y]: Vec2): Vec2 => [(x - c.x0) * z, (y - c.y0) * z];
+  const lw = Math.max(1.5, z / 2);
+  if (ring.length > 2) strokeRings(g, [ring.map(at)], 'rgba(20,90,220,0.9)', lw);
+  // where the bands meet, across the whole part
+  g.setLineDash([4 * lw, 3 * lw]);
+  g.strokeStyle = '#e02424';
+  g.lineWidth = lw;
+  const pos = (u: number) => (span[0] + u * (span[1] - span[0]) - (wide ? c.y0 : c.x0)) * z;
+  for (const u of cuts) {
+    g.beginPath();
+    if (wide) { g.moveTo((box.x0 - c.x0) * z, pos(u)); g.lineTo((box.x1 - c.x0) * z, pos(u)); } else { g.moveTo(pos(u), (box.y0 - c.y0) * z); g.lineTo(pos(u), (box.y1 - c.y0) * z); }
+    g.stroke();
+  }
+  g.setLineDash([]);
+  // lightness across, lined up with the picture
+  const mid = wide ? W + plot / 2 : H + plot / 2, k = (plot / 2 - 14) / Math.max(20, ...profile.map(([, v]) => Math.abs(v)));
+  g.strokeStyle = '#999';
+  g.lineWidth = 1;
+  g.beginPath();
+  if (wide) { g.moveTo(mid, pos(0)); g.lineTo(mid, pos(1)); } else { g.moveTo(pos(0), mid); g.lineTo(pos(1), mid); }
+  g.stroke();
+  g.strokeStyle = '#111';
+  g.lineWidth = 2;
+  g.beginPath();
+  profile.forEach(([u, v], i) => {
+    const [x, y] = wide ? [mid + v * k, pos(u)] : [pos(u), mid - v * k];
+    if (i) g.lineTo(x, y); else g.moveTo(x, y);
+  });
+  g.stroke();
+  g.fillStyle = '#111';
+  g.font = '12px sans-serif';
+  g.textAlign = 'center';
+  if (wide) g.fillText('darker   ·   lighter', mid, Math.max(14, pos(0) - 8));
+  else { g.save(); g.translate(Math.min(W - 14, pos(1) + 14), mid); g.rotate(-Math.PI / 2); g.fillText('darker   ·   lighter', 0, 0); g.restore(); }
+  return toDataUrl(el);
+}
+
 async function loadImage(url: string): Promise<ImageBitmap> {
   const blob = await (await fetch(url)).blob();
   return createImageBitmap(blob);

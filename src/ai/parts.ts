@@ -14,6 +14,42 @@ import { cutByShape } from './shape-split';
 
 export type PartLook = 'round' | 'flat' | 'bar';
 
+export type Side = 'up' | 'down' | 'left' | 'right';
+/** A band of even shade along one edge of a part: a face at an angle to the main one. */
+export interface Band {
+  /** How wide it is, in pixels, measured in from the edge (or from the band outside it). */
+  px: number;
+  /** Its lightness (CIE L*) less the main face's. */
+  step: number;
+  /** flat: one even shade (a bevel, or a top or end seen at an angle); ramp: shading off gradually (a rounded edge). */
+  kind: 'flat' | 'ramp';
+}
+export interface PartBands {
+  /** Which way across the part its bands run: up and down for a part lying along the picture, left and right for one standing up. */
+  across: 'up-down' | 'left-right';
+  /** How far across it is where it is its usual width, in pixels. */
+  extent: number;
+  /** Where it usually starts and ends across, in pixels from the picture's top or left edge. */
+  span: [number, number];
+  /** The bands from each edge in to the main face; an end's only where a picture taken at an angle shows it. */
+  sides: Partial<Record<Side, Band[]>>;
+  /** Lightness across it, [0 at its up or left edge to 1 at the other, L* less the main face's], for a plot. */
+  profile: Vec2[];
+  /** Where the bands start and end across it (0 to 1). */
+  cuts: number[];
+  /** How closely even bands follow that lightness, and a smooth curve (mean square L*; lower is closer). */
+  fitBands: number;
+  fitSmooth: number;
+  /** How much of the change in shade across it happens in a few sharp steps (1: all of it, as between flat faces; about 0.5 for a round surface). */
+  sharp: number;
+  /** How much of it is even in shade (its faces), against shading off. */
+  evenShare: number;
+  /** How much its shade changes across it, L*. */
+  range: number;
+  /** Its section from an end a picture taken at an angle shows: [across in pixels from its up or left edge, depth there in pixels]. */
+  endSection?: Vec2[];
+}
+
 export interface PicturePart {
   /** 1 for the largest, then by size. */
   n: number;
@@ -53,6 +89,12 @@ export interface PicturePart {
   grooves?: Groove[];
   /** Pockets and slots seen on its face: dark patches inside it (not openings: the background does not show through), as outlines in pixels. */
   recesses?: FittedLine[];
+  /** Bands of even shade along its edges: faces at an angle (bevels, rounded edges, and in a picture taken at an angle the top, side or end it shows). */
+  bands?: PartBands;
+  /** A bar with flat faces round it (an octagonal tube), told from its bands: as deep as it is across. */
+  prism?: boolean;
+  /** How deep it is front to back, in pixels, read from the top, side or end a picture taken at an angle shows. */
+  depthSeen?: number;
   /** Its average thickness (area over length), and the point deepest inside it, for a label. */
   thick: number;
   inner: Vec2;
@@ -362,7 +404,7 @@ export function reshapePart(p: PicturePart, m: Uint8Array, w: number, h: number,
  * Splits the subject (its mask, openings already cut out) into parts. `most`
  * caps the points in each part's outline.
  */
-export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number; join?: number[][]; byShape?: boolean } = {}): PicturePart[] {
+export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol?: number; join?: number[][]; byShape?: boolean; view?: Vec2 } = {}): PicturePart[] {
   // how finely outlines follow the picture: 1 at medium detail, coarser at low, finer at high
   const fine = (opts.tol ?? 0.35) / 0.35;
   const { width: w, height: h, data } = px;
@@ -667,6 +709,9 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
     const shading = horizontal || vertical ? shadingAcross(set, Lmap, w, box, horizontal) : 0;
     let look: PartLook = 'flat';
     const part: PicturePart = { n: 0, mask, box, area: cells.length, colour, look, edge, holes, long: p.long, short: p.short, angle: p.angle, shading, thick, inner: deepest(m, w, box) };
+    // its bands of even shade across it: the faces at an angle along its edges
+    const bands = (horizontal || vertical) && cells.length >= 200 ? readBands(m, box, Lmap, subject.data, w, h, horizontal, opts.view) : null;
+    if (bands) part.bands = bands;
     if (p.long >= 5 * thick && thick <= Math.max(4, 0.05 * size)) {
       // its centre line: the middle of it, step by step along its length
       const stepLen = Math.max(2, thick);
@@ -766,6 +811,12 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
           // a block turned to show two of its faces, or one face lit evenly: flat
           look = 'flat';
           for (const k of ['profile', 'axis', 'axisAt', 'from', 'to', 'covered', 'spill'] as const) delete part[k];
+        } else if (bands && banded(bands)) {
+          // even bands with sharp steps between, not a smooth change: flat faces round it (an octagonal
+          // tube, a box with its long edges bevelled), as deep as it is across
+          look = 'flat';
+          part.prism = true;
+          for (const k of ['profile', 'axis', 'axisAt', 'from', 'to', 'covered', 'spill'] as const) delete part[k];
         }
       }
     }
@@ -773,6 +824,10 @@ export function splitParts(px: Pixels, subject: Mask, opts: { most?: number; tol
     if (look !== 'bar') {
       const g = findGrooves(m, box, Lmap, w, p.long);
       if (g.length) part.grooves = g;
+    }
+    if (opts.view && bands) {
+      const d = depthFromBands(bands, opts.view, horizontal);
+      if (d) part.depthSeen = d;
     }
     if (look === 'flat') {
       const rc = findRecesses(m, box, Lmap, w, h, cells, fine);
@@ -1070,6 +1125,305 @@ function acrossShading(rows: Array<[number, number, number, number]>, axisAt: nu
  * light), where a round part changes smoothly. 'block' when the two are of
  * unequal width, 'even' when they are halves.
  */
+/**
+ * Values cut into runs of even level: least squares over every way of cutting
+ * them into at most `most` runs, the fewest that does about as well as the
+ * most, then neighbouring runs closer than `minStep` joined.
+ */
+export function evenRunsAt(v: number[], cuts: number[]): number {
+  // the sum of squares left when the values are even between fixed cuts (0 to 1 across them)
+  const n = v.length, at = [0, ...cuts.map((c) => Math.round(c * n)), n];
+  let sse = 0;
+  for (let i = 0; i + 1 < at.length; i++) {
+    const q = v.slice(at[i], at[i + 1]);
+    if (!q.length) continue;
+    const m = q.reduce((a, b) => a + b, 0) / q.length;
+    sse += q.reduce((a, b) => a + (b - m) ** 2, 0);
+  }
+  return sse;
+}
+
+export function evenRuns(v: number[], most: number, minStep: number): { runs: Array<{ a: number; b: number; level: number; slope: number }>; sse: number } {
+  const n = v.length;
+  const S = [0], Q = [0];
+  for (let i = 0; i < n; i++) { S.push(S[i] + v[i]); Q.push(Q[i] + v[i] * v[i]); }
+  const cost = (i: number, j: number) => { const k = j - i, sum = S[j] - S[i]; return Q[j] - Q[i] - (sum * sum) / k; };
+  const K = Math.min(most, n);
+  const dp: number[][] = [], from: number[][] = [];
+  for (let k = 1; k <= K; k++) {
+    dp[k] = new Array(n + 1).fill(Infinity); from[k] = new Array(n + 1).fill(0);
+    for (let j = k; j <= n; j++) {
+      if (k === 1) { dp[k][j] = cost(0, j); continue; }
+      for (let i = k - 1; i < j; i++) { const c = dp[k - 1][i] + cost(i, j); if (c < dp[k][j]) { dp[k][j] = c; from[k][j] = i; } }
+    }
+  }
+  let k = 1;
+  while (k < K && dp[k][n] > 1.25 * dp[K][n] + 1.5 * n) k++;
+  const bounds: number[] = [n];
+  for (let kk = k, j = n; kk > 1; kk--) { j = from[kk][j]; bounds.unshift(j); }
+  bounds.unshift(0);
+  let runs = bounds.slice(0, -1).map((a, i) => ({ a, b: bounds[i + 1], level: (S[bounds[i + 1]] - S[a]) / (bounds[i + 1] - a), slope: 0 }));
+  // neighbours closer than the least step that counts become one run
+  for (;;) {
+    let best = -1, gap = minStep;
+    for (let i = 0; i + 1 < runs.length; i++) { const d = Math.abs(runs[i].level - runs[i + 1].level); if (d < gap) { gap = d; best = i; } }
+    if (best < 0) break;
+    const a = runs[best].a, b = runs[best + 1].b;
+    runs.splice(best, 2, { a, b, level: (S[b] - S[a]) / (b - a), slope: 0 });
+  }
+  runs = runs.map((r) => {
+    // how much it changes from one end to the other (a straight line through it)
+    const m = r.b - r.a;
+    if (m < 2) return r;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let i = r.a; i < r.b; i++) { sx += i; sy += v[i]; sxx += i * i; sxy += i * v[i]; }
+    const slope = (m * sxy - sx * sy) / Math.max(1e-9, m * sxx - sx * sx);
+    return { ...r, slope };
+  });
+  const sse = runs.reduce((sum, r) => sum + cost(r.a, r.b), 0);
+  return { runs, sse };
+}
+
+/** The sum of squares left over a cubic through the values (equally spaced). */
+function cubicSse(v: number[]): number {
+  const n = v.length;
+  if (n < 5) return 0;
+  const A = Array.from({ length: 4 }, () => new Array(5).fill(0));
+  for (let k = 0; k < n; k++) {
+    const c = (2 * k) / (n - 1) - 1, pw = [1, c, c * c, c * c * c];
+    for (let i = 0; i < 4; i++) { for (let j = 0; j < 4; j++) A[i][j] += pw[i] * pw[j]; A[i][4] += pw[i] * v[k]; }
+  }
+  for (let i = 0; i < 4; i++) {
+    let piv = i;
+    for (let r = i + 1; r < 4; r++) if (Math.abs(A[r][i]) > Math.abs(A[piv][i])) piv = r;
+    [A[i], A[piv]] = [A[piv], A[i]];
+    if (Math.abs(A[i][i]) < 1e-12) return 0;
+    for (let r = 0; r < 4; r++) if (r !== i) { const f = A[r][i] / A[i][i]; for (let c = i; c < 5; c++) A[r][c] -= f * A[i][c]; }
+  }
+  const co = A.map((row, i) => row[4] / row[i]);
+  return v.reduce((sum, y, k) => { const c = (2 * k) / (n - 1) - 1; const f = co[0] + co[1] * c + co[2] * c * c + co[3] * c * c * c; return sum + (y - f) ** 2; }, 0);
+}
+
+const medianOf = (a: number[]) => { const q = [...a].sort((u, v) => u - v); return q.length ? q[q.length >> 1] : 0; };
+
+/**
+ * The bands of even shade across a part lying along the picture (horizontal)
+ * or standing up, from each edge in to its main face: a bevel or a rounded
+ * edge, and in a picture taken at an angle the top, side or end it shows.
+ * `view` is which way its depth lies in the picture (pixels across and down per
+ * pixel of depth), or nothing for a picture square on: on the side its depth
+ * lies toward, the band at the edge is that top, side or end, not the main face.
+ * Edges against another part are left out (a shadow there is not a face).
+ */
+export function readBands(m: Uint8Array, box: Box, Lmap: Float32Array, subject: Uint8Array, w: number, h: number, horizontal: boolean, view?: Vec2): PartBands | null {
+  const [a0, a1] = horizontal ? [box.x0, box.x1] : [box.y0, box.y1];
+  const idx = (a: number, b: number) => (horizontal ? b * w + a : a * w + b);
+  const inside = (a: number, b: number) => (horizontal ? b >= 0 && b < h && a >= 0 && a < w : a >= 0 && a < h && b >= 0 && b < w);
+  const free = (a: number, b: number) => !inside(a, b) || !subject[idx(a, b)];
+  const [bLo, bHi] = horizontal ? [box.y0, box.y1] : [box.x0, box.x1];
+  const lines: Array<{ a: number; lo: number; hi: number; freeLo: boolean; freeHi: boolean }> = [];
+  for (let a = a0; a < a1; a++) {
+    let lo = -1, hi = -1, count = 0;
+    for (let b = bLo; b < bHi; b++) if (m[idx(a, b)]) { if (lo < 0) lo = b; hi = b + 1; count++; }
+    if (lo < 0 || hi - lo < 6 || count < 0.85 * (hi - lo)) continue;
+    lines.push({ a, lo, hi, freeLo: free(a, lo - 1), freeHi: free(a, hi) });
+  }
+  if (lines.length < 6) return null;
+  const E = medianOf(lines.map((l) => l.hi - l.lo));
+  if (E < 14) return null;
+  const typical = lines.filter((l) => l.hi - l.lo >= 0.8 * E && l.hi - l.lo <= 1.25 * E);
+  if (typical.length < 6) return null;
+  const B = Math.max(8, Math.min(32, Math.round(E / 2)));
+  const bins: number[][] = Array.from({ length: B }, () => []);
+  for (const l of typical) {
+    const vals: number[] = [];
+    for (let b = l.lo; b < l.hi; b++) if (m[idx(l.a, b)]) vals.push(Lmap[idx(l.a, b)]);
+    const med = medianOf(vals);
+    for (let b = l.lo; b < l.hi; b++) {
+      if (!m[idx(l.a, b)]) continue;
+      bins[Math.min(B - 1, Math.floor(((b + 0.5 - l.lo) / (l.hi - l.lo)) * B))].push(Lmap[idx(l.a, b)] - med);
+    }
+  }
+  const need = Math.max(4, Math.round(0.3 * typical.length));
+  const vals = bins.map((q) => (q.length >= need ? medianOf(q) : NaN));
+  for (let k = 0; k < B; k++) if (Number.isNaN(vals[k])) { const near = vals.find((v, j) => !Number.isNaN(v) && Math.abs(j - k) <= 2); vals[k] = near ?? 0; }
+  const { runs, sse } = evenRuns(vals, 5, 6);
+  // the main face: the widest run, but not the top, side or end that a picture at an angle shows on the side its depth lies toward
+  const [loSide, hiSide]: [Side, Side] = horizontal ? ['up', 'down'] : ['left', 'right'];
+  const far = (side: Side) => (!view ? 0 : side === 'up' ? -view[1] : side === 'down' ? view[1] : side === 'left' ? -view[0] : view[0]);
+  let main = 0;
+  runs.forEach((r, i) => { if (r.b - r.a > runs[main].b - runs[main].a) main = i; });
+  if (runs.length >= 2 && main === 0 && far(loSide) >= 0.12) { main = 1; runs.forEach((r, i) => { if (i >= 1 && r.b - r.a > runs[main].b - runs[main].a) main = i; }); }
+  if (runs.length >= 2 && main === runs.length - 1 && far(hiSide) >= 0.12) { main = runs.length - 2; runs.forEach((r, i) => { if (i <= runs.length - 2 && r.b - r.a > runs[main].b - runs[main].a) main = i; }); }
+  const lv = runs[main].level;
+  const band = (r: (typeof runs)[number]): Band => {
+    const step = r.level - lv, width = r.b - r.a;
+    return { px: (width * E) / B, step, kind: Math.abs(r.slope * width) >= Math.max(6, 0.5 * Math.abs(step)) ? 'ramp' : 'flat' };
+  };
+  const sides: Partial<Record<Side, Band[]>> = {};
+  const freeShare = (lo: boolean) => typical.filter((l) => (lo ? l.freeLo : l.freeHi)).length / typical.length;
+  const keep = (list: Band[]) => {
+    // a thin dark rim right at the edge is the picture's edge softening, not a face
+    if (list.length && list[0].px < 2.5) list.shift();
+    return list.filter((b) => Math.abs(b.step) >= 6);
+  };
+  if (freeShare(true) >= 0.5) { const l = keep(runs.slice(0, main).map(band)); if (l.length) sides[loSide] = l; }
+  if (freeShare(false) >= 0.5) { const l = keep(runs.slice(main + 1).reverse().map(band)); if (l.length) sides[hiSide] = l; }
+  const out: PartBands = {
+    across: horizontal ? 'up-down' : 'left-right', extent: E, sides,
+    span: [medianOf(typical.map((l) => l.lo)), medianOf(typical.map((l) => l.hi))],
+    profile: vals.map((v, k) => [(k + 0.5) / B, v - lv] as Vec2),
+    cuts: runs.slice(1).map((r) => r.a / B),
+    fitBands: sse / B, fitSmooth: cubicSse(vals) / B,
+    ...stepsIn(vals),
+  };
+  // the ends a picture taken at an angle shows: the band in from each end edge
+  if (view) for (const end of ['lo', 'hi'] as const) {
+    const side: Side = horizontal ? (end === 'lo' ? 'left' : 'right') : end === 'lo' ? 'up' : 'down';
+    if (far(side) < 0.12) continue;
+    const got = readEnd(m, box, Lmap, subject, w, h, horizontal, end, E, view);
+    if (got) { sides[side] = [got.band]; if (got.section.length >= 6) out.endSection = got.section; }
+  }
+  return out;
+}
+
+/**
+ * How the shade changes across a part, its values smoothed by threes and its two edge values left out:
+ * how much of the change is in its sharpest fifth of steps, and how much of it is even.
+ */
+function stepsIn(vals: number[]): { sharp: number; evenShare: number; range: number } {
+  const m = vals.map((_, i) => (i === 0 || i === vals.length - 1 ? vals[i] : [vals[i - 1], vals[i], vals[i + 1]].sort((a, b) => a - b)[1])).slice(1, -1);
+  if (m.length < 6) return { sharp: 0, evenShare: 0, range: 0 };
+  const d = m.slice(1).map((x, i) => Math.abs(x - m[i]));
+  const total = d.reduce((a, x) => a + x, 0);
+  const top = [...d].sort((a, b) => b - a).slice(0, Math.max(2, Math.ceil(0.2 * d.length))).reduce((a, x) => a + x, 0);
+  let even = 0;
+  for (let i = 1; i + 1 < m.length; i++) if (Math.abs(m[i + 1] - m[i - 1]) <= 2) even++;
+  return { sharp: total > 1e-6 ? top / total : 0, evenShare: even / (m.length - 2), range: Math.max(...m) - Math.min(...m) };
+}
+
+/** Even bands with sharp steps between them, which a smooth curve follows much worse: flat faces, not a round surface. */
+export function banded(b: PartBands): boolean {
+  const steps = Object.values(b.sides).flat().filter((x) => x && Math.abs(x.step) >= 8 && x.kind === 'flat').length;
+  if (steps < 1) return false;
+  // most of the change in a few sharp steps, between stretches of even shade (a round surface shades off all the way)
+  if (b.range >= 12 && b.sharp >= 0.7 && b.evenShare >= 0.5) return true;
+  return b.fitBands < 0.5 * b.fitSmooth && b.fitBands < 6;
+}
+
+/** How far a part's depth lies toward one side in a picture taken at an angle (0 when it lies away from it, or the picture is square on). */
+export function farness(view: Vec2 | undefined, side: Side): number {
+  if (!view) return 0;
+  return Math.max(0, side === 'up' ? -view[1] : side === 'down' ? view[1] : side === 'left' ? -view[0] : view[0]);
+}
+
+/**
+ * How deep a part is, in pixels, from what a picture taken at an angle shows
+ * of it: an end (the surest: its width is the depth turned), or else the top or
+ * side its depth lies toward, less any bevel there (taken to match the one on
+ * the other side). Nothing when it shows too little to tell.
+ */
+export function depthFromBands(b: PartBands, view: Vec2, horizontal: boolean): number | undefined {
+  const sane = (d: number) => (d >= 0.15 * b.extent && d <= 3 * b.extent ? d : undefined);
+  const ends: Side[] = horizontal ? ['left', 'right'] : ['up', 'down'];
+  for (const side of ends) {
+    const f = farness(view, side), band = b.sides[side]?.[0];
+    if (f >= 0.25 && band && band.px >= 3) {
+      if (b.endSection && b.endSection.length >= 6) {
+        const top = b.endSection[b.endSection.length - 1][0];
+        const mid = b.endSection.filter(([u]) => u >= 0.3 * top && u <= 0.7 * top).map(([, d]) => d);
+        if (mid.length >= 3) { const d = sane(medianOf(mid)); if (d) return d; }
+      }
+      const d = sane(band.px / f);
+      if (d) return d;
+    }
+  }
+  const across: Side[] = horizontal ? ['up', 'down'] : ['left', 'right'];
+  for (const side of across) {
+    const f = farness(view, side);
+    const list = b.sides[side];
+    if (f < 0.12 || !list?.length || list[0].px < 3) continue;
+    // the top (or side) it shows is (D − 2b)·f wide and the bevel beside it a + b·f, a 45° bevel taken
+    // (b = a); the bevel on the other side looks a·(1 − f), so the two together give D
+    if (list.length >= 2) return sane(list[0].px / f + (2 * list[1].px) / (1 + f));
+    const other = b.sides[across.find((x) => x !== side)!]?.[0];
+    return sane((list[0].px - (other ? other.px : 0)) / f);
+  }
+  return undefined;
+}
+
+/**
+ * The band in from one end of a part (its left or right end lying along the
+ * picture, top or bottom standing up): in a picture taken at an angle, the end
+ * face it shows. Also how wide that band is at each point across, which is the
+ * part's depth there: its section, as seen end on.
+ */
+function readEnd(m: Uint8Array, box: Box, Lmap: Float32Array, subject: Uint8Array, w: number, h: number, horizontal: boolean, end: 'lo' | 'hi', E: number, view: Vec2): { band: Band; section: Vec2[] } | null {
+  // lines across the end: rows for a part lying along the picture
+  const [c0, c1] = horizontal ? [box.y0, box.y1] : [box.x0, box.x1];
+  const [a0, a1] = horizontal ? [box.x0, box.x1] : [box.y0, box.y1];
+  const idx = (a: number, c: number) => (horizontal ? c * w + a : a * w + c);
+  const dir = end === 'lo' ? 1 : -1;
+  const length = a1 - a0;
+  const R = Math.round(Math.min(0.35 * length, Math.max(12, 1.5 * E)));
+  const rows: Array<{ c: number; a: number; v: number[] }> = [];
+  for (let c = c0; c < c1; c++) {
+    let a = end === 'lo' ? a0 : a1 - 1;
+    while (a >= a0 && a < a1 && !m[idx(a, c)]) a += dir;
+    if (a < a0 || a >= a1) continue;
+    const beyond = a - dir;
+    if (beyond >= 0 && beyond < (horizontal ? w : h) && subject[idx(beyond, c)]) continue;
+    const v: number[] = [];
+    for (let d = 0; d <= R; d++) { const aa = a + dir * d; if (aa < a0 || aa >= a1 || !m[idx(aa, c)]) break; v.push(Lmap[idx(aa, c)]); }
+    if (v.length > R * 0.8) rows.push({ c, a, v });
+  }
+  if (rows.length < 6) return null;
+  const prof: number[] = [];
+  for (let d = 1; d <= R; d++) { const q = rows.filter((r) => r.v.length > d).map((r) => r.v[d]); if (q.length < 5) break; prof.push(medianOf(q)); }
+  if (prof.length < 6) return null;
+  const { runs } = evenRuns(prof, 3, 6);
+  if (runs.length < 2 || runs[0].b < 2) return null;
+  const inner = runs[1].level, outer = runs[0].level;
+  const band: Band = { px: runs[0].b + 1, step: outer - inner, kind: Math.abs(runs[0].slope * runs[0].b) >= Math.max(6, 0.5 * Math.abs(outer - inner)) ? 'ramp' : 'flat' };
+  // the end face in the picture is its section slanted by the angle: a point d deep along the part's
+  // depth is d·view across and down from where it would be square on. Undoing that for every pixel of
+  // the end face gives the section, as how deep it is at each point across.
+  const [dA, dC] = horizontal ? view : [view[1], view[0]];
+  const section: Vec2[] = [];
+  if (Math.abs(dA) < 0.12) return { band, section };
+  const span = new Map<number, [number, number]>();
+  // the end face's own shade on each line, and where the shade first moves off it for good: the next face.
+  // A line whose shade is not the end face's (a dark bevel running out to the end), or whose end face runs
+  // much further than its neighbours', is left out.
+  const lines = rows.map((r) => {
+    const own = [...r.v.slice(1, 4)].sort((x, y) => x - y)[1] ?? NaN;
+    let at = -1;
+    for (let d = 2; d + 1 < r.v.length; d++) if (Math.abs(r.v[d] - own) >= 8 && Math.abs(r.v[d + 1] - own) >= 8) { at = d; break; }
+    return { ...r, own, at };
+  }).filter((l) => l.at > 0 && Math.abs(l.own - outer) <= 0.5 * Math.abs(inner - outer));
+  const ref = medianOf(lines.map((l) => l.own)), mad = medianOf(lines.map((l) => Math.abs(l.own - ref)));
+  const kept = lines.filter((l, i) => {
+    if (Math.abs(l.own - ref) > Math.max(4, 3 * mad)) return false;
+    const near = lines.slice(Math.max(0, i - 3), i + 4).map((q) => q.at);
+    const md = medianOf(near);
+    return l.at <= md + Math.max(3, 0.25 * md);
+  });
+  for (const r of kept) {
+    const at = r.at;
+    for (let d = 0; d < at; d++) {
+      const z = (r.a + dir * d + 0.5) / dA;
+      const u = Math.round(r.c + 0.5 - z * dC);
+      const q = span.get(u);
+      if (q) { q[0] = Math.min(q[0], z); q[1] = Math.max(q[1], z); } else span.set(u, [z, z]);
+    }
+  }
+  const us = [...span.keys()].sort((x, y) => x - y);
+  if (us.length < 6) return { band, section };
+  const lo = us[0];
+  for (const u of us) { const [z0, z1] = span.get(u)!; section.push([u - lo, z1 - z0 + 1 / Math.abs(dA)]); }
+  return { band, section };
+}
+
 /**
  * A face seen flat on: its lightness hardly changes over the middle of it (the
  * one bin furthest out left out), and what change there is has no shape, where

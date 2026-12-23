@@ -74,6 +74,11 @@ export interface EdgeMod {
 export type HoleFit = 'close' | 'normal' | 'loose' | 'tap';
 export type HoleHead = 'none' | 'counterbore' | 'countersink';
 
+/** One side's edges bevelled or rounded into an extrusion's two flat faces: `size` in from the edge, `depth` along the extrusion (default size). */
+export interface EdgeCut { kind: 'bevel' | 'round'; size: number; depth?: number }
+/** An extrusion's edges cut by which way they face in its outline (+y is up). */
+export type EdgeCuts = Partial<Record<'up' | 'down' | 'left' | 'right', EdgeCut>>;
+
 /** Every shape parameter the app understands. Which ones apply depends on the shape. */
 export interface ShapeParams {
   width?: number;
@@ -118,6 +123,8 @@ export interface ShapeParams {
   section?: SectionKind;
   /** Box and cylinder: bevel on every edge (box) or on both ends (cylinder). */
   chamfer?: number;
+  /** extrude: its edges bevelled or rounded into the two flat faces by which way they face. */
+  edge_cuts?: EdgeCuts;
   /** Hollow: wall thickness, 0 for solid. */
   wall?: number;
   /** Hollow: leave the top open, like a box or cup. */

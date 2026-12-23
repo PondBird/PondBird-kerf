@@ -1,7 +1,7 @@
 import type { CrossSection, Manifold, ManifoldToplevel, Mat4, Vec2 as MVec2 } from 'manifold-3d';
 import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
-import type { Doc, DocNode, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
+import type { Doc, DocNode, EdgeCuts, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
@@ -170,6 +170,103 @@ export function edgedExtrude(cs: CrossSection, h: number, kind: 'round' | 'bevel
     const z = h / 2 - t;
     if (z - stations[stations.length - 1][0][0][2] > 1e-6) at(d, z);
   }
+  const ends = (st: Vec3[][]) => ({ outline: st.map((ring) => ring.map(([x, y]) => [x, y] as Vec2)) });
+  return ringsToSolid(stations, [ends(stations[0]), ends(stations[stations.length - 1])]);
+}
+
+/**
+ * An extrusion whose outline's edges are bevelled or rounded on their way
+ * into the two flat faces by how they face: those facing up (+y) by edge_cuts
+ * .up, down by .down, and so on, edges in between by a share of each (by the
+ * square of how much they face that way, so a uniform cut is the same all
+ * round). Each cut comes in `size` from the edge on the face and runs `depth`
+ * (default `size`, a 45° bevel) along the extrusion; openings stay straight.
+ * This is a bar's section with its corners cut (an octagonal tube is a box
+ * with its four long edges bevelled) carried along its outline. Built as
+ * layers of the outline joined into one solid; cuts too big for the part are
+ * made smaller until no layer crosses itself.
+ */
+export function cutEdgesExtrude(cs: CrossSection, h: number, cuts: EdgeCuts): Manifold {
+  const { CrossSection: CS } = kernel();
+  const rings = (cs.toPolygons() as unknown as Vec2[][]).filter((q) => q.length >= 3);
+  const shoelace = (q: Vec2[]) => { let s = 0; for (let i = 0; i < q.length; i++) { const a = q[i], b = q[(i + 1) % q.length]; s += a[0] * b[1] - b[0] * a[1]; } return s / 2; };
+  const outer = rings.map((q) => shoelace(q) > 0);
+  const xs = rings.flat().map((q) => q[0]), ys = rings.flat().map((q) => q[1]);
+  const spanX = Math.max(...xs) - Math.min(...xs), spanY = Math.max(...ys) - Math.min(...ys);
+  const DIRS = { up: [0, 1], down: [0, -1], left: [-1, 0], right: [1, 0] } as const;
+  type Dir = keyof typeof DIRS;
+  const dirs = (Object.keys(DIRS) as Dir[]).filter((d) => (cuts[d]?.size ?? 0) > 0);
+  if (!dirs.length) return cs.extrude(h, 0, 0, [1, 1], true);
+  // no cut more than half the part across it, nor half the extrusion deep
+  const size0: Record<string, number> = {}, deep: Record<string, number> = {};
+  for (const d of dirs) {
+    const c = cuts[d]!;
+    size0[d] = Math.min(c.size, 0.49 * (d === 'up' || d === 'down' ? spanY : spanX));
+    deep[d] = Math.min(c.depth ?? c.size, 0.49 * h);
+  }
+  // how each corner of an outline moves for each direction's whole cut: where its two edges' moved lines meet
+  const moves = rings.map((ring, r) => ring.map((q, i) => {
+    const out: Record<string, Vec2> = {};
+    if (!outer[r]) return out;
+    const a = ring[(i - 1 + ring.length) % ring.length], b = ring[(i + 1) % ring.length];
+    const n1 = leftNormal(a, q), n2 = leftNormal(q, b);
+    for (const d of dirs) {
+      const [dx, dy] = DIRS[d];
+      // the outward normal is the opposite of the inward one
+      const w1 = Math.max(0, -(n1[0] * dx + n1[1] * dy)) ** 2, w2 = Math.max(0, -(n2[0] * dx + n2[1] * dy)) ** 2;
+      const d1 = w1, d2 = w2;
+      if (!d1 && !d2) continue;
+      const det = n1[0] * n2[1] - n1[1] * n2[0];
+      let m: Vec2 = Math.abs(det) < 0.05
+        ? [(n1[0] + n2[0]) * (d1 + d2) / 4, (n1[1] + n2[1]) * (d1 + d2) / 4]
+        : [(d1 * n2[1] - d2 * n1[1]) / det, (n1[0] * d2 - n2[0] * d1) / det];
+      const len = Math.hypot(m[0], m[1]), most = 4 * Math.max(d1, d2);
+      if (len > most) m = [(m[0] * most) / len, (m[1] * most) / len];
+      out[d] = m;
+    }
+    return out;
+  }));
+  const layer = (frac: Record<string, number>, scale: number): Vec2[][] => rings.map((ring, r) => ring.map((q, i) => {
+    let x = q[0], y = q[1];
+    for (const d of dirs) {
+      const m = moves[r][i][d];
+      if (!m || !frac[d]) continue;
+      x += m[0] * frac[d] * size0[d] * scale; y += m[1] * frac[d] * size0[d] * scale;
+    }
+    return [x, y] as Vec2;
+  }));
+  // the deepest layer must not cross itself, nor turn any edge over
+  const full = Object.fromEntries(dirs.map((d) => [d, 1]));
+  const bad = (scale: number) => {
+    const L = layer(full, scale);
+    for (let r = 0; r < rings.length; r++) for (let i = 0; i < rings[r].length; i++) {
+      const a = rings[r][i], b = rings[r][(i + 1) % rings[r].length], a2 = L[r][i], b2 = L[r][(i + 1) % rings[r].length];
+      if ((b2[0] - a2[0]) * (b[0] - a[0]) + (b2[1] - a2[1]) * (b[1] - a[1]) < 0.1 * ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2)) return true;
+    }
+    const want = L.reduce((sum, q) => sum + shoelace(q), 0);
+    const c = new CS(L as MVec2[][], 'Positive');
+    const got = c.area();
+    c.delete();
+    return want <= 0 || Math.abs(got - want) > 0.005 * Math.abs(want) + 1e-6;
+  };
+  let scale = 1;
+  for (let tries = 0; tries < 10 && bad(scale); tries++) scale *= 0.7;
+  if (bad(scale)) return cs.extrude(h, 0, 0, [1, 1], true);
+  // stations in from a face: where each cut's bevel ends, or along each round's curve
+  const ts = new Set<number>([0]);
+  for (const d of dirs) {
+    const steps = cuts[d]!.kind === 'round' ? Math.max(3, Math.min(8, Math.ceil(size0[d] / 0.5))) : 1;
+    for (let k = 1; k <= steps; k++) ts.add(deep[d] * (cuts[d]!.kind === 'round' ? 1 - Math.cos((Math.PI / 2) * (k / steps)) : k / steps));
+  }
+  const fracAt = (t: number) => Object.fromEntries(dirs.map((d) => {
+    const u = Math.min(1, t / deep[d]);
+    return [d, cuts[d]!.kind === 'round' ? 1 - Math.sqrt(Math.max(0, 1 - (1 - u) ** 2)) : 1 - u];
+  }));
+  const tList = [...ts].sort((a, b) => a - b);
+  const stations: Vec3[][][] = [];
+  const at = (t: number, z: number) => stations.push(layer(fracAt(t), scale).map((ring) => ring.map(([x, y]) => [x, y, z] as Vec3)));
+  for (const t of tList) at(t, -h / 2 + t);
+  for (const t of [...tList].reverse()) if (h / 2 - t - (-h / 2 + tList[tList.length - 1]) > 1e-6) at(t, h / 2 - t);
   const ends = (st: Vec3[][]) => ({ outline: st.map((ring) => ring.map(([x, y]) => [x, y] as Vec2)) });
   return ringsToSolid(stations, [ends(stations[0]), ends(stations[stations.length - 1])]);
 }
@@ -360,6 +457,7 @@ export function buildPart(node: PartNode): Manifold {
         if (cs.area() <= 1e-9) throw new Error('The profile has no area. Check that points trace a closed outline without crossing itself.');
         cs = roundCorners(cs, p.corner_radius ?? 0, keep);
         const er = p.edge_radius ?? 0, ch = p.chamfer ?? 0;
+        if (p.edge_cuts && !(wall > 0)) return cutEdgesExtrude(cs, p.height!, p.edge_cuts);
         if ((er > 0 || ch > 0) && !(wall > 0)) return edgedExtrude(cs, p.height!, er > 0 ? 'round' : 'bevel', er > 0 ? er : ch);
         return extrudeHollow(cs, p.height!, wall, openTop, keep);
       }
