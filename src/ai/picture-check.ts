@@ -10,6 +10,8 @@ export interface LastCompare {
   pass: boolean;
   overlap: number;
   differences: string[];
+  /** look_at_picture inputs for where it differs most. */
+  closer: Record<string, unknown>[];
   /** What it was asked, to run it again the same way. */
   input: Record<string, unknown>;
 }
@@ -63,6 +65,7 @@ export class PictureCheck {
       pass: d.pass === true,
       overlap: typeof d.overlap_percent === 'number' ? d.overlap_percent : 0,
       differences: [...list(d.differences), ...list(d.inside)],
+      closer: Array.isArray(d.look_closer) ? (d.look_closer as unknown[]).filter((x): x is Record<string, unknown> => !!x && typeof x === 'object') : [],
       input: input && typeof input === 'object' ? { ...(input as Record<string, unknown>) } : {},
     };
   }
@@ -92,7 +95,7 @@ export class PictureCheck {
     }
     if (this.failedEarly(doc)) {
       this.sentBack();
-      return `[Kerf check] The last comparison did not pass (${this.last!.overlap}% overlap). Look at the picture and the design side by side: fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), add what the picture shows and the design lacks, tune sizes with refine_to_image, and compare again. If what is left cannot be fixed (perspective, a hidden side), say so in your reply.`;
+      return `[Kerf check] The last comparison did not pass (${this.last!.overlap}% overlap). ${this.last!.closer.length ? 'Run look_at_picture with each entry of look_closer from its result to see the worst places large, beside the design. ' : ''}Look at the picture and the design side by side: fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), add what the picture shows and the design lacks, tune sizes with refine_to_image, and compare again. If what is left cannot be fixed (perspective, a hidden side), say so in your reply.`;
     }
     return null;
   }

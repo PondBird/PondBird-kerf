@@ -6,6 +6,7 @@ import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage
 import { imageNote } from './images';
 import { pictureRef, type PictureRef } from './picture';
 import { PictureCheck } from './picture-check';
+import { firstLook } from './picture-tools';
 
 export { AssistantError, type AgentEvents, type Effort };
 
@@ -112,12 +113,23 @@ export class DesignAssistant implements AssistantBackend {
     const { store, engine } = this.ctx;
     const note = imageNote(images, this.pictures.length + 1);
     this.pictures.push(...images.map(pictureRef));
+    // each picture once more with rulers in its pixels, so its corners can be marked in the first round
+    const ruled: { n: number; data: string }[] = [];
+    for (let i = 0; i < Math.min(4, images.length); i++) {
+      const n = this.pictures.length - images.length + 1 + i;
+      const url = await firstLook({ ...this.ctx, pictures: () => this.pictures }, n);
+      if (url) ruled.push({ n, data: url.slice(url.indexOf(',') + 1) });
+    }
     this.messages.push({
       role: 'user',
       content: [
         // pictures go before the words that refer to them
         ...images.map((img) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: img.mediaType, data: img.base64 } })),
         ...(note ? [{ type: 'text' as const, text: note }] : []),
+        ...ruled.flatMap((p) => [
+          { type: 'text' as const, text: `[Kerf: picture ${p.n} again, larger, with rulers that count its own pixels. Read corners off them for match_camera.]` },
+          { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/jpeg' as const, data: p.data } },
+        ]),
         { type: 'text', text },
         { type: 'text', text: modelState(store.doc, engine, store.selection) },
       ],

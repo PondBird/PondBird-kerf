@@ -13,6 +13,7 @@ import type { Doc, ModelProgram, PartSpec, Vec2, Vec3 } from '../core/types';
 import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
 import { madePicture, type PictureRef } from './picture';
+import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
 import { cropRound, drawPanels, type Path, type Rect, type Tag } from './sheet';
 import { cleanFitted, fitShapes, type ShapeFit } from './shapefit';
 import { canDraw, meshesOf, ok, pickPicture, r, subjectNotes, withImage, type ToolContext, type ToolOutcome } from './toolkit';
@@ -79,8 +80,8 @@ export const pictureSchemas = {
   }),
   refine_to_image: z.object({
     model: z.string().describe('The model from build_model (default: the last one built)').optional(),
-    sizes: z.array(z.string()).describe('Named sizes to tune').optional(),
-    parts: z.array(z.string()).describe('Parts (by ref) whose own position and size numbers to tune').optional(),
+    sizes: z.array(z.string()).describe('Named sizes to tune (default, with parts left out too: everything the pictures show)').optional(),
+    parts: z.array(z.string()).describe('Parts (by ref; a group with all in it, or "group.part") whose own position and size numbers to tune').optional(),
     images: z.array(z.number().int().min(1)).describe('Pictures to match, all at once (default: every one with a camera)').optional(),
     camera: z.boolean().describe('Also let the cameras move a little (default true)').optional(),
     keep_within: z.number().describe('How far a size may change, in percent (default 40)').optional(),
@@ -288,6 +289,20 @@ async function lookAtPicture(ctx: ToolContext, input: Record<string, any>): Prom
   return withImage(`Looked closer at ${pic.name}`, data, url, `Picture ${n}${input.region ? ', closer' : ''}, with rulers in its pixels.`);
 }
 
+/** A picture as it is first shown to the assistant beside the user's own copy: the subject large, with rulers, so corners can be read off at once. */
+export async function firstLook(ctx: ToolContext, n: number): Promise<string | null> {
+  if (ctx.images === false || !canDraw()) return null;
+  try {
+    const pic = pickPicture(ctx, n);
+    const found = await subjectOf(pic, {}).catch(() => null);
+    const crop: Rect = found?.clear ? cropRound(found.box, pic, 0.05) : [0, 0, pic.width, pic.height];
+    const px = await pic.pixels(Math.round(Math.max(600, Math.min(3000, (1300 / (crop[2] - crop[0])) * Math.max(pic.width, pic.height)))));
+    return await drawPanels([{ title: `Picture ${n}`, px, rulers: true }], crop, pic, 1100, 860);
+  } catch {
+    return null;
+  }
+}
+
 async function straighten(ctx: ToolContext, pic: PictureRef, n: number, input: Record<string, any>): Promise<ToolOutcome> {
   const cam = cameraOf(pic);
   const p = planeOf(input.face, cam, knownSizes(ctx.store.doc));
@@ -347,6 +362,9 @@ function cameraAt(pic: PictureRef, box: Rect, turn: [number, number, number], si
 
 const span = (pts: Vec3[]) => Math.max(...[0, 1, 2].map((k) => Math.max(...pts.map((q) => q[k])) - Math.min(...pts.map((q) => q[k]))));
 
+/** Below this overlap a camera and a design do not belong together yet. */
+const LINED_UP = 0.55;
+
 async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?: AbortSignal): Promise<ToolOutcome> {
   const pic = pickPicture(ctx, input.image), n = numberFor(ctx, input.image);
   if (pic.face) throw new Error(`Picture ${n} is a straightened face: its camera is already known.`);
@@ -386,6 +404,7 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     } catch { /* the marks as given stand */ }
     pic.camera = got.camera;
     pic.judged = undefined;
+    pic.exact = raw.length - got.left.length >= 6 && got.rms <= 0.006 * Math.max(pic.width, pic.height);
     keepOutlines(ctx, n, got.camera);
     const vars = { ...sizes };
     solve.forEach((k, i) => { vars[k] = got.sizes[i]; });
@@ -411,6 +430,8 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     notes.push(...found.notes);
     const size = { height: input.height_mm as number | undefined, width: input.width_mm as number | undefined };
     let camera: PhotoCamera;
+    const kept = !input.view && !input.turn && !!pic.exact && !!pic.camera && bodies.ids.length > 0;
+    if (input.view || input.turn) pic.exact = false;
     if (input.view) camera = cameraAt(pic, found.box, [...VIEW_TURN[input.view], 0], size, 0);
     else if (input.turn) camera = cameraAt(pic, found.box, [input.turn[0], input.turn[1], input.turn[2] ?? 0], size, input.lens_deg ?? 30);
     else if (pic.camera && bodies.ids.length) camera = pic.camera;
@@ -421,18 +442,31 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     if (bodies.ids.length && !(input.view && (size.height || size.width))) {
       const { target } = await targetOf(pic, camera, 220, input);
       if (!target.mask) notes.push('The subject does not stand out from the background, so the camera could not be fitted to the design: give subject, your outline round it, or points.');
+      else if (kept) {
+        fit = scoreMeshes(bodies.meshes, target, camera);
+        notes.push(fit.overlap < LINED_UP
+          ? `The camera from your marked points was kept, but the design covers only ${r(100 * fit.overlap, 0)}% of the subject from there: its size or place does not agree with the coordinates you gave the points. Move or resize the design to them, or mark the points again.`
+          : 'The camera came from marked points, which are surer than a rough design, so it was kept. Where the design is off, change the design.');
+      }
       else {
         camera = centreCamera(bodies.meshes, target, camera);
         if (!input.view) {
           const got = await fitCamera(bodies.meshes, target, camera, { evals: 420, ms: 9000, signal }, !!input.turn, pic.judged);
           camera = got.camera; fit = got.score;
+          if (fit.overlap < LINED_UP && !input.turn) {
+            // lost: from the angle it had, set over the subject afresh
+            const w = cameraWords(pic.camera!), again = cameraAt(pic, found.box, [w.turned_deg, w.from_above_deg, 0], { height: meshBox(bodies.meshes).max[2] - Math.min(0, meshBox(bodies.meshes).min[2]) }, 30);
+            const second = await fitCamera(bodies.meshes, target, centreCamera(bodies.meshes, target, again), { evals: 420, ms: 9000, signal }, true);
+            if (second.score.total < got.score.total) { camera = second.camera; fit = second.score; }
+          }
+          if (fit.overlap < LINED_UP) notes.push(`The design does not line up with the picture from any angle near this one (${r(100 * fit.overlap, 0)}% overlap). Mark points, or give turn again; if the angle is right, main parts are missing or far off.`);
         }
       }
     }
     pic.camera = camera;
     keepOutlines(ctx, n, camera);
     data = { subject_px: found.box.map((v) => Math.round(v)), ...(fit ? { overlap_with_design_percent: r(100 * fit.overlap, 1) } : {}) };
-    if (!input.view && !bodies.ids.length) notes.push('This is a first estimate. Build the main shapes, then run match_camera on this picture again (no other settings) to line it up with them.');
+    if (!input.view && !bodies.ids.length) notes.push('This is a first estimate, often 3 to 6° out, which makes every depth wrong. If the object has corners or marks, give points instead: read 6 or more off the rulers. Otherwise build the main shapes, then run match_camera on this picture again (no other settings) to line it up with them.');
   }
   const words = cameraWords(pic.camera!);
   const out = { picture: n, camera: words, ...data, notes };
@@ -905,9 +939,11 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     if (own) { const p = rgbOf(own), q = rgbOf(c.color), A = labOf(p[0], p[1], p[2]), B = labOf(q[0], q[1], q[2]); if (Math.hypot(0.6 * (A[0] - B[0]), A[1] - B[1], A[2] - B[2]) > 26) inside.push(`${b.names[k]} (${b.ids[k]}) is ${own}, and the picture shows ${c.color}: paint_from_image colours the parts.`); }
   });
   const hidden = b.ids.filter((_, k) => !v.id.includes(k)).map((id, k) => `${b.names[b.ids.indexOf(id)] ?? k} (${id})`);
+  const closer = pass ? [] : worstPlaces(v, t, wash.data, sub, f, pic);
   const data = {
     picture: n, through: 'the picture\'s own camera', camera: cameraWords(cam),
     ...(t.mask ? { overlap_percent: r(100 * overlap, 1), matching_within_a_pixel_percent: r(100 * close, 1) } : {}), pass, differences,
+    ...(closer.length ? { look_closer: closer.map((region) => ({ image: n, region, design: true })) } : {}),
     ...(inside.length ? { inside } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
     lines_match_percent: r(100 * (1 - score.lines), 0), notes, design_size_mm: r(size, 1),
   };
@@ -924,6 +960,39 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     { title: 'Red: missing, blue: too much', px: big, wash, tags },
   ], crop, pic, 1540, 640);
   return withImage(summary, data, url, 'Left: the picture. Middle: the design from the same camera. Right: the picture with the design\'s lines over it; red is in the picture only, blue in the design only, numbered as in differences. Look for missing details and wrong shapes inside the outline too.');
+}
+
+/** Up to two parts of the picture, in its pixels, where the design differs most from it for their size: places to look at closer. */
+function worstPlaces(v: ModelView, t: Target, wash: Uint8Array, sub: number, f: number, pic: { width: number; height: number }): number[][] {
+  const { w, h } = t, sum = new Float64Array((w + 1) * (h + 1)), lines = modelLines(v);
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      // outside or missing counts in full; a line of the design with none near it in the picture, half
+      row += wash[i] === 1 || wash[i] === 2 ? 1 : lines[i] && (!t.mask || t.mask[i]) && t.lines[i] > 2.5 ? 0.5 : 0;
+      sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+    }
+  }
+  const side = Math.max(24, Math.round(0.3 * sub)), step = Math.max(2, Math.round(side / 8)), W = Math.min(side, w), H = Math.min(side, h);
+  const all: { x: number; y: number; n: number }[] = [];
+  for (let y = 0; y <= h - H; y += step) for (let x = 0; x <= w - W; x += step) all.push({ x, y, n: sum[(y + H) * (w + 1) + x + W] - sum[y * (w + 1) + x + W] - sum[(y + H) * (w + 1) + x] + sum[y * (w + 1) + x] });
+  all.sort((a, b) => b.n - a.n);
+  // of the windows that hold about as much, the one with it in the middle
+  const count = (x: number, y: number) => sum[(y + 1) * (w + 1) + x + 1] - sum[y * (w + 1) + x + 1] - sum[(y + 1) * (w + 1) + x] + sum[y * (w + 1) + x];
+  const offCentre = (p: { x: number; y: number }) => {
+    let n = 0, cx = 0, cy = 0;
+    for (let y = p.y; y < p.y + H; y++) for (let x = p.x; x < p.x + W; x++) { const c = count(x, y); if (c) { n += c; cx += c * x; cy += c * y; } }
+    return n ? Math.hypot(cx / n - p.x - W / 2, cy / n - p.y - H / 2) : Infinity;
+  };
+  const out: typeof all = [];
+  while (out.length < 2) {
+    const free = all.filter((p) => out.every((q) => Math.abs(q.x - p.x) >= 0.8 * W || Math.abs(q.y - p.y) >= 0.8 * H));
+    if (!free.length || free[0].n < 0.01 * W * H) break;
+    const near = free.filter((p) => p.n >= 0.75 * free[0].n).slice(0, 60).map((p) => ({ p, off: offCentre(p) })).sort((a, b) => a.off - b.off);
+    out.push(near[0].p);
+  }
+  return out.map((p) => [Math.max(0, Math.round(p.x * f)), Math.max(0, Math.round(p.y * f)), Math.min(pic.width, Math.round((p.x + W) * f)), Math.min(pic.height, Math.round((p.y + H) * f))]);
 }
 
 const dirDot = (a: ArrayLike<number>, b: ArrayLike<number>) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -953,39 +1022,10 @@ async function paintFromImage(ctx: ToolContext, input: Record<string, any>): Pro
 
 // ---------------------------------------------------------------- tuning sizes
 
-const TUNED = ['at', 'position', 'from', 'to', 'size', 'span', 'diameter', 'radius', 'width', 'depth', 'height', 'length', 'outer_diameter', 'inner_diameter', 'bottom_diameter', 'top_diameter', 'major_diameter', 'minor_diameter', 'path', 'items', 'turn', 'rotation'];
-
-interface Knob { name: string; start: number; step: number; lo: number; hi: number; put: (p: ModelProgram, v: number) => void }
-
-/** The numbers of a part's own place and size, each as something to turn. */
-function knobsOf(part: PartSpec, ref: string, size: number, share: number, vars: Record<string, number>): Knob[] {
-  const out: Knob[] = [];
-  const visit = (v: unknown, path: (string | number)[], angle: boolean, place: boolean) => {
-    if (Array.isArray(v)) { v.forEach((x, i) => visit(x, [...path, i], angle, place)); return; }
-    if (v && typeof v === 'object') {
-      for (const [k, x] of Object.entries(v)) if (['at', 'size', 'path', 'depth', 'round'].includes(k)) visit(x, [...path, k], false, k === 'at' || k === 'path');
-      return;
-    }
-    let start: number;
-    if (typeof v === 'number') start = v;
-    else if (typeof v === 'string') { try { start = evalWith(v, vars); } catch { return; } } else return;
-    // a place at exactly 0 is usually the middle on purpose
-    if (place && start === 0) return;
-    const reach = angle ? 25 : place ? 0.12 * size : Math.max(share * Math.abs(start), 0.01 * size);
-    const lo = !angle && !place ? Math.max(0.05 * Math.abs(start), start - reach) : start - reach;
-    const set = (p: ModelProgram, x: number) => {
-      let at: any = p.parts.find((q) => q.ref === ref);
-      for (const k of path.slice(0, -1)) at = at[k];
-      at[path[path.length - 1]] = typeof v === 'number' ? r(x, 2) : `${v} ${x >= start ? '+' : '-'} ${r(Math.abs(x - start), 2)}`;
-    };
-    out.push({ name: `${ref}.${path.map((k) => (typeof k === 'number' ? `[${k}]` : k)).join('.').replace(/\.\[/g, '[')}`, start, step: reach / 6, lo, hi: start + reach, put: set });
-  };
-  for (const k of TUNED) if (part[k] !== undefined) visit(part[k], [k], k === 'turn' || k === 'rotation', ['at', 'position', 'from', 'to', 'span', 'path'].includes(k));
-  return out;
-}
-
 /** What moving a size to its limit must be worth in the match: the model's own sizes count for something where the picture is unclear. */
 const SIZE_PULL = 0.05;
+/** How many numbers are tuned at once. */
+const MOST_KNOBS = 30;
 
 async function refineToImage(ctx: ToolContext, input: Record<string, any>, signal?: AbortSignal): Promise<ToolOutcome> {
   const { store } = ctx, doc = store.doc;
@@ -998,23 +1038,35 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   const pics = nums.map((i) => pickPicture(ctx, i));
   if (!pics.length) throw new Error('No picture has its camera matched yet: run match_camera first');
   const vars0 = resolveVars(program.vars);
-  const size = meshBox(bodiesOf(ctx).meshes).size;
+  const whole = meshBox(bodiesOf(ctx).meshes), size = whole.size;
   const share = Math.max(0.02, Math.min(3, (input.keep_within ?? 40) / 100));
-  const knobs: Knob[] = [];
-  for (const k of (input.sizes ?? []) as string[]) {
+  const askedSizes = input.sizes as string[] | undefined, askedParts = input.parts as string[] | undefined;
+  // nothing named: everything, except the sizes the whole design was given
+  const anything = !askedSizes?.length && !askedParts?.length;
+  const given = (v: number) => [0, 1, 2].some((i) => Math.abs(whole.max[i] - whole.min[i] - v) < 0.002 * size);
+  let knobs: Knob[] = [];
+  for (const k of askedSizes ?? (anything ? Object.keys(program.vars) : [])) {
     const v = program.vars[k];
     if (v === undefined) throw new Error(`The model has no size called "${k}" (it has ${Object.keys(program.vars).join(', ') || 'none'})`);
-    if (typeof v !== 'number') throw new Error(`"${k}" is worked out from other sizes: tune those instead`);
+    if (typeof v !== 'number') { if (anything) continue; throw new Error(`"${k}" is worked out from other sizes: tune those instead`); }
+    if (anything && given(v)) continue;
     const reach = Math.max(share * Math.abs(v), v === 0 ? 0.08 * size : 0.008 * size);
     knobs.push({ name: k, start: v, step: reach / 6, lo: v > 0 ? Math.max(0.03 * v, v - reach) : v - reach, hi: v + reach, put: (p, x) => { p.vars[k] = r(x, 2); } });
   }
-  for (const ref of (input.parts ?? []) as string[]) {
-    const part = program.parts.find((p) => p.ref === ref);
-    if (!part) throw new Error(`The model has no part "${ref}" (it has ${program.parts.map((p) => p.ref).join(', ')})`);
-    knobs.push(...knobsOf(part, ref, size, share, vars0));
+  const refs = anything ? everyPart(program.parts) : [...new Set((askedParts ?? []).flatMap((ref) => {
+    // a group stands for itself and what is in it
+    const got = wayTo(program.parts, ref);
+    return got ? [ref, ...everyPart((got.part.parts as PartSpec[] | undefined) ?? []).map((q) => `${ref}.${q}`)] : [ref];
+  }))];
+  for (const ref of refs) {
+    const got = wayTo(program.parts, ref);
+    if (!got) { if (anything) continue; throw new Error(`The model has no part "${ref}" (it has ${everyPart(program.parts).join(', ')})`); }
+    const top = String(got.top.ref), inGroup = got.path.length > 0;
+    const own = inGroup && program.made[top]?.ids.length ? meshBox(meshesOf(ctx.engine, doc, program.made[top].ids)).size : size;
+    knobs.push(...knobsOf(got.part, top, got.path, ref, { size: own, share, vars: vars0, top: whole.max[2] }));
   }
-  if (!knobs.length) throw new Error('Name what to tune: sizes (named sizes of the model) or parts (by ref), at most about 12 numbers at a time');
-  if (knobs.length > 26) throw new Error(`That is ${knobs.length} numbers to tune at once; name fewer parts or sizes (26 at most)`);
+  knobs = knobs.filter((k, i) => knobs.findIndex((q) => q.name === k.name) === i);
+  if (!knobs.length) throw new Error('Nothing here can be tuned: name sizes that are plain numbers, or parts with their own numbers');
 
   // everything else in the design stays as it is
   const mine = new Set(Object.values(program.made).flatMap((m) => m.ids));
@@ -1053,6 +1105,38 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     }
     return out;
   };
+  const targetsAt = async (side: number) => Promise.all(pics.map(async (p) => (await targetOf(p, p.camera!, side)).target));
+  const rough = await targetsAt(170), fine = await targetsAt(300);
+  if (rough.every((t) => !t.mask)) throw new Error('The subject does not stand out from the background in these pictures, so sizes cannot be tuned to them. Give match_camera subject, your outline round it.');
+  const before = meshesFor(knobs.map((k) => k.start));
+  if (!before) throw new Error('The model does not build with its sizes as they are');
+  const was = fine.map((t) => scoreMeshes(before, t));
+  const mean = (l: Score[], k: keyof Score) => l.reduce((s, q) => s + q[k], 0) / l.length;
+  if (mean(was, 'overlap') < LINED_UP && rough.some((t) => t.mask)) throw new Error(`The design covers only ${r(100 * mean(was, 'overlap'), 0)}% of the subject from the camera as matched, so tuning would bend it out of shape. Match the camera again (points are surest), or build the missing main parts, then tune.`);
+  // the better it matches already, the less any one size is likely to be off: a good model is not bent to small errors in the picture
+  if (anything && fine.some((t) => t.mask)) {
+    const tight = Math.max(0.15, Math.min(1, (1 - mean(was, 'overlap')) / 0.2));
+    knobs = knobs.map((k) => ({ ...k, step: k.step * tight, lo: k.start - (k.start - k.lo) * tight, hi: k.start + (k.hi - k.start) * tight }));
+  }
+  // too many to turn at once: those that change the pictures most
+  const left: string[] = [];
+  if (knobs.length > MOST_KNOBS) {
+    const start = knobs.map((k) => k.start);
+    const view = (m: DrawnMesh[]) => pics.map((p) => drawModel(m, p.camera!, 200, Math.max(1, Math.round((200 * p.height) / p.width))).id);
+    const plain = view(before), shows = new Map<Knob, number>();
+    for (const [i, k] of knobs.entries()) {
+      if (signal?.aborted) throw new Error('Stopped');
+      if (i % 8 === 7) await new Promise((done) => setTimeout(done, 0));
+      const x = [...start]; x[i] += k.step;
+      const m = meshesFor(x);
+      let n = 0;
+      if (m) view(m).forEach((id, j) => { for (let q = 0; q < id.length; q++) if (id[q] !== plain[j][q]) n++; });
+      shows.set(k, n);
+    }
+    const kept = new Set([...knobs].sort((a, b) => shows.get(b)! - shows.get(a)!).slice(0, MOST_KNOBS));
+    left.push(...knobs.filter((k) => !kept.has(k)).map((k) => k.name));
+    knobs = knobs.filter((k) => kept.has(k));
+  }
   const free = input.camera !== false;
   // a square-on view may only slide; a photo may also turn a little (its scale is tied to the sizes)
   const camKeys = pics.map((p) => (!free ? [] : p.camera!.k === 0 && [0, 1, 2].some((i) => Math.abs(p.camera!.toward[i]) > 0.999) ? [3, 4] : [0, 1, 2, 3, 4]));
@@ -1076,12 +1160,6 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     return s / targets.length;
   };
   const pull = [...knobs.map((k) => (SIZE_PULL * pics.length) / Math.max(1e-6, k.hi - k.start) ** 2), ...camKeys.flatMap((keys) => keys.map((k) => camPull[k]))];
-  const targetsAt = async (side: number) => Promise.all(pics.map(async (p) => (await targetOf(p, p.camera!, side)).target));
-  const rough = await targetsAt(170), fine = await targetsAt(300);
-  if (rough.every((t) => !t.mask)) throw new Error('The subject does not stand out from the background in these pictures, so sizes cannot be tuned to them. Give match_camera subject, your outline round it.');
-  const before = meshesFor(x0);
-  if (!before) throw new Error('The model does not build with its sizes as they are');
-  const was = fine.map((t) => scoreMeshes(before, t));
   const effort = Math.min(1, 0.35 + knobs.length / 12);
   const costFine = makeCost(fine), costRough = makeCost(rough);
   // every size and camera together first, then one at a time to finish
@@ -1106,7 +1184,6 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   });
   const after = meshesFor(x)!, cams = camsAt(x);
   const now = fine.map((t, j) => scoreMeshes(after, t, cams[j].cam));
-  const mean = (l: Score[], k: keyof Score) => l.reduce((s, q) => s + q[k], 0) / l.length;
   const better = mean(now, 'total') < mean(was, 'total') - 0.0005;
   const changed: Record<string, { from: number; to: number }> = {};
   let report: ModelReport | null = null;
@@ -1115,7 +1192,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     const p: ModelProgram = structuredClone(program);
     knobs.forEach((k, i) => { if (Math.abs(x[i] - k.start) > 0.004 * Math.max(1, Math.abs(k.start))) { k.put(p, x[i]); changed[k.name] = { from: r(k.start, 2), to: r(x[i], 2) }; } });
     if (Object.keys(changed).length) {
-      const refs = new Set(Object.keys(changed).filter((k) => k.includes('.')).map((k) => k.slice(0, k.indexOf('.'))));
+      const refs = new Set(knobs.filter((k) => changed[k.name] && k.part).map((k) => k.part!));
       report = store.apply(`Fit ${name} to the picture`, (d) => buildProgram(d, ctx.engine, name, { vars: p.vars, parts: p.parts.filter((q) => refs.has(q.ref as string)) }));
     }
   }
@@ -1125,6 +1202,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     overlap_percent: { before: r(100 * mean(was, 'overlap'), 1), after: r(100 * mean(better ? now : was, 'overlap'), 1) },
     lines_match_percent: { before: r(100 * (1 - mean(was, 'lines')), 0), after: r(100 * (1 - mean(better ? now : was, 'lines')), 0) },
     changed: Object.keys(changed).length ? changed : 'nothing: the sizes already matched as well as they can',
+    ...(left.length ? { not_tuned_this_time: left.length > 14 ? [...left.slice(0, 14), `and ${left.length - 14} more`] : left } : {}),
     ...(unseen.length ? { not_shown_by_the_pictures: unseen } : {}),
     ...(limits.length ? { at_their_limit: limits, note: 'Those went as far as keep_within allows: the shape itself is probably wrong there, so look closer.' } : {}),
     ...(report?.errors.length ? { errors: report.errors } : {}), tries: all.evals + one.evals + two.evals,

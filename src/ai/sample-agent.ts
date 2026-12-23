@@ -10,6 +10,7 @@ import { describeDesign, describeNode, executeTool, modelState, type ToolContext
 import { imageNote } from './images';
 import { dataUrlBlob, pictureRef, type PictureRef } from './picture';
 import { PictureCheck, outcomeData } from './picture-check';
+import { firstLook } from './picture-tools';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -185,8 +186,16 @@ export class SampleAssistant implements AssistantBackend {
     this.canShow = (limits?.images?.maxCount ?? 0) > 0;
     this.unseen = [];
     this.facts = [];
-    const latest = `${note ? `${note}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
-    const pictures = images.length ? { images: images.map((i) => i.blob) } : {};
+    // each picture once more with rulers in its pixels, so its corners can be marked in the first round
+    const ruled: Blob[] = [];
+    const room = (limits?.images?.maxCount ?? 0) - images.length, firstNew = this.pictures.length - images.length + 1;
+    for (let i = 0; i < Math.min(images.length, room); i++) {
+      const url = await firstLook(this.toolCtx(), firstNew + i);
+      if (url) ruled.push(dataUrlBlob(url));
+    }
+    const look = ruled.length ? `[Kerf: ${ruled.length === 1 ? `the last image attached is picture ${firstNew}` : `the last ${ruled.length} images attached are pictures ${firstNew} to ${firstNew + ruled.length - 1}`} again, larger, with rulers that count its own pixels. Read corners off them for match_camera.]` : '';
+    const latest = `${note ? `${note}\n\n` : ''}${look ? `${look}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
+    const pictures = images.length ? { images: [...images.map((i) => i.blob), ...ruled] } : {};
     events.onStep();
 
     store.beginBatch('Assistant changes');
@@ -210,7 +219,7 @@ export class SampleAssistant implements AssistantBackend {
         if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
         else if (!signal.aborted) reply += await this.goOn(sample, latest, reply, log, call, events, signal, tier, limits.tools.maxCount, limits.images?.maxCount ?? 0);
       } else {
-        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
+        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, images.length ? images.map((i) => i.blob) : undefined);
       }
       if (applied && applied !== tier) {
         events.onProgress(`Answered by the ${TIER_LABEL[applied]} model, because your Claude plan does not include ${TIER_LABEL[tier]} here.`);
@@ -255,7 +264,7 @@ export class SampleAssistant implements AssistantBackend {
       const looked = maxImages > 0 && this.unseen.some((p) => LOOKS.has(p.op));
       const differs = check.failedEarly(store.doc);
       if (signal.aborted || (!looked && !differs)) break;
-      if (differs) check.sentBack();
+      if (differs) { check.sentBack(); await this.closeUps(check.last!.closer, maxImages, signal); }
 
       // the user's own pictures first, then the newest of what was drawn
       const own = this.latestImages.slice(0, Math.max(1, maxImages - 1));
@@ -314,6 +323,17 @@ export class SampleAssistant implements AssistantBackend {
     if (outcome.isError) return;
     log.push(outcome.summary);
     this.note('compare_with_image', input, outcome);
+  }
+
+  /** Where the design differs most, large and beside the design, as far as there is room for more images. */
+  private async closeUps(places: Record<string, unknown>[], maxImages: number, signal: AbortSignal): Promise<void> {
+    if (!this.canShow || this.unseen.some((p) => p.op === 'look_at_picture')) return;
+    const own = Math.min(this.latestImages.length, Math.max(1, maxImages - 1));
+    for (const input of places.slice(0, Math.max(0, maxImages - own - this.unseen.length))) {
+      if (signal.aborted) return;
+      const o = await executeTool(this.toolCtx(), 'look_at_picture', input, signal);
+      if (!o.isError && o.image) this.unseen.push({ op: 'look_at_picture', about: 'a close-up where the design differs most: the picture, the picture with the design\'s lines, and the design from there', url: o.image });
+    }
   }
 
   /** Keeps what a step found and drew for the next call. */

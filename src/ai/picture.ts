@@ -19,6 +19,8 @@ export interface PictureRef {
   camera?: PhotoCamera;
   /** The direction the assistant judged it to be taken from: weighed against how well rough shapes fit. */
   judged?: Vec3;
+  /** The camera comes from marked points that agree: surer than rough shapes, so it stays as it is. */
+  exact?: boolean;
   /** A face straightened from another picture: what it shows, and mm per pixel. */
   face?: { of: string; plane: { axis: 'x' | 'y' | 'z'; at: number }; mm: number };
 }
@@ -233,12 +235,12 @@ export async function drawInspect(px: Pixels, box: { x0: number; y0: number; x1:
   return toDataUrl(el);
 }
 
+/** A data URL as a bitmap. Decoded here: inside Claude a page may not request anything, its own data URLs included. */
 export async function loadImage(url: string): Promise<ImageBitmap> {
-  const blob = await (await fetch(url)).blob();
-  return createImageBitmap(blob);
+  return createImageBitmap(dataUrlBlob(url));
 }
 
-/** A JPEG data URL as a Blob, without a request (decoded here). */
+/** A base64 data URL as a Blob, without a request (decoded here). */
 export function dataUrlBlob(url: string): Blob {
   const [head, body] = url.split(',', 2);
   const type = /data:([^;,]+)/.exec(head)?.[1] ?? 'image/jpeg';
