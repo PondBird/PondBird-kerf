@@ -33,8 +33,9 @@ beforeEach(() => { known = true; sheet.warnings = []; });
 const CUBE = { front: [{ part: 'body', rect: [-20, 0, 20, 40], seen: true }], right: [{ part: 'body', rect: [-20, 0, 20, 40] }], top: [{ part: 'body', rect: [-20, -20, 20, 20] }] };
 const BUILD = { model: 'cube', parts: [{ ref: 'body', shape: 'box', from: [-20, -20, 0], to: [20, 20, 40] }] };
 const picture = (): ChatImage => ({ blob: new Blob(['x'], { type: 'image/jpeg' }), mediaType: 'image/jpeg', base64: 'eA==', url: '', name: 'cube.jpg', width: 400, height: 300 });
-/** The cube drawn 60 mm high: it does not match the photo. */
-const TALL = { front: [{ part: 'body', rect: [-20, 0, 20, 90], seen: true }], right: [{ part: 'body', rect: [-20, 0, 20, 90] }], top: CUBE.top };
+/** The cube drawn as a cage with nothing in it: no moving or sizing makes that match the photo. */
+const hollow = (shape: Record<string, unknown>) => { const [a, b, c, d] = shape.rect as number[]; return [{ ...shape, holes: [{ rect: [a + 3, b + 3, c - 3, d - 3] }] }]; };
+const CAGE = { front: hollow(CUBE.front[0]), right: hollow(CUBE.right[0]), top: hollow(CUBE.top[0]) };
 
 function setup() {
   const store = new Store(), engine = new GeometryEngine(), done: Array<{ name: string; o: ToolOutcome }> = [];
@@ -110,7 +111,7 @@ describe('drawn sides in the assistant inside Claude', () => {
 
   it('has it correct a drawing that does not match the picture before the user sees it', async () => {
     const { events, done, ctx, stop, store } = setup();
-    steps = [[{ op: 'draw_sides', sides: TALL }, { op: 'build_model', ...BUILD }], [{ op: 'draw_sides', sides: CUBE }]];
+    steps = [[{ op: 'draw_sides', sides: CAGE }, { op: 'build_model', ...BUILD }], [{ op: 'draw_sides', sides: CUBE }]];
     await new SampleAssistant(ctx, () => 'default').send('Make this', events, stop, [picture()]);
     expect(results[0]).toContain('Nothing is built yet: the sides you drew are not right');
     const drew = done.filter((d) => d.name === 'draw_sides').map((d) => d.o);
@@ -130,7 +131,7 @@ describe('drawn sides in the assistant inside Claude', () => {
     const { store, events, done, ctx, stop } = setup();
     const agent = new SampleAssistant(ctx, () => 'default');
     // it draws once and only talks from then on
-    steps = [[{ op: 'draw_sides', sides: TALL }]];
+    steps = [[{ op: 'draw_sides', sides: CAGE }]];
     await agent.send('Make this', events, stop, [picture()]);
     const drew = done.filter((d) => d.name === 'draw_sides').map((d) => d.o);
     expect(drew).toHaveLength(2);
@@ -213,7 +214,7 @@ describe('drawn sides in the assistant on the website', () => {
     const sent: any[] = [];
     const tool = (id: string, name: string, input: unknown) => ({ content: [{ type: 'tool_use', id, name, input }], stop_reason: 'tool_use', usage: {} });
     const text = (t: string) => ({ content: [{ type: 'text', text: t }], stop_reason: 'end_turn', usage: {} });
-    const script: any[] = [tool('a', 'draw_sides', { sides: TALL }), text('Please check.')];
+    const script: any[] = [tool('a', 'draw_sides', { sides: CAGE }), text('Please check.')];
     const client = { beta: { messages: { stream(params: any) { sent.push(structuredClone(params.messages)); return { on() {}, finalMessage: async () => script.shift() ?? text('Done.') }; } } } };
     const agent = new DesignAssistant(ctx, () => ({ apiKey: 'test', model: 'claude-opus-5-5', effort: 'medium' }), () => client as any);
     await agent.send('Make this', events, stop, [picture()]);

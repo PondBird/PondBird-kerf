@@ -5,15 +5,16 @@
  */
 import { z } from 'zod';
 import { resolveVars } from '../core/program';
-import type { Doc } from '../core/types';
+import type { Doc, SavedOutline, Vec2 } from '../core/types';
 import { drawModel } from './camera';
 import { madePicture } from './picture';
 import { distanceTo } from './fit';
 import { compareThrough, keepOutlines, lineWash, subjectOf, targetOf } from './picture-tools';
 import { cropRound, drawPanels, type Rect } from './sheet';
 import { drawSheet } from './sides-sheet';
-import { LINES_UP, MOST_TRIES, checkLines, endInView, evidenceOf, lineUp, plainBoxes } from './sides-check';
-import { OPPOSITE, SIDES, checkSides, mergeShapes, outlinesOf, partsOf, pictureOfSide, placeAdded, readShapes, roughSolid, sizeOf, type DrawnSides, type RoughSolid, type Side, type SideShapes } from './sides';
+import { LINES_UP, MOST_TRIES, checkLines, endInView, evidenceOf, plainBoxes } from './sides-check';
+import { conform, layOnPicture, seat, type PartFit } from './sides-fit';
+import { OPPOSITE, SIDES, checkSides, mergeShapes, outlinesOf, partsOf, pictureOfSide, plainName, placeAdded, readShapes, roughSolid, sizeOf, spanAlong, type DrawnSides, type RoughSolid, type Side, type SideShapes } from './sides';
 import { defaultPicture, fail, ok, pickPicture, r, withImage, type ToolContext, type ToolOutcome } from './toolkit';
 
 const Num = z.union([z.number(), z.string()]);
@@ -47,7 +48,7 @@ export const sidesSchemas = {
   }),
 };
 
-export const SIDES_DESCRIPTION = `Draws the sides of an object that its pictures do not show, before it is built, and shows them to the user on one sheet to check. Each side is a list of flat shapes in world mm, as build_model uses them: front and back as [x, z], left and right as [y, z], top and bottom as [x, y] (never mirrored: Kerf turns the back and left round itself). Give every part whole, even where another hides it, listed from the far ones to the near ones, on every side where its size shows: at least front, top, the end the picture shows (left when match_camera says turned_deg is negative, right when it is positive), and the back with what it really has there (ports, vents, screws, straps, hinges). On the end view give each main part its true section (an octagon, a rounded outline, a circle), not its box. The side opposite one you drew has the same outline by itself. Kerf checks that each part has the same size from every side, joins the sides into a rough solid, lays that over the picture through its camera (match_camera first) and says where it differs. The user is asked to check the sheet once ${LINES_UP}% of the drawing overlaps the object in the picture: until then correct the camera or the drawing and draw again. Each side becomes a numbered picture with a known camera, and each part's outline is kept for build_model as "@front_body" (side, then the part's name).`;
+export const SIDES_DESCRIPTION = `Draws the sides of an object that its pictures do not show, before it is built, and shows them to the user on one sheet to check. Each side is a list of flat shapes in world mm, as build_model uses them: front and back as [x, z], left and right as [y, z], top and bottom as [x, y] (never mirrored: Kerf turns the back and left round itself). Give each part its true kind of shape and about its place and size: on the side the picture shows, Kerf then moves and sizes every part to where the picture has it and takes its outline and openings from the picture itself. What it cannot see there (depths, sections, hidden sides) is yours to get right. Give every part whole, even where another hides it, listed from the far ones to the near ones, on every side where its size shows: at least front, top, the end the picture shows (left when match_camera says turned_deg is negative, right when it is positive), and the back with what it really has there (ports, vents, screws, straps, hinges). On the end view give each main part its true section (an octagon, a rounded outline, a circle), not its box. The side opposite one you drew has the same outline by itself. Kerf checks that each part has the same size from every side, joins the sides into a rough solid, lays that over the picture through its camera (match_camera first) and says where it differs. The user is asked to check the sheet once ${LINES_UP}% of the drawing overlaps the object in the picture and every main part fits it by itself: until then correct what is named and draw again. The angle of the picture must be measured, by match_camera with points or from its straight lines: an estimate is not accepted for an object with straight edges. Each side becomes a numbered picture with a known camera, and each part's outline is kept for build_model as "@front_body" (side, then the part's name).`;
 
 export const ANSWERS: NonNullable<ToolOutcome['answers']> = [
   { label: 'Build from these', send: 'The sides look right. Build it from them.' },
@@ -80,10 +81,13 @@ async function overPicture(ctx: ToolContext, image: number, rough: RoughSolid, o
 }
 
 /** What the user must know about a drawing that does not match their picture well, or could not be checked. */
-function warningOf(d: DrawnSides, pic: { camera?: unknown }): string | null {
+function warningOf(d: DrawnSides, pic: { camera?: unknown; exact?: boolean; cornered?: boolean }): string | null {
   if (!pic.camera) return 'Kerf could not check this drawing against your picture, because the direction your picture was taken from is not known. Every line is a guess.';
   if (d.overlap === null) return 'Kerf could not measure how well this drawing matches your picture, because the object does not stand out from its background.';
-  if (d.overlap < LINES_UP) return `This drawing does not line up well with your picture: only ${Math.round(d.overlap)}% of it overlaps. A model built from it will be off in the same places (red in the second picture). Say what is wrong, or try again with a clearer picture.`;
+  const parts = d.poor.length ? `${d.poor.slice(0, 4).join(', ')}${d.poor.length > 4 ? ` and ${d.poor.length - 4} more` : ''}` : '';
+  if (d.overlap < LINES_UP) return `This drawing does not line up well with your picture: only ${Math.round(d.overlap)}% of it overlaps${parts ? `, and these parts do not fit it: ${parts}` : ''}. A model built from it will be off in the same places (red in the second picture). Say what is wrong, or try again with a clearer picture.`;
+  if (pic.cornered && !pic.exact) return 'The angle your picture was taken from could not be measured, only estimated, so lengths and depths may be off. Check them on the sheet.';
+  if (parts) return `Most of this drawing matches your picture, but these parts do not fit it well: ${parts}. Check them, or say what is wrong with them.`;
   return null;
 }
 
@@ -98,7 +102,7 @@ function knownSizes(doc: Doc): Record<string, number> {
   return out;
 }
 
-export async function drawSides(ctx: ToolContext, input: Record<string, any>): Promise<ToolOutcome> {
+export async function drawSides(ctx: ToolContext, input: Record<string, any>, signal?: AbortSignal): Promise<ToolOutcome> {
   if (!ctx.sides) return fail('Could not draw the sides', 'Sides cannot be drawn here.');
   const image = input.image ?? defaultPicture(ctx), pic = pickPicture(ctx, image);
   if (pic.drawn) throw new Error(`Picture ${image} is a side you drew: image is the user's own picture that the sides complete`);
@@ -126,20 +130,52 @@ export async function drawSides(ctx: ToolContext, input: Record<string, any>): P
     turned = true;
   }
   for (const [side, parts] of added) if (parts.size) shapes[side] = placeAdded(shapes, side, parts);
+  for (const part of before?.changed ?? []) {
+    const on = new Set(SIDES.filter((s) => sent[s]?.some((q) => String(q?.part ?? '') === part && !q.line)));
+    if (on.size) Object.assign(shapes, conform(shapes, part, on));
+  }
   const drawn = SIDES.filter((s) => shapes[s]?.some((q) => q.rings.length));
   if (!drawn.length) throw new Error('Nothing is drawn yet: give sides, each a list of shapes');
-  const check = checkSides(shapes), rough = roughSolid(shapes);
+  // once the user has seen it, what they say counts for more than the picture does
+  const shown = !!before?.ready, tries = !before || shown ? 1 : before.tries + 1;
+  const estimate = !!pic.camera && !pic.exact && !!pic.cornered;
 
-  // laid over the picture: the camera first, then what still differs, then line by line
+  // brought to the picture: each part where it shows, with its outline there. Not through an angle that is only a guess, which would bend it
   const match: Record<string, unknown> = {};
-  let overlap: number | null = null, boxes: ReturnType<typeof plainBoxes> = [];
-  if (pic.camera && rough.meshes.length) {
-    const lined = await lineUp(pic, rough);
-    if (lined?.moved) {
-      pic.camera = lined.camera;
-      keepOutlines(ctx, image, lined.camera);
-      Object.assign(match, { overlap_before_percent: lined.before, camera_moved: lined.moved });
+  let overlap: number | null = null, boxes: ReturnType<typeof plainBoxes> = [], fits: PartFit[] = [], traced = 0;
+  let changed = before?.changed ?? [];
+  const openings: Array<{ part: string; text: string; saved: Record<string, SavedOutline> }> = [];
+  if (pic.camera && roughSolid(shapes).meshes.length) {
+    const given = new Set([...Object.values(sent).flat().map((q) => String(q?.part ?? ''))]);
+    const stay = new Set(before && before.camera === pic.camera ? before.settled.filter((p) => !given.has(p)) : []);
+    if (shown && !before!.faults.length) fits = (await layOnPicture(pic, pic.camera, shapes, { ms: 0, move: false, signal }))?.fits ?? [];
+    else if (!estimate || tries >= MOST_TRIES) {
+      const got = await seat(pic, shapes, { ms: 6500, stay, signal });
+      if (got) {
+        for (const side of SIDES) if (got.shapes[side]) shapes[side] = got.shapes[side];
+        if (got.camera !== pic.camera) { pic.camera = got.camera; keepOutlines(ctx, image, got.camera); }
+        const { laid } = got, small = (l: string[]) => (l.length ? l : undefined);
+        fits = laid?.fits ?? [];
+        traced = laid?.traced.length ?? 0;
+        if (got.resized) changed = partsOf(shapes);
+        else if (laid) changed = [...new Set([...changed, ...laid.parts])];
+        if (got.moved || laid?.said.length || traced || laid?.openings.length) match.put_on_the_picture = {
+          overlap_as_drawn_percent: got.before, ...(got.moved ? { all_of_it: `${got.moved}: put right.` } : {}),
+          parts_moved: small(laid?.said.slice(0, 14) ?? []), outlines_taken_from_picture: small(laid?.traced ?? []), openings_taken_from_picture: small(laid?.openings ?? []),
+          now_at: Object.fromEntries(partsOf(shapes).slice(0, 40).map((p) => [p, ([0, 1, 2] as const).flatMap((k) => { const s = spanAlong(shapes, k, p); return s ? [`${'xyz'[k]} ${r(s.lo, 1)} to ${r(s.hi, 1)}`] : []; }).join(', ')])),
+          note: 'Kerf changed the numbers you sent to these. Build from the saved outlines (@names) and these places, never from the numbers you sent.',
+        };
+        for (const m of laid?.more ?? []) {
+          const kept = Object.fromEntries(m.rings.map((ring, k) => [`${plainName(m.part)}_opening_${k + 1}`, { points: ring.map(([a, b]) => [r(a, 2), r(b, 2)] as Vec2), holes: [] }]));
+          const at = Object.entries(kept).map(([k, o]) => { const a = o.points.map((q) => q[0]), b = o.points.map((q) => q[1]); return `@${k} from [${r(Math.min(...a), 0)}, ${r(Math.min(...b), 0)}] to [${r(Math.max(...a), 0)}, ${r(Math.max(...b), 0)}]`; });
+          openings.push({ part: m.part, saved: kept, text: `${m.part}: ${at.join('; ')}` });
+        }
+        if (openings.length) match.dark_patches_that_are_not_drawn = { ...Object.fromEntries(openings.slice(0, 6).map((o) => [o.part, o.text.slice(o.part.length + 2)])), note: 'Slots, vents or windows, most likely, traced from the picture and saved. Where they are cut in, give the part again with "holes": [{"points": "@..."}, ...]; where it is another part or only dark paint, draw that instead or leave it.' };
+      }
     }
+  }
+  const check = checkSides(shapes), rough = roughSolid(shapes);
+  if (pic.camera && rough.meshes.length) {
     const d = await differences(ctx, image, rough);
     overlap = d.overlap;
     Object.assign(match, overlap === null ? { note: 'The subject does not stand out from its background: go by the sheet, or give match_camera subject, your outline round it.' } : { overlap_percent: overlap }, { differences: d.list });
@@ -156,16 +192,19 @@ export async function drawSides(ctx: ToolContext, input: Record<string, any>): P
   const wanted = ([end ?? (shapes.left ? 'left' : 'right'), 'front', 'top', 'back'] as Side[]).filter((s) => !drawn.includes(s));
   const lacking = wanted.filter((s) => s !== 'back' && !(s === 'front' && drawn.includes('back')) && !(s === 'top' && drawn.includes('bottom')));
   const wrong = [...check.disagree, ...(check.open.length ? [`Drawn from one direction only, so their other size is open: ${check.open.join(', ')}. Draw them from another side too.`] : [])];
-  const told = before?.told ?? [], news = boxes.filter((b) => !told.includes(b.part));
+  const poor = overlap === null ? [] : fits.filter((f) => !f.ok).sort((a, b) => b.area - a.area);
+  if (poor.length) match.parts_that_do_not_fit = poor.map((f) => f.text);
+  const told = before?.told ?? [], news = boxes.filter((b) => !told.includes(b.part)), slots = openings.filter((o) => !told.includes(`${o.part}: openings`));
   const faults = [
     ...(!pic.camera ? ['the camera of the picture is not matched yet'] : []),
+    ...(estimate ? ['the angle of the picture is only your estimate, and the object has straight edges to measure it from: run match_camera with points, 6 or more corners read off the rulers'] : []),
     ...(overlap !== null && overlap < LINES_UP ? [`only ${overlap}% of it overlaps the object in the picture (${LINES_UP}% or more is needed)`] : []),
+    ...(poor.length ? [`main parts that do not fit the picture: ${poor.map((f) => f.part).join(', ')}`] : []),
     ...(lacking.length ? [`not drawn: ${lacking.map((s) => (s === end ? `${s} (the end the picture shows)` : s)).join(', ')}`] : []),
     ...(wrong.length ? ['parts that differ from side to side'] : []),
     ...(news.length ? ['plain boxes where the picture shows more'] : []),
+    ...(slots.length ? [`dark patches in the picture that are not drawn, on ${slots.map((o) => o.part).join(', ')}`] : []),
   ];
-  // once the user has seen it, what they say counts for more than the picture does
-  const shown = !!before?.ready, tries = !before || shown ? 1 : before.tries + 1;
   const waiting = input.ask !== false, ready = !waiting || shown || !faults.length || tries >= MOST_TRIES;
 
   // each side as a picture the other commands can read, keeping its number when it is drawn again
@@ -175,13 +214,13 @@ export async function drawSides(ctx: ToolContext, input: Record<string, any>): P
     if (!made || !ctx.addPicture) continue;
     pictures[side] = ctx.addPicture(madePicture(`${side} side, drawn`, made.px, { camera: made.camera, exact: true, drawn: true, subject: made.mask }), numbers[side]);
   }
-  const now: DrawnSides = { image, shapes, pictures, outlines: outlinesOf(shapes), waiting, ready, tries, overlap, faults, told: [...told, ...news.map((b) => b.part)], sheet: null };
+  const now: DrawnSides = { image, shapes, pictures, outlines: Object.assign({}, ...openings.map((o) => o.saved), outlinesOf(shapes)), waiting, ready, tries, settled: fits.filter((f) => f.ok && (f.main || f.edge >= 0.55)).map((f) => f.part), camera: pic.camera ?? null, changed, poor: poor.map((f) => f.part), overlap, faults, told: [...told, ...news.map((b) => b.part), ...slots.map((o) => `${o.part}: openings`)], sheet: null };
   ctx.sides.now = now;
   now.sheet = await sheetOf(ctx, now, rough);
 
-  const poor = overlap !== null && overlap < LINES_UP;
-  const how = poor || !pic.camera
-    ? ' First look at the drawing laid over the picture. If all of it is off in one way (turned, tilted, too long), the camera is wrong: run match_camera again with points read closer, then draw_sides again without sides. If single parts are off, correct those from the differences, measuring them in the picture.' : '';
+  const off = overlap !== null && overlap < LINES_UP;
+  const how = off || poor.length || !pic.camera
+    ? ' First look at the drawing laid over the picture. Kerf has already moved and sized the parts to it, so a part that still does not fit has the wrong shape, or stands for something else: look at it in the picture (look_at_picture) and draw what is there. If all of it is off in one way (turned, tilted), the angle is wrong: run match_camera again with points read closer, then draw_sides again without sides.' : '';
   const data = {
     completes_picture: image, size_mm: size.map((s) => (s ? r(s.hi - s.lo, 1) : null)),
     ...(turned ? { seen_from: `the ${end}: that is the end the picture shows, so the end view you gave as ${far} is drawn from the ${end} (same numbers). Give it as ${end} from now on.` } : {}),
@@ -189,13 +228,14 @@ export async function drawSides(ctx: ToolContext, input: Record<string, any>): P
     ...(wrong.length ? { does_not_add_up: wrong } : {}), against_the_picture: match, ...(boxes.length ? { too_plain: boxes.map((b) => b.text) } : {}),
     next: !waiting ? `${faults.length ? `Not right yet: ${faults.join('; ')}. Correct this with draw_sides, then ` : ''}build it from these with build_model, then compare with the real picture first.`
       : !ready ? `The user has not been shown this yet, because it is not right: ${faults.join('; ')}.${how} Correct it with draw_sides, giving only the parts that change (drawing ${tries} of ${MOST_TRIES}; the last one is shown to them as it is, with a warning). Do not end your reply with a question to the user yet.`
-        : `${faults.length ? `The user sees this as it is${poor ? `, with a warning that it does not line up well with their picture (${overlap}%)` : ''}. ` : ''}Look at the sheet; if a side is wrong, correct it with draw_sides. When it is right, end your reply: say in two or three short sentences which guesses matter most${poor ? ', and that the drawing does not match their picture well and where' : ''}, and ask the user to check the sheet. Nothing can be built until they answer.`,
+        : `${faults.length ? `The user sees this as it is${off ? `, with a warning that it does not line up well with their picture (${overlap}%)` : ''}. ` : ''}Look at the sheet; if a side is wrong, correct it with draw_sides. When it is right, end your reply: say in two or three short sentences which guesses matter most${off ? ', and that the drawing does not match their picture well and where' : ''}, and ask the user to check the sheet. Nothing can be built until they answer.`,
     drawn: Object.fromEntries(drawn.map((s) => [s, pictures[s] ? `picture ${pictures[s]}` : 'drawn'])),
     parts: partsOf(shapes), outlines: Object.keys(now.outlines).map((k) => `@${k}`).slice(0, 60),
   };
   const touched = before ? [...new Set([...SIDES.flatMap((s) => (Array.isArray(input.sides?.[s]) ? input.sides[s].map((q: { part?: unknown }) => String(q?.part ?? '')) : [])), ...gone])].filter(Boolean) : [];
   const did = touched.length ? `Corrected the drawn sides: ${touched.length > 4 ? `${touched.length} parts` : touched.join(', ')}` : before && !input.sides ? 'Checked the drawn sides again' : `Drew ${drawn.length} side${drawn.length === 1 ? '' : 's'}: ${drawn.join(', ')}`;
-  const summary = overlap === null ? did : `${did} (${Math.round(overlap)}% overlaps your picture${!ready && poor ? ', not good enough yet' : ''})`;
+  const took = traced ? `, ${traced} outline${traced === 1 ? '' : 's'} traced from it` : '';
+  const summary = overlap === null ? did : `${did} (${Math.round(overlap)}% overlaps your picture${took}${!ready && (off || poor.length || estimate) ? ', not good enough yet' : ''})`;
   return sheetOutcome(ctx, now, summary, data);
 }
 
@@ -213,7 +253,7 @@ function sheetOutcome(ctx: ToolContext, d: DrawnSides, summary: string, data: Re
 export function drawnToFix(ctx: ToolContext): string | null {
   const d = ctx.sides?.now;
   if (!d?.waiting || d.ready) return null;
-  return `The sides you drew are not right yet, and the user has not been shown them: ${d.faults.join('; ')}. Hold the sheet against the user's picture. If the whole drawing is off in one way (turned, tilted, too long), the camera is wrong: run match_camera again with points read closer. If single parts are off, correct those: measure where they are in the picture (measure_in_picture, outline_in_picture), and give the end view its true sections. (Drawing ${d.tries} of ${MOST_TRIES}.)`;
+  return `The sides you drew are not right yet, and the user has not been shown them: ${d.faults.join('; ')}. Hold the sheet against the user's picture. If the whole drawing is off in one way (turned, tilted), the angle is wrong: run match_camera again with points read closer. Kerf has already moved and sized single parts to the picture, so one that still does not fit has the wrong shape: look at it in the picture and draw what is there, and give the end view its true sections. (Drawing ${d.tries} of ${MOST_TRIES}.)`;
 }
 
 /**
@@ -224,6 +264,12 @@ export function drawnToFix(ctx: ToolContext): string | null {
 export async function showAsItIs(ctx: ToolContext): Promise<ToolOutcome | null> {
   const d = ctx.sides?.now;
   if (!d || !d.waiting || d.ready) return null;
+  const pic = pickPicture(ctx, d.image);
+  if (pic.camera && !pic.exact && pic.cornered && d.tries < MOST_TRIES) {
+    // never put on the picture, for want of a measured angle: better through the estimate than not at all
+    d.tries = MOST_TRIES - 1;
+    return drawSides(ctx, { image: d.image });
+  }
   d.ready = true;
   d.sheet = await sheetOf(ctx, d, roughSolid(d.shapes));
   return sheetOutcome(ctx, d, `The drawn sides${d.overlap === null ? '' : ` (${Math.round(d.overlap)}% overlaps your picture)`}`, { completes_picture: d.image, still_wrong: d.faults });

@@ -56,6 +56,13 @@ export interface DrawnSides {
   ready: boolean;
   /** Drawings in a row that did not line up. */
   tries: number;
+  /** Parts that lie where the picture shows them, seen through this camera: they stay there when others are corrected. */
+  settled: string[];
+  camera: PhotoCamera | null;
+  /** Parts whose numbers Kerf changed to fit the picture: what the assistant says of one later counts for its other sides too. */
+  changed: string[];
+  /** Main parts that do not fit the picture. */
+  poor: string[];
   /** How much of it overlaps the object in the picture, in percent; null when that could not be told. */
   overlap: number | null;
   /** What was still wrong with it, for the assistant. */
@@ -298,12 +305,12 @@ const PUSH: Record<0 | 1 | 2, Mat4> = {
   2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
 };
 
-/** Each part drawn from two directions or more as what fits inside all its outlines. */
-export function roughSolid(all: SideShapes): RoughSolid {
+/** Each part drawn from two directions or more as what fits inside all its outlines (`only` one of them, when it is named). */
+export function roughSolid(all: SideShapes, only?: string): RoughSolid {
   const { CrossSection: CS } = kernel();
   const out: RoughSolid = { names: [], meshes: [], colors: [] };
   const L = 2 * Math.max(1, ...sizeOf(all).flatMap((s) => (s ? [Math.abs(s.lo), Math.abs(s.hi)] : [])));
-  for (const part of partsOf(all)) {
+  for (const part of only ? [only] : partsOf(all)) {
     const a = along(all, part), from = ([0, 1, 2] as const).filter((k) => a[k].length);
     if (from.length < 2) continue;
     const trash: Array<{ delete(): void }> = [];
@@ -387,7 +394,7 @@ export function pictureOfSide(side: Side, shapes: SideShape[], longest = 1000): 
 
 // ---------------------------------------------------------------- for the assistant to read later
 
-const plainName = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'part';
+export const plainName = (s: string) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'part';
 
 /** Every part's outline from every side it is drawn on, by name, for build_model. */
 export function outlinesOf(all: SideShapes): Record<string, SavedOutline> {

@@ -201,8 +201,10 @@ describe('draw_sides', () => {
     const { pics, run } = photographed();
     pics[0].camera = { ...cam, u: cam.u + 40, v: cam.v - 25 };
     const { d } = await run('draw_sides', { sides: MUG });
-    expect(d.against_the_picture.overlap_before_percent).toBeLessThan(75);
-    expect(d.against_the_picture.camera_moved).toContain('too far to the right');
+    expect(d.against_the_picture.put_on_the_picture.overlap_as_drawn_percent).toBeLessThan(75);
+    expect(d.against_the_picture.put_on_the_picture.all_of_it).toContain('too far to the right');
+    // moved, never turned
+    expect(pics[0].camera!.toward).toEqual(cam.toward);
     expect(d.against_the_picture.overlap_percent).toBeGreaterThan(95);
   });
 

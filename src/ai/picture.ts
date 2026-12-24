@@ -21,8 +21,14 @@ export interface PictureRef {
   camera?: PhotoCamera;
   /** The direction the assistant judged it to be taken from: weighed against how well rough shapes fit. */
   judged?: Vec3;
-  /** The camera comes from marked points that agree: surer than rough shapes, so it stays as it is. */
+  /** The angle was measured in the picture, from marked points that agree or from its straight lines: surer than rough shapes, so it stays as it is. */
   exact?: boolean;
+  /** The marked points also say where things are in the world: a drawing is moved to the picture, not the picture's camera to the drawing. */
+  marked?: boolean;
+  /** The object's true height or width in mm, as the assistant gave it with an angle: all the scale there is then. */
+  known?: { height?: number; width?: number };
+  /** The object has straight edges along its length, depth and height, so the angle can be measured: an estimate will not do. */
+  cornered?: boolean;
   /** A side the assistant drew because no picture shows it: what is on it is partly guessed. */
   drawn?: boolean;
   /** The subject, where it is known without looking for it. */

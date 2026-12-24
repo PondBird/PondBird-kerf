@@ -28,15 +28,29 @@ export function distanceTo(mark: Uint8Array, w: number, h: number, most: number)
   const d = new Float32Array(w * h).fill(most);
   for (let i = 0; i < d.length; i++) if (mark[i]) d[i] = 0;
   const A = 1, B = Math.SQRT2;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = y * w + x;
-    if (x) d[i] = Math.min(d[i], d[i - 1] + A);
-    if (y) { d[i] = Math.min(d[i], d[i - w] + A); if (x) d[i] = Math.min(d[i], d[i - w - 1] + B); if (x + 1 < w) d[i] = Math.min(d[i], d[i - w + 1] + B); }
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+    let v = d[i];
+    if (v === 0) continue;
+    if (x && d[i - 1] + A < v) v = d[i - 1] + A;
+    if (y) {
+      const j = i - w;
+      if (d[j] + A < v) v = d[j] + A;
+      if (x && d[j - 1] + B < v) v = d[j - 1] + B;
+      if (x + 1 < w && d[j + 1] + B < v) v = d[j + 1] + B;
+    }
+    d[i] = v;
   }
-  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
-    const i = y * w + x;
-    if (x + 1 < w) d[i] = Math.min(d[i], d[i + 1] + A);
-    if (y + 1 < h) { d[i] = Math.min(d[i], d[i + w] + A); if (x) d[i] = Math.min(d[i], d[i + w - 1] + B); if (x + 1 < w) d[i] = Math.min(d[i], d[i + w + 1] + B); }
+  for (let y = h - 1, i = w * h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--, i--) {
+    let v = d[i];
+    if (v === 0) continue;
+    if (x + 1 < w && d[i + 1] + A < v) v = d[i + 1] + A;
+    if (y + 1 < h) {
+      const j = i + w;
+      if (d[j] + A < v) v = d[j] + A;
+      if (x && d[j - 1] + B < v) v = d[j - 1] + B;
+      if (x + 1 < w && d[j + 1] + B < v) v = d[j + 1] + B;
+    }
+    d[i] = v;
   }
   return d;
 }
@@ -197,7 +211,7 @@ export function scoreMeshes(meshes: DrawnMesh[], t: Target, camera = t.camera): 
 
 // ---------------------------------------------------------------- searching
 
-const pause = () => new Promise<void>((done) => setTimeout(done, 0));
+export const pause = () => new Promise<void>((done) => setTimeout(done, 0));
 
 export interface SearchLimits { evals: number; ms: number; signal?: AbortSignal }
 

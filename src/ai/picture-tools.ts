@@ -11,6 +11,7 @@ import { evalWith } from '../core/expr';
 import { asBuilt, buildProgram, laidOn, makePart, resolvePart, resolveVars, withoutInlays, type Concrete, type ModelReport } from '../core/program';
 import type { Doc, ModelProgram, PartSpec, Vec2, Vec3 } from '../core/types';
 import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
+import { angleFromStrokes, strokesOf, type FoundAngle } from './angle';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
 import { madePicture, plainPixels, type PictureRef } from './picture';
 import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
@@ -172,7 +173,7 @@ function fillRing(ring: Vec2[], w: number, h: number): Mask {
 }
 
 /** Connected patches of a mask where it equals `value`, each with its pixels. */
-function patches(m: Uint8Array, w: number, h: number, value: number): Array<{ pixels: number[]; touchesEdge: boolean }> {
+export function patches(m: Uint8Array, w: number, h: number, value: number): Array<{ pixels: number[]; touchesEdge: boolean }> {
   const { label, sizes, touches } = regions(m, w, h, value);
   const out = sizes.map((_, i) => ({ pixels: [] as number[], touchesEdge: touches[i] }));
   for (let i = 0; i < label.length; i++) if (label[i] >= 0) out[label[i]].pixels.push(i);
@@ -379,6 +380,36 @@ function cameraAt(pic: PictureRef, box: Rect, turn: [number, number, number], si
 
 const span = (pts: Vec3[]) => Math.max(...[0, 1, 2].map((k) => Math.max(...pts.map((q) => q[k])) - Math.min(...pts.map((q) => q[k]))));
 
+/** The angle that the straight lines of the picture agree on, near an estimate; null when there are too few. */
+async function angleOf(pic: PictureRef, guess: { turn: number; above: number }): Promise<(FoundAngle & { lens_deg: number }) | null> {
+  const px = await pic.pixels(900), found = await subjectOf(pic, {}).catch(() => null), f = px.width / pic.width;
+  let within: Uint8Array | null = null;
+  const b = found?.clear ? found.box : [0, 0, pic.width, pic.height], size = f * Math.max(b[2] - b[0], b[3] - b[1]);
+  if (found?.clear) {
+    const m = found.mask;
+    within = new Uint8Array(px.width * px.height);
+    for (let y = 0; y < px.height; y++) for (let x = 0; x < px.width; x++) within[y * px.width + x] = m.data[Math.min(m.height - 1, Math.floor(((y + 0.5) * m.height) / px.height)) * m.width + Math.min(m.width - 1, Math.floor(((x + 0.5) * m.width) / px.width))];
+  }
+  const got = angleFromStrokes(strokesOf(toLab(px), px.width, px.height, within, 0.03 * size), px.width, px.height, guess);
+  return got && { ...got, lens_deg: (2 * Math.atan((got.lens * Math.max(px.width, px.height)) / 2) * 180) / Math.PI };
+}
+
+/** A camera at the angle and with the lens the picture's lines give, laid over marked points as well as they allow: for points that do not agree among themselves. */
+function atLines(cam: PhotoCamera, lines: { turn: number; above: number; roll: number; lens_deg: number }, pairs: Array<{ px: Vec2; at: Vec3 }>): PhotoCamera {
+  const per = (2 * Math.tan((lines.lens_deg * Math.PI) / 360)) / Math.max(cam.width, cam.height), c: PhotoCamera = { ...cam, ...axesFor(lines.turn, lines.above, lines.roll), k: cam.s * per };
+  for (let round = 0; round < 8; round++) {
+    const q = pairs.map((p) => project(c, p.at)), n = pairs.length, mean = (v: number[]) => v.reduce((a, b) => a + b, 0) / n;
+    const mq = [mean(q.map((v) => v[0])), mean(q.map((v) => v[1]))], mp = [mean(pairs.map((p) => p.px[0])), mean(pairs.map((p) => p.px[1]))];
+    let top = 0, low = 0;
+    pairs.forEach((p, i) => { for (const j of [0, 1]) { top += (q[i][j] - mq[j]) * (p.px[j] - mp[j]); low += (q[i][j] - mq[j]) ** 2; } });
+    if (low > 1e-9 && top > 0) c.s *= top / low;
+    c.k = c.s * per;
+    const now = pairs.map((p) => project(c, p.at));
+    c.u += mp[0] - mean(now.map((v) => v[0])); c.v += mp[1] - mean(now.map((v) => v[1]));
+  }
+  return c;
+}
+
 /** Below this overlap a camera and a design do not belong together yet. */
 const LINED_UP = 0.55;
 
@@ -419,9 +450,35 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
       const s = solveRobust(raw.map((p, i) => read(p, i, snapped[i])), pic, { sizes: guess });
       if (s.left.length < plain.left.length || (s.left.length === plain.left.length && s.rms < plain.rms)) { got = s; moved = snapped.filter((q, i) => Math.hypot(q[0] - raw[i].px[0], q[1] - raw[i].px[1]) > 0.3).length; }
     } catch { /* the marks as given stand */ }
+    // again from where the camera puts each one: a mark read some pixels off its corner still finds it
+    const wide = 0.022 * Math.max(pic.width, pic.height);
+    for (let round = 0; round < 3; round++) {
+      const near = raw.map((p, i): Vec2 => {
+        const q = project(got.camera, read(p, i, p.px).at(got.sizes));
+        if (Math.hypot(q[0] - p.px[0], q[1] - p.px[1]) > 1.6 * wide) return p.px;
+        const c = snapCorner(px, [q[0] * f, q[1] * f], (round ? 0.6 : 1) * far * f);
+        return Math.hypot(c[0] / f - p.px[0], c[1] / f - p.px[1]) > 1.6 * wide ? p.px : [c[0] / f, c[1] / f];
+      });
+      let next: typeof got;
+      try { next = solveRobust(raw.map((p, i) => read(p, i, near[i])), pic, { sizes: guess }); } catch { break; }
+      if (next.left.length > got.left.length || (next.left.length === got.left.length && next.rms >= 0.98 * got.rms)) break;
+      got = next;
+      moved = near.filter((q, i) => Math.hypot(q[0] - raw[i].px[0], q[1] - raw[i].px[1]) > 0.3).length;
+    }
     pic.camera = got.camera;
     pic.judged = undefined;
-    pic.exact = raw.length - got.left.length >= 6 && got.rms <= 0.006 * Math.max(pic.width, pic.height);
+    pic.exact = pic.marked = raw.length - got.left.length >= 6 && got.rms <= 0.006 * Math.max(pic.width, pic.height);
+    pic.cornered = true;
+    pic.known = undefined;
+    {
+      const w = cameraWords(got.camera), lines = await angleOf(pic, { turn: w.turned_deg, above: w.from_above_deg });
+      if (lines?.sure && !pic.exact && raw.length - got.left.length >= 4) {
+        // the lines agree with each other and the points do not: their angle, over the points
+        got.camera = pic.camera = atLines(got.camera, lines, raw.flatMap((p, i) => (got.left.includes(i) ? [] : [{ px: p.px, at: read(p, i, p.px).at(got.sizes) }])));
+        pic.exact = true;
+        notes.push(`The points do not agree well enough with each other to give the angle, so it was measured from the straight lines in the picture instead: turned ${r(lines.turn, 1)}°, ${r(lines.above, 1)}° from above. It stays so whatever you draw or build; draw_sides then finds the exact place and size.`);
+      } else if (lines?.sure && Math.max(Math.abs(lines.turn - w.turned_deg), Math.abs(lines.above - w.from_above_deg)) > 5) notes.push(`These points give an angle of ${w.turned_deg}° turned, ${w.from_above_deg}° from above, but the picture's own straight lines run as from ${r(lines.turn, 1)}°, ${r(lines.above, 1)}°: check that no point is on the wrong corner.`);
+    }
     keepOutlines(ctx, n, got.camera);
     const vars = { ...sizes };
     solve.forEach((k, i) => { vars[k] = got.sizes[i]; });
@@ -431,7 +488,7 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     }
     const worst = [...got.off.keys()].filter((i) => !got.left.includes(i)).sort((a, b) => got.off[b] - got.off[a])[0];
     const big = 0.012 * Math.max(pic.width, pic.height);
-    if (got.rms > big) notes.push(`The points do not agree well (${r(got.rms, 1)} px off on average, point ${worst + 1} by ${r(got.off[worst], 1)}): one is likely placed on the wrong corner, or a size is wrong. Look closer and correct it.`);
+    if (got.rms > big && !pic.exact) notes.push(`The points do not agree well (${r(got.rms, 1)} px off on average, point ${worst + 1} by ${r(got.off[worst], 1)}): one is likely placed on the wrong corner, or a size is wrong. Look closer and correct it.`);
     if (got.other) notes.push(`It could also be read as turned ${got.other.turned_deg}°, ${got.other.from_above_deg}° from above. Add a point off the plane of the others if this looks wrong.`);
     raw.forEach((p, i) => tags.push({ at: [project(got.camera, read(p, i, p.px).at(got.sizes))[0], project(got.camera, read(p, i, p.px).at(got.sizes))[1]], label: String(i + 1) }));
     const all = raw.map((p, i) => read(p, i, p.px).at(got.sizes));
@@ -448,13 +505,25 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     const size = { height: input.height_mm as number | undefined, width: input.width_mm as number | undefined };
     let camera: PhotoCamera;
     const kept = !input.view && !input.turn && !!pic.exact && !!pic.camera && bodies.ids.length > 0;
-    if (input.view || input.turn) pic.exact = false;
+    if (input.view || input.turn) { pic.exact = pic.marked = pic.cornered = false; pic.known = input.turn && (size.height || size.width) ? size : undefined; }
     if (input.view) camera = cameraAt(pic, found.box, [...VIEW_TURN[input.view], 0], size, 0);
-    else if (input.turn) camera = cameraAt(pic, found.box, [input.turn[0], input.turn[1], input.turn[2] ?? 0], size, input.lens_deg ?? 30);
+    else if (input.turn) {
+      // the picture's own lines first: an angle judged by eye is often well off
+      const lines = await angleOf(pic, { turn: input.turn[0], above: input.turn[1] });
+      if (lines?.sure) {
+        camera = cameraAt(pic, found.box, [lines.turn, lines.above, lines.roll], size, lines.lens_deg);
+        pic.exact = pic.cornered = true;
+        const off = Math.max(Math.abs(lines.turn - input.turn[0]), Math.abs(lines.above - input.turn[1]));
+        notes.push(`The angle was measured from the straight lines in the picture: turned ${r(lines.turn, 1)}°, ${r(lines.above, 1)}° from above${off > 2 ? ` (your estimate was ${input.turn[0]}°, ${input.turn[1]}°)` : ''}. It stays so whatever you draw or build. Only the size in mm comes from height_mm or width_mm.`);
+      } else {
+        camera = cameraAt(pic, found.box, [input.turn[0], input.turn[1], input.turn[2] ?? 0], size, input.lens_deg ?? 30);
+        pic.cornered = !!lines && lines.share > 0.55;
+      }
+    }
     else if (pic.camera && bodies.ids.length) camera = pic.camera;
     else throw new Error('Say how the picture was taken: view for a square-on one, points for exact corners, or turn for your estimate of the angle.');
     if (input.view) pic.judged = undefined;
-    else if (input.turn) pic.judged = camera.toward;
+    else if (input.turn) pic.judged = pic.exact ? undefined : camera.toward;
     let fit: Score | null = null;
     if (bodies.ids.length && !(input.view && (size.height || size.width))) {
       const { target } = await targetOf(pic, camera, 220, input);
@@ -462,12 +531,13 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
       else if (kept) {
         fit = scoreMeshes(bodies.meshes, target, camera);
         notes.push(fit.overlap < LINED_UP
-          ? `The camera from your marked points was kept, but the design covers only ${r(100 * fit.overlap, 0)}% of the subject from there: its size or place does not agree with the coordinates you gave the points. Move or resize the design to them, or mark the points again.`
-          : 'The camera came from marked points, which are surer than a rough design, so it was kept. Where the design is off, change the design.');
+          ? `The measured camera was kept, but the design covers only ${r(100 * fit.overlap, 0)}% of the subject from there: its size or place does not agree with ${pic.marked ? 'the coordinates you gave the points. Move or resize the design to them, or mark the points again' : 'it. Move or resize the design'}.`
+          : 'The angle was measured in the picture, which is surer than a rough design, so it was kept. Where the design is off, change the design.');
       }
       else {
         camera = centreCamera(bodies.meshes, target, camera);
-        if (!input.view) {
+        if (pic.exact) fit = scoreMeshes(bodies.meshes, target, camera);
+        else if (!input.view) {
           const got = await fitCamera(bodies.meshes, target, camera, { evals: 420, ms: 9000, signal }, !!input.turn, pic.judged);
           camera = got.camera; fit = got.score;
           if (fit.overlap < LINED_UP && !input.turn) {
@@ -483,7 +553,9 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     pic.camera = camera;
     keepOutlines(ctx, n, camera);
     data = { subject_px: found.box.map((v) => Math.round(v)), ...(fit ? { overlap_with_design_percent: r(100 * fit.overlap, 1) } : {}) };
-    if (!input.view && !bodies.ids.length) notes.push('This is a first estimate, often 3 to 6° out, which makes every depth wrong. If the object has corners or marks, give points instead: read 6 or more off the rulers. Otherwise build the main shapes, then run match_camera on this picture again (no other settings) to line it up with them.');
+    if (input.turn && !pic.exact) notes.push(pic.cornered
+      ? 'This angle is only your estimate, often 5 to 20° out, which makes every length and depth wrong, and the straight lines in the picture do not settle it by themselves. Do not go on with it: the object has straight edges, so give points, 6 or more corners read off the rulers with look_at_picture.'
+      : 'This angle is only your estimate. If the object has corners or marks, give points instead: read 6 or more off the rulers. Otherwise build the main shapes, then run match_camera on this picture again (no other settings) to line it up with them.');
   }
   const words = cameraWords(pic.camera!);
   const out = { picture: n, camera: words, ...data, notes };

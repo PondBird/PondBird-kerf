@@ -1,12 +1,12 @@
 /**
  * Holds the sides the assistant drew up to the real picture, before the user is
  * asked to check them: how much of the drawing overlaps the object (with the
- * camera moved over it first), which of its lines really lie on a line of the
+ * camera moved over it first, never turned), which of its lines really lie on a line of the
  * picture, which end of the object the picture shows, and which plain boxes the
  * picture shows to be something else.
  */
 import type { Vec2, Vec3 } from '../core/types';
-import { cameraWords, drawModel, modelLines, project, scaleCamera, type ModelView, type PhotoCamera } from './camera';
+import { drawModel, modelLines, project, scaleCamera, type ModelView, type PhotoCamera } from './camera';
 import { CAMERA_STEPS, centreCamera, distanceTo, fitCamera, lineField, nudgeCamera, scoreMeshes, search, type LineField } from './fit';
 import type { PictureRef } from './picture';
 import { targetOf } from './picture-tools';
@@ -40,11 +40,12 @@ export interface Lined {
 }
 
 /**
- * The camera moved to where the drawing lies over the subject best. Where the
- * drawing stands in the world is a free choice, so a drawing that is only out
- * of place is not a wrong one. A camera from marked points keeps its angle, unless `turn` is given.
+ * The camera moved to where the shapes lie over the subject best. Where they
+ * stand in the world is a free choice, so shapes that are only out of place are
+ * not wrong ones. The angle stays, unless `turn` is given: turning it to suit a
+ * drawing would hide what is wrong with the drawing.
  */
-export async function lineUp(pic: PictureRef, rough: Pick<RoughSolid, 'meshes'>, { turn = !pic.exact, signal }: { turn?: boolean; signal?: AbortSignal } = {}): Promise<Lined | null> {
+export async function lineUp(pic: PictureRef, rough: Pick<RoughSolid, 'meshes'>, { turn = false, signal }: { turn?: boolean; signal?: AbortSignal } = {}): Promise<Lined | null> {
   const cam = pic.camera!, { target: t } = await targetOf(pic, cam, 260);
   if (!t.mask || !rough.meshes.length) return null;
   const was = scoreMeshes(rough.meshes, t);
@@ -77,16 +78,14 @@ function sayMove(rough: Pick<RoughSolid, 'meshes'>, was: PhotoCamera, now: Photo
   if (Math.abs(dx) > 0.01 * size) say.push(`${r(Math.abs(dx), 0)} mm too far to the ${dx > 0 ? 'left' : 'right'}`);
   const k = now.s / was.s;
   const big = Math.abs(k - 1) > 0.015 ? `${r(100 * Math.abs(1 - 1 / k), 0)}% too ${k > 1 ? 'small' : 'large'}` : '';
-  const p = cameraWords(was), q = cameraWords(now);
-  const turned = Math.abs(p.turned_deg - q.turned_deg) > 1 || Math.abs(p.from_above_deg - q.from_above_deg) > 1;
   const off = [say.length ? `lay ${say.join(' and ')}` : '', big ? `was ${big}` : ''].filter(Boolean).join(' and ');
-  return `${off ? `The drawing ${off} for this camera, so the camera was moved to fit it` : 'The camera was moved to fit the drawing'}${turned ? `; it is now turned ${q.turned_deg}° and ${q.from_above_deg}° from above (it was ${p.turned_deg}° and ${p.from_above_deg}°)` : ''}. Places measured before this belong to the old camera.`;
+  return off ? `The drawing ${off} for this picture` : 'The drawing was not quite where the picture shows the object';
 }
 
 // ---------------------------------------------------------------- which lines lie on the picture
 
 /** The picture's lines and the subject's edge at one size, with the way across each. */
-interface Evidence { w: number; h: number; cam: PhotoCamera; lines: LineField; view: ModelView; tol: number; size: number; names: string[]; mask: Uint8Array | null }
+export interface Evidence { w: number; h: number; cam: PhotoCamera; lines: LineField; view: ModelView; tol: number; size: number; names: string[]; mask: Uint8Array | null }
 
 /** The subject's edge as lines, with directions, added to the picture's own. */
 function withRim(f: LineField, mask: Uint8Array, w: number, h: number): void {
@@ -188,7 +187,7 @@ function across(inside: (x: number, y: number) => boolean, x: number, y: number)
 }
 
 /** How much of a part's edge, as the rough solid shows it from the camera, lies on lines of the picture. */
-function edgeFit(e: Evidence, part: string): number {
+export function edgeFit(e: Evidence, part: string): number {
   const own = e.names.indexOf(part), { id } = e.view, { w, h } = e;
   if (own < 0) return 0;
   const inside = (x: number, y: number) => x >= 0 && y >= 0 && x < w && y < h && id[y * w + x] === own;

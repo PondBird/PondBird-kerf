@@ -50,7 +50,7 @@ describe('a model tuned to its picture', () => {
     await run('build_model', { model: 'post', parts: ROUGH });
     const again = await run('match_camera', { image: 1 });
     expect(pic.camera).toEqual(before);
-    expect(again.data.notes.join(' ')).toContain('marked points');
+    expect(again.data.notes.join(' ')).toContain('measured in the picture');
     expect(again.data.overlap_with_design_percent).toBeGreaterThan(70);
   });
 

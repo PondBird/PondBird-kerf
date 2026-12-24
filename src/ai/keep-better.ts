@@ -89,7 +89,7 @@ export class Versions {
       const b = visibleBodies(doc).length ? bodiesOf(own) : null;
       for (const { n, pic } of b?.ids.length ? pics : []) {
         if (pic.camera) {
-          const s = await lineUp(pic, { meshes: b!.meshes }, { turn: true });
+          const s = await lineUp(pic, { meshes: b!.meshes }, { turn: !pic.exact });
           if (s) list.push({ overlap: s.best, total: s.total });
         } else {
           const d = outcomeData(await this.run(own, 'compare_with_image', { ...this.asked, image: n }));
