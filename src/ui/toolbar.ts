@@ -41,6 +41,7 @@ export function createToolbar(app: App) {
   const toolBtns: Record<Exclude<ToolKind, 'combine'>, HTMLButtonElement> = {
     draw: tool('draw', 'Draw', 'Draw an outline, a smooth curve, a rectangle or a circle on the ground or a face, then add it onto the part, raise it, cut it in or spin it round (L line, R rectangle, C circle)', () => app.startTool('draw')),
     pipe: tool('pipe', 'Pipe', 'Draw a pipe or rod along a route: click points on the ground or a face, raise them for 3D, and set the diameter, wall, ends and corners (P)', () => app.startTool('pipe')),
+    bend: tool('sheet', 'Bend', 'Bend a line and set the radius of each bend: draws a bent sheet of metal, or changes the bends of the selected pipe or sheet (B)', () => app.startBend()),
     drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
     edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (F)', () => app.startTool('edges')),
     mirror: tool('mirror', 'Mirror', 'Make the other half of anything: click a flat face and the part is mirrored across it, so half a cylinder becomes a full one (Shift+M)', () => app.startTool('mirror')),
@@ -102,6 +103,7 @@ export function createToolbar(app: App) {
       shapes,
       toolBtns.draw,
       toolBtns.pipe,
+      toolBtns.bend,
       tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
     group('Shape', pushPull, toolBtns.drill, toolBtns.edges),
     group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, toolBtns.mirror, pattern),

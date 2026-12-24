@@ -7,7 +7,8 @@
  * Each runs inside an edit: it changes the document it is given.
  */
 import { BufferGeometry, DoubleSide, Float32BufferAttribute, Matrix4, Mesh, MeshBasicMaterial, Quaternion, Raycaster, Vector3 } from 'three';
-import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, Vec2, Vec3 } from './types';
+import type { Doc, EdgeMod, HoleFit, HoleHead, PartNode, SheetSide, Vec2, Vec3 } from './types';
+import { bentSheet, cleanLine } from './bends';
 import { addPart, combine, cutInto, decompose, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
 import { curvedAnchor, curvedTooBig, findEdges, sharpTooBig } from './edges';
@@ -187,6 +188,49 @@ export function buildOutline(doc: Doc, spec: OutlineSpec): { id: string; body: s
   place(doc, id, frame);
   if (cut) return { id, body: cutInto(doc, topLevelOf(doc, spec.body!), [id]) };
   return { id, body: null };
+}
+
+export interface SheetSpec {
+  /** The sketch plane: a point on it, its normal (the way the sheet's width goes) and the drawing's X direction. */
+  origin: Vec3;
+  normal: Vec3;
+  xAxis: Vec3;
+  /** The line it follows, seen from its edge, in plane coordinates, mm. */
+  line: Vec2[];
+  thickness: number;
+  width: number;
+  side: SheetSide;
+  /** The inside radius of the bend at each point between the ends. */
+  radii: number[];
+  mode: 'add' | 'cut';
+  body?: string;
+  name?: string;
+}
+
+/** A drawn line as a sheet of metal bent along it, or the same shape cut into the body it was drawn on. */
+export function buildSheet(doc: Doc, spec: SheetSpec): { id: string; body: string | null } {
+  if (spec.line.length < 2) throw new Error('A bent sheet needs a line with at least 2 points.');
+  if (!(spec.width > 0)) throw new Error('The width must be greater than 0.');
+  const { line, radii } = cleanLine(spec.line, spec.radii);
+  const s = bentSheet(line, spec.thickness, spec.side, radii);
+  if (s.problem) throw new Error(s.problem);
+  // the part's origin in the middle of it
+  const xs = s.outline.map((p) => p[0]), ys = s.outline.map((p) => p[1]);
+  const cx = r4((Math.min(...xs) + Math.max(...xs)) / 2), cy = r4((Math.min(...ys) + Math.max(...ys)) / 2);
+  const frame = frameFor(V(spec.origin), V(spec.normal), V(spec.xAxis));
+  const X = new Vector3().setFromMatrixColumn(frame, 0), Y = new Vector3().setFromMatrixColumn(frame, 1), Z = new Vector3().setFromMatrixColumn(frame, 2);
+  const cut = spec.mode === 'cut';
+  if (cut && !spec.body) throw new Error('Draw on a part to cut the line into it.');
+  frame.setPosition(V(spec.origin).addScaledVector(X, cx).addScaledVector(Y, cy).addScaledVector(Z, cut ? (0.5 - spec.width) / 2 : spec.width / 2));
+  const id = addPart(doc, {
+    shape: 'sheet', name: spec.name ?? (cut ? 'Bent slot' : 'Bent sheet'),
+    params: {
+      line: line.map(([x, y]) => [r4(x - cx), r4(y - cy)] as Vec2), thickness: spec.thickness, side: spec.side,
+      width: r4(cut ? spec.width + 0.5 : spec.width), bend_radius: radii[0] ?? 0, bend_radii: radii,
+    },
+  });
+  place(doc, id, frame);
+  return { id, body: cut ? cutInto(doc, topLevelOf(doc, spec.body!), [id]) : null };
 }
 
 export interface SliceSpec {

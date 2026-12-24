@@ -49,7 +49,7 @@ export interface Commands {
 export function createCommands(app: App, more: { openToolbox: () => void }): Commands {
   const design = () => app.mode === 'design';
   const selected = () => design() && app.store.selection.some((id) => app.store.doc.nodes[id]);
-  const draw = (shape: 'outline' | 'curve' | 'rect' | 'circle', mode?: 'spin') => () => app.startTool('draw', { startShape: shape, startMode: mode });
+  const draw = (shape: 'outline' | 'curve' | 'rect' | 'circle' | 'sheet', mode?: 'spin') => () => app.startTool('draw', { startShape: shape, startMode: mode });
   const gizmo = (mode: 'translate' | 'rotate') => () => {
     app.stopTool();
     app.viewport.setMeasuring(false);
@@ -84,6 +84,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'sketch.curve', label: 'Curve', icon: 'draw', group: 'Sketch', hint: 'Draw a smooth curved outline through the points you click', also: 'sketch spline freeform irregular organic blob', enabled: design, run: draw('curve') },
     { id: 'sketch.spin', label: 'Spin a side view', icon: 'revolve', group: 'Sketch', hint: 'Draw half a side view and turn it into a round part, like on a lathe', also: 'revolve lathe turn vase knob chess piece', enabled: design, run: draw('outline', 'spin') },
     { id: 'sketch.circle', label: 'Circle', key: 'C', icon: 'hole', group: 'Sketch', hint: 'Draw a circle: the middle, then the edge', also: 'sketch round', enabled: design, run: draw('circle') },
+    { id: 'sketch.sheet', label: 'Bent sheet', icon: 'sheet', group: 'Sketch', hint: 'Draw a line that becomes sheet metal with a round bend at every corner: brackets, clips, channels, covers', also: 'sheet metal bend flange fold bracket l shape radius thickness strip plate', enabled: design, run: draw('sheet') },
     // create
     { id: 'create.extrude', label: 'Extrude', key: 'E', icon: 'extrude', group: 'Create', hint: 'Drag a flat face out to add material, or in to cut', also: 'push pull pad boss', enabled: design, run: pushPull },
     shape('box', 'Box'), shape('cylinder', 'Cylinder'), shape('tube', 'Tube', 'pipe'), shape('sphere', 'Sphere', 'ball'),
@@ -95,6 +96,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'create.mirror', label: 'Mirror', key: 'Shift+M', icon: 'mirror', group: 'Create', hint: 'Make the other half of a part across any flat face: half a cylinder becomes a full one', also: 'symmetry reflect flip half other side copy', enabled: design, run: () => app.startTool('mirror') },
     // modify
     { id: 'modify.presspull', label: 'Press Pull', key: 'Q', icon: 'pushpull', group: 'Modify', hint: 'Drag a face to make a part longer, shorter or wider, or a hole bigger', also: 'push pull offset face diameter hole wall', enabled: design, run: pushPull },
+    { id: 'modify.bend', label: 'Bend', key: 'B', icon: 'sheet', group: 'Modify', hint: 'Bend the line being drawn, or the selected pipe or bent sheet, and set the radius and angle of each bend', also: 'fold flange sheet metal pipe rod radius angle curve', enabled: design, run: () => app.startBend() },
     { id: 'modify.fillet', label: 'Fillet', key: 'F', icon: 'fillet', group: 'Modify', hint: 'Round edges, straight or curved', also: 'round edge radius', enabled: design, run: () => app.startTool('edges', { startKind: 'round' }) },
     { id: 'modify.chamfer', label: 'Chamfer', icon: 'fillet', group: 'Modify', hint: 'Bevel edges with a flat cut', also: 'bevel edge', enabled: design, run: () => app.startTool('edges', { startKind: 'chamfer' }) },
     { id: 'modify.hole', label: 'Hole', key: 'H', icon: 'drill', group: 'Modify', hint: 'Drill a clearance, tapped, counterbored or countersunk hole', also: 'drill tapped counterbore countersink screw', enabled: design, run: () => app.startTool('drill') },

@@ -115,6 +115,11 @@ export interface PickTool {
   click(e: PointerEvent, hit: ToolHit | null): void;
   dblclick?(e: MouseEvent): void;
   leave?(): void;
+  /** A press on something the tool can drag: true takes it, so the view does not turn, and `drag` and `up` follow. No click comes after it. */
+  down?(e: PointerEvent): boolean;
+  drag?(e: PointerEvent): void;
+  /** `moved`: false when it was let go where it was pressed, as in a click. */
+  up?(e: PointerEvent, moved: boolean): void;
   /** Bodies the tool can pick; the rest are looked through. */
   accepts?(id: string): boolean;
   /** Called when another mode (measure, push/pull) took over. */
@@ -246,6 +251,11 @@ export class Viewport {
     container.addEventListener('pointermove', (e) => this.onPushPullMove(e), true);
     container.addEventListener('pointerup', (e) => this.onPushPullUp(e), true);
     container.addEventListener('pointercancel', (e) => { if (this.ppDrag?.pointerId === e.pointerId) this.cancelPushPull(); }, true);
+    // a building tool's own handles
+    container.addEventListener('pointerdown', (e) => this.onToolDown(e), true);
+    container.addEventListener('pointermove', (e) => this.onToolDrag(e), true);
+    container.addEventListener('pointerup', (e) => this.onToolUp(e), true);
+    container.addEventListener('pointercancel', (e) => this.onToolUp(e), true);
     // in Physics, dragging a part pulls it about
     container.addEventListener('pointerdown', (e) => this.onGrabDown(e), true);
     container.addEventListener('pointermove', (e) => this.onGrabMove(e), true);
@@ -899,7 +909,7 @@ export class Viewport {
   }
 
   /** Where the pointer's ray passes closest to the line through `origin` along `normal`, as a distance along it. */
-  private axisParam(e: { offsetX: number; offsetY: number }, origin: Vector3, normal: Vector3): number | null {
+  axisParam(e: { offsetX: number; offsetY: number }, origin: Vector3, normal: Vector3): number | null {
     this.raycaster.setFromCamera(this.ndc(e), this.camera);
     const { origin: c, direction: dir } = this.raycaster.ray;
     const b = normal.dot(dir);
@@ -1042,8 +1052,49 @@ export class Viewport {
   /** Where a tool draws its highlights and previews; cleared when the tool ends. */
   readonly toolLayer = new Group();
 
+  private toolDrag: { id: number; x: number; y: number; moved: boolean } | null = null;
+
+  private onToolDown(e: PointerEvent) {
+    if (!this.tool?.down || this.toolDrag || e.button !== 0 || e.target !== this.renderer.domElement) return;
+    // a size being typed in the bar counts before the press does
+    const typing = document.activeElement;
+    if (typing instanceof HTMLInputElement) typing.blur();
+    if (!this.tool.down(e)) return;
+    e.stopPropagation();
+    e.preventDefault();
+    this.controls.enabled = false;
+    this.renderer.domElement.setPointerCapture(e.pointerId);
+    this.toolDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+  }
+
+  private onToolDrag(e: PointerEvent) {
+    const d = this.toolDrag;
+    if (!d || e.pointerId !== d.id) return;
+    e.stopPropagation();
+    if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 4) return;
+    d.moved = true;
+    this.tool?.drag?.(e);
+  }
+
+  private onToolUp(e: PointerEvent) {
+    const d = this.toolDrag;
+    if (!d || e.pointerId !== d.id) return;
+    e.stopPropagation();
+    this.endToolDrag();
+    this.tool?.up?.(e, d.moved);
+  }
+
+  private endToolDrag() {
+    const d = this.toolDrag;
+    if (!d) return;
+    this.toolDrag = null;
+    this.controls.enabled = true;
+    if (this.renderer.domElement.hasPointerCapture(d.id)) this.renderer.domElement.releasePointerCapture(d.id);
+  }
+
   setTool(tool: PickTool | null) {
     if (this.tool === tool) return;
+    this.endToolDrag();
     this.tool = null;
     this.clearGroup(this.toolLayer);
     if (tool) {

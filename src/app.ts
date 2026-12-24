@@ -44,12 +44,13 @@ import { createPipeTool } from './tools/pipe-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
 import { createMirrorTool } from './tools/mirror-tool';
+import { bendableIn, createBendTool } from './tools/bend-tool';
 import { alignBodies, connect, roundFeatures, type AlignHow, type Box as AlignBox, type ConnectResult, type Fit } from './core/features';
 import { addMeshingGear, attachAll, autoConnect, buildBelt, nearSnap, placeOffTip, snapFit } from './core/build';
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
-  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool, mirror: createMirrorTool,
+  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool, mirror: createMirrorTool, bend: createBendTool,
 };
 
 export type Mode = 'design' | 'run' | 'simulate' | 'physics';
@@ -1132,6 +1133,17 @@ export class App {
     t.stop();
     this.viewport.setTool(null);
     this.setStatus('');
+  }
+
+  /**
+   * Bend: the line being drawn in Draw or Pipe, the selected pipe or bent sheet, or
+   * with neither, a new bent sheet to draw.
+   */
+  startBend() {
+    if (this.tool?.bend) return this.tool.bend();
+    if (this.tool?.kind === 'bend') return this.stopTool();
+    if (this.store.selection.some((id) => bendableIn(this.store.doc, id).length)) return this.startTool('bend');
+    this.startTool('draw', { startShape: 'sheet', startBend: false });
   }
 
   /** Esc while a tool is on: steps back, or ends the tool. */

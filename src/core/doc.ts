@@ -2,7 +2,8 @@ import { Euler, Matrix4, Quaternion, Vector3, MathUtils } from 'three';
 import type { EdgeCuts,
   CombineNode, CombineOp, Doc, DocNode, GroupNode, PartNode, PatternNode, PatternSpec, SculptItem, ShapeParams, ShapeType, Vec2, Vec3,
 } from './types';
-import { PATH_CORNERS, PIPE_ENDS, SCULPT_KINDS, SECTION_KINDS, SHAPE_TYPES, isGroup } from './types';
+import { PATH_CORNERS, PIPE_ENDS, SCULPT_KINDS, SECTION_KINDS, SHAPE_TYPES, SHEET_SIDES, isGroup } from './types';
+import { bentSheet, cleanLine, cornerRadii, keepRadii } from './bends';
 import { cleanPath, pathLength, signedArea2 } from './curves';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
 import { CHAINS, CHAIN_SIZES } from './chain';
@@ -19,7 +20,7 @@ export const SHAPE_LABEL: Record<ShapeType, string> = {
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
   wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
   pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep', sculpt: 'Sculpt',
-  thread: 'Screw thread', spring: 'Spring',
+  thread: 'Screw thread', spring: 'Spring', sheet: 'Bent sheet',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -47,6 +48,7 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'text': return { text: 'KERF', letter_height: 10, height: 2 };
     case 'section': return { section: 'angle', width: 20, height: 20, thickness: 3, length: 100, corner_radius: 0 };
     case 'thread': return { diameter: 6, pitch: 1, length: 20 };
+    case 'sheet': return { line: [[0, 0], [60, 0], [60, 40]], thickness: 3, width: 40, bend_radius: 5, side: 'left' };
     case 'spring': return { outer_diameter: 15, wire_diameter: 1.5, length: 40, turns: 8 };
     case 'belt': return { pulleys: [[0, 0, 15], [100, 0, 15]], width: 40, thickness: 2 };
     case 'pipe': return { path: [[0, 0, 0], [50, 0, 0], [80, 30, 20], [80, 70, 20]], diameter: 10, wall: 1.5, ends: 'open', corners: 'smooth', bend_radius: 15 };
@@ -98,12 +100,13 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   text: ['text', 'letter_height', 'height'],
   section: ['section', 'width', 'height', 'thickness', 'length', 'corner_radius'],
   belt: ['width', 'thickness'],
-  pipe: ['diameter', 'wall', 'ends', 'corners', 'bend_radius', 'path'],
+  pipe: ['diameter', 'wall', 'ends', 'corners', 'bend_radius', 'bend_radii', 'path'],
   loft: ['profiles', 'smooth', 'wall', 'open_top'],
-  profile_sweep: ['points', 'holes', 'corners', 'bend_radius', 'path'],
+  profile_sweep: ['points', 'holes', 'corners', 'bend_radius', 'bend_radii', 'path'],
   sculpt: ['items', 'blend', 'detail'],
   thread: ['diameter', 'pitch', 'length'],
   spring: ['outer_diameter', 'wire_diameter', 'length', 'turns'],
+  sheet: ['thickness', 'width', 'bend_radius', 'bend_radii', 'side', 'line'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -143,6 +146,17 @@ function oneOf<T extends string>(name: string, v: unknown, options: readonly T[]
   return v as T;
 }
 
+/** The radius of each bend, where they are not all the same: `n` points have n − 2 corners. */
+function radii(p: ShapeParams, all: number, n: number, least: number, why: string): number[] | undefined {
+  if (p.bend_radii === undefined || p.bend_radii === null) return undefined;
+  if (!Array.isArray(p.bend_radii) || p.bend_radii.some((r) => r !== null && (typeof r !== 'number' || !Number.isFinite(r)))) throw new Error('bend_radii must be a list with the radius of each bend, in order along the line');
+  if (!p.bend_radii.length) return undefined;
+  const list = cornerRadii(n, all, p.bend_radii);
+  const low = list.findIndex((r) => r < least);
+  if (low >= 0) throw new Error(`Bend ${low + 1} is too tight: ${why}`);
+  return list;
+}
+
 /** An outline with no area, or one that crosses itself, cannot be built. */
 function hasArea(name: string, pts: Vec2[]) {
   if (Math.abs(signedArea2(pts)) < 1e-6) throw new Error(`${name} has no area: its points must go round a space`);
@@ -163,6 +177,13 @@ function hollow(out: ShapeParams, p: ShapeParams, across: number, height: number
     if (out.wall * 2 >= across) throw new Error(`wall must be less than half the width (${across / 2} mm), or the inside is closed up`);
     if (out.open_top ? out.wall >= height : out.wall * 2 >= height) throw new Error(`wall is too thick for a height of ${height} mm`);
   }
+}
+
+/** Keeps a radius for each bend, or one for all when they are the same. */
+function sameOrEach(out: ShapeParams, list: number[]) {
+  const k = keepRadii(list, out.bend_radius!);
+  out.bend_radius = k.bend_radius;
+  if (k.bend_radii.length) out.bend_radii = k.bend_radii;
 }
 
 /** Fills defaults and validates. Throws an Error that explains what is wrong. */
@@ -347,6 +368,10 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.bend_radius = pos('bend_radius', p.bend_radius);
       if (out.corners === 'bend' && out.bend_radius < out.diameter / 2) throw new Error(`bend_radius must be at least half the diameter (${fmtMm(out.diameter / 2)} mm), or the inside of each bend folds over`);
       out.path = path3('path', p.path);
+      if (out.corners === 'bend') {
+        const list = radii(p, out.bend_radius, out.path.length, out.diameter / 2, `its radius must be at least half the diameter (${fmtMm(out.diameter / 2)} mm), or its inside folds over`);
+        if (list) sameOrEach(out, list);
+      }
       if (out.ends === 'closed' && out.wall > 0 && pathLength(out.path) <= out.wall * 2) throw new Error('The route is too short for sealed ends that thick');
       break;
     }
@@ -357,6 +382,24 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       out.corners = oneOf('corners', p.corners ?? 'smooth', PATH_CORNERS);
       out.bend_radius = pos('bend_radius', p.bend_radius);
       out.path = path3('path', p.path);
+      if (out.corners === 'bend') {
+        const list = radii(p, out.bend_radius, out.path.length, 0.01, 'its radius must be greater than 0');
+        if (list) sameOrEach(out, list);
+      }
+      break;
+    }
+    case 'sheet': {
+      out.thickness = pos('thickness', p.thickness);
+      out.width = pos('width', p.width);
+      out.bend_radius = nonNeg('bend_radius', p.bend_radius);
+      out.side = oneOf('side', p.side ?? 'left', SHEET_SIDES);
+      const line = polygon('line', p.line, 2);
+      const got = cleanLine(line, radii(p, out.bend_radius, line.length, 0, 'its radius cannot be less than 0') ?? cornerRadii(line.length, out.bend_radius));
+      if (got.line.length < 2) throw new Error('line needs at least two different points');
+      out.line = got.line;
+      if (p.bend_radii?.length) sameOrEach(out, got.radii);
+      const { problem } = bentSheet(out.line, out.thickness, out.side, got.radii);
+      if (problem) throw new Error(problem);
       break;
     }
     case 'loft': {
@@ -541,7 +584,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
   gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
-  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu', thread: 'thr', spring: 'spr',
+  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu', thread: 'thr', spring: 'spr', sheet: 'sheet',
 };
 
 export function newId(doc: Doc, kind: string): string {
@@ -670,7 +713,8 @@ export interface AddPartSpec {
 export function addPart(doc: Doc, spec: AddPartSpec, made = false): string {
   if (!made && !SHAPE_TYPES.includes(spec.shape)) throw new Error(`Unknown shape "${spec.shape}". Use one of ${SHAPE_TYPES.join(', ')}.`);
   const params = normalizeParams(spec.shape, spec.params ?? {});
-  const material = spec.material ?? DEFAULT_MATERIAL;
+  // sheet that is bent is mild steel unless someone says otherwise: 6061 aluminium cracks at a tight bend
+  const material = spec.material ?? (spec.shape === 'sheet' ? 'steel_1018' : DEFAULT_MATERIAL);
   if (!isMaterialId(material)) throw new Error(`Unknown material "${material}"`);
   const id = newId(doc, spec.shape);
   const node: PartNode = {
@@ -724,7 +768,9 @@ export function updateNode(doc: Doc, id: string, patch: NodePatch): void {
   }
   if (patch.params !== undefined) {
     if (n.kind !== 'part') throw new Error(`${n.name} is a ${n.kind} group; it has no shape parameters`);
-    n.params = normalizeParams(n.shape, { ...n.params, ...patch.params });
+    // one radius given for the bends is for all of them
+    const all = patch.params.bend_radius !== undefined && patch.params.bend_radii === undefined ? { bend_radii: [] } : {};
+    n.params = normalizeParams(n.shape, { ...n.params, ...all, ...patch.params });
   }
   if (patch.material !== undefined) {
     if (!isMaterialId(patch.material)) throw new Error(`Unknown material "${patch.material}"`);

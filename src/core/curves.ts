@@ -87,44 +87,90 @@ function thin(fine: Vec3[], keep: Set<number>, maxStep: number): Vec3[] {
   return cleanPath(out);
 }
 
+/** One corner of a route as it is bent: which way, how far, and the radius it gets. */
+export interface CornerFit {
+  /** The corner's place among the points given, and among them with repeated ones left out. */
+  index: number;
+  place: number;
+  /** How far the route turns there, in radians. */
+  turn: number;
+  /** The straight length each side of the corner that the bend takes up. */
+  setback: number;
+  /** The radius it gets, on the line itself: the one asked for, or less where there is no room for it. */
+  radius: number;
+  /** Unit vectors along the run in, and from the start of the bend towards its centre. */
+  along: Vec3;
+  inward: Vec3;
+}
+
+/** Corners that turn less than this are taken as straight. */
+const STRAIGHT = (0.5 * Math.PI) / 180;
+
 /**
- * Straight runs between the points, joined at each corner by an arc of `radius`
- * on the centre line. Where two corners are too close for that radius, the bends
- * are made tighter to fit; `tightest` is the smallest radius used.
+ * The bends at a route's corners. `radius` is one for all of them, or a list with
+ * one for each point between the ends. Where two bends are too close for the radii
+ * asked for, both are made tighter by as much, so they meet end to end.
  */
-export function bendsThrough(points: Vec3[], radius: number): { path: Vec3[]; tightest: number } {
-  const P = cleanPath(points);
+export function fitCorners(points: Vec3[], radius: number | readonly number[]): { path: Vec3[]; corners: CornerFit[] } {
+  const P: Vec3[] = [], from: number[] = [];
+  points.forEach((q, i) => {
+    const last = P[P.length - 1];
+    if (!last || dist(q, last) > 1e-6) { P.push([q[0], q[1], q[2]]); from.push(i); }
+  });
   const n = P.length;
-  if (n < 3) return { path: P, tightest: Infinity };
-  const out: Vec3[] = [P[0]];
-  let tightest = Infinity;
+  const corners: CornerFit[] = [];
+  const need = new Array<number>(n).fill(0);
   for (let i = 1; i + 1 < n; i++) {
     const a = unit3(sub(P[i], P[i - 1])), b = unit3(sub(P[i + 1], P[i]));
     const turn = Math.acos(Math.max(-1, Math.min(1, dot3(a, b))));
-    if (turn < (0.5 * Math.PI) / 180) { out.push(P[i]); continue; }
-    // room on each side: half a run between two corners, the whole run at an end
-    const before = dist(P[i], P[i - 1]) * (i === 1 ? 0.999 : 0.5);
-    const after = dist(P[i + 1], P[i]) * (i + 2 === n ? 0.999 : 0.5);
-    let t = radius * Math.tan(turn / 2);
-    t = Math.min(t, before, after);
-    const R = t / Math.tan(turn / 2);
+    if (turn < STRAIGHT) continue;
+    const R = typeof radius === 'number' ? radius : radius[from[i] - 1] ?? radius[radius.length - 1] ?? 0;
+    need[i] = Math.max(0, R) * Math.tan(turn / 2);
+    corners.push({ index: from[i], place: i, turn, setback: need[i], radius: R, along: a, inward: unit3(sub(b, mul(a, dot3(a, b)))) });
+  }
+  let k = 0;
+  for (let i = 1; i + 1 < n; i++) {
+    if (corners[k]?.place !== i) continue;
+    const c = corners[k++];
+    // the whole run at an end, less a hair so that some of it is left; shared with the next bend elsewhere
+    const share = (j: number, L: number, end: boolean) => { const room = end ? L * 0.999 : L, want = need[i] + need[j]; return want > room ? room / want : 1; };
+    const s = Math.min(share(i - 1, dist(P[i], P[i - 1]), i === 1), share(i + 1, dist(P[i + 1], P[i]), i + 2 === n));
+    if (s < 1) { c.setback = need[i] * s; c.radius = c.setback / Math.tan(c.turn / 2); }
+  }
+  return { path: P, corners };
+}
+
+/**
+ * Straight runs between the points, joined at each corner by an arc of `radius`
+ * on the centre line (one for all, or a list with one for each corner). Where two
+ * corners are too close for that radius, the bends are made tighter to fit;
+ * `tightest` is the smallest radius used.
+ */
+export function bendsThrough(points: Vec3[], radius: number | readonly number[]): { path: Vec3[]; tightest: number } {
+  const { path: P, corners } = fitCorners(points, radius);
+  if (!corners.length) return { path: P, tightest: Infinity };
+  const at = new Map(corners.map((c) => [c.place, c]));
+  const out: Vec3[] = [P[0]];
+  let tightest = Infinity;
+  for (let i = 1; i + 1 < P.length; i++) {
+    const c = at.get(i);
+    if (!c) { out.push(P[i]); continue; }
+    const R = c.radius;
     tightest = Math.min(tightest, R);
-    const start = sub(P[i], mul(a, t));
-    // towards the inside of the bend, at right angles to the incoming run
-    const inward = unit3(sub(b, mul(a, dot3(a, b))));
-    const centre = add(start, mul(inward, R));
-    const steps = Math.max(2, Math.min(48, Math.ceil(turn / ((5 * Math.PI) / 180))));
+    const start = sub(P[i], mul(c.along, c.setback));
+    const centre = add(start, mul(c.inward, R));
+    const steps = Math.max(2, Math.min(48, Math.ceil(c.turn / ((5 * Math.PI) / 180))));
     for (let k = 0; k <= steps; k++) {
-      const phi = (turn * k) / steps;
-      out.push(add(centre, add(mul(inward, -R * Math.cos(phi)), mul(a, R * Math.sin(phi)))));
+      const phi = (c.turn * k) / steps;
+      out.push(add(centre, add(mul(c.inward, -R * Math.cos(phi)), mul(c.along, R * Math.sin(phi)))));
     }
   }
-  out.push(P[n - 1]);
+  out.push(P[P.length - 1]);
   return { path: cleanPath(out), tightest };
 }
 
 /** The centre line a pipe or sweep follows, from its route points and how its corners are made. */
-export function centreLine(points: Vec3[], corners: PathCorners, bendRadius: number, size: number): { path: Vec3[]; tightest: number } {
+export function centreLine(points: Vec3[], corners: PathCorners, bendRadius: number | readonly number[], size: number): { path: Vec3[]; tightest: number } {
   if (corners === 'sharp') return { path: cleanPath(points), tightest: Infinity };
   if (corners === 'bend') return bendsThrough(points, bendRadius);
   const path = splineThrough(points, Math.max(1, Math.min(8, size)));

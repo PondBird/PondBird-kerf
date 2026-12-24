@@ -7,6 +7,8 @@
  * a closed shape cuts the parts it crosses into two pieces. A curve or outline
  * stays an open line while its points are placed, with no inside until it is
  * closed.
+ * A bent sheet is a line too: it gets a thickness on one side and a round bend at
+ * every corner, and with Bend on, the line itself can be bent (see bend-editor.ts).
  * Rectangles and circles take two clicks. Points snap to the grid, along the
  * axes, and to 15° with Shift. Sizes can be typed in the bar (or just typed:
  * the first digit goes there): a circle's diameter, a rectangle's width and
@@ -17,17 +19,22 @@ import { BufferGeometry, DoubleSide, Float32BufferAttribute, Mesh, MeshBasicMate
 import { CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import type { App } from '../app';
 import type { Vec2, Vec3 } from '../core/types';
-import { buildOutline, buildSpun, sliceBodies } from '../core/build';
+import { bentSheet, cleanLine, faceSide, turnAt, type BendLine } from '../core/bends';
+import { buildOutline, buildSheet, buildSpun, sliceBodies } from '../core/build';
 import { combineBodies } from '../core/join';
 import { topLevelOf } from '../core/doc';
 import { evalLength, evalNumber } from '../core/expr';
 import { COLORS, type ToolHit } from '../viewport/viewport';
 import { h, toast } from '../ui/dom';
+import { createBendEditor } from './bend-editor';
+import { raisedMesh } from './bend-preview';
 import { dot, rod } from './edges-tool';
 import { numberField, segmented, setting, type BuildTool } from './tool';
 
 const fmt = (v: number) => String(Math.round(v * 10) / 10);
-export type DrawShape = 'outline' | 'curve' | 'rect' | 'circle';
+export type DrawShape = 'outline' | 'curve' | 'rect' | 'circle' | 'sheet';
+/** Where a bent sheet's drawn line is: on the outside of its first bend, in the middle of its thickness, or on the inside. */
+type LineIs = 'outside' | 'middle' | 'inside';
 /**
  * join: raised and joined onto the part drawn on. add: a new part. cut: cut into the part.
  * spin: turned into a round part. slice: the parts it crosses are cut in two along it.
@@ -90,11 +97,19 @@ export function createDrawTool(app: App): BuildTool {
   const shape = setting<DrawShape>('draw.shape', 'outline');
   const mode = setting<DrawMode>('draw.mode', 'join');
   // click-by-click shapes (the others take two clicks)
-  const multi = () => shape.get() === 'outline' || shape.get() === 'curve';
+  const multi = () => shape.get() === 'outline' || shape.get() === 'curve' || shape.get() === 'sheet';
+  /** Lines of straight sides, with a corner at every click. */
+  const straight = () => shape.get() === 'outline' || shape.get() === 'sheet';
   const height = setting('draw.height', 10);
   const radius = setting('draw.radius', 0);
+  const thickness = setting('draw.thickness', 3);
+  const sheetWidth = setting('draw.sheet-width', 40);
+  const bendRadius = setting('draw.bend-radius', 5);
+  const lineIs = setting<LineIs>('draw.line-is', 'outside');
   let plane: Plane | null = null;
   let pts: Vector2[] = [];
+  /** A bent sheet: the inside radius at each corner between the ends of the line. */
+  let radii: number[] = [];
   let at: Vector2 | null = null;
   let closing = false;
   /** Where the pointer would start a drawing, before the first click. */
@@ -121,7 +136,7 @@ export function createDrawTool(app: App): BuildTool {
       const dx = t.x - a.x, dy = t.y - a.y;
       return new Vector2(a.x + (typed.w > 0 ? (Math.sign(dx) || 1) * typed.w : dx), a.y + (typed.dep > 0 ? (Math.sign(dy) || 1) * typed.dep : dy));
     }
-    if (s === 'outline' && (typed.len > 0 || Number.isFinite(typed.ang))) {
+    if (straight() && (typed.len > 0 || Number.isFinite(typed.ang))) {
       closing = false;
       const t = toward ?? a.clone().add(new Vector2(1, 0));
       const d = t.clone().sub(a);
@@ -180,7 +195,7 @@ export function createDrawTool(app: App): BuildTool {
       if (!p.guides) return r;
       return axis === 'u' ? near(r, p.guides.u, (t) => new Vector2(t, 0)) : near(r, p.guides.v, (t) => new Vector2(0, t));
     };
-    if (multi() && pts.length >= 3 && screen(pts[0]).distanceTo(mouse) < 12) {
+    if (multi() && shape.get() !== 'sheet' && pts.length >= 3 && screen(pts[0]).distanceTo(mouse) < 12) {
       closing = true;
       return pts[0].clone();
     }
@@ -209,7 +224,7 @@ export function createDrawTool(app: App): BuildTool {
   const outline = (cur: Vector2 | null): Vector2[] => {
     const s = shape.get();
     // open while the points go down; closed once the pointer is on the first point
-    if (s === 'outline') return cur && !closing ? [...pts, cur] : [...pts];
+    if (s === 'outline' || s === 'sheet') return cur && !closing ? [...pts, cur] : [...pts];
     if (s === 'curve') return closing ? smoothRing(pts) : smoothPath(cur ? [...pts, cur] : [...pts]);
     // all its sizes typed: it follows the pointer, ready to be placed with a click
     if (!pts.length && cur && locked()) {
@@ -226,6 +241,47 @@ export function createDrawTool(app: App): BuildTool {
     return Array.from({ length: n }, (_, i) => new Vector2(a.x + r * Math.cos((2 * Math.PI * i) / n), a.y + r * Math.sin((2 * Math.PI * i) / n)));
   };
 
+  /** The sheet the line makes, with the pointer as its next point. */
+  const sheetOn = (cur: Vector2 | null) => {
+    const all = cur && (!pts.length || cur.distanceTo(pts[pts.length - 1]) > 1e-6) ? [...pts, cur] : pts;
+    const got = cleanLine(all.map((q) => [q.x, q.y] as Vec2), Array.from({ length: Math.max(0, all.length - 2) }, (_, i) => radii[i] ?? bendRadius.get()));
+    const side = faceSide(got.line, lineIs.get());
+    return { ...got, side, shape: got.line.length >= 2 ? bentSheet(got.line, thickness.get(), side, got.radii) : null };
+  };
+  /** Its lengths the way a workshop measures them, for the sides as drawn. */
+  const sheetSides = () => { const s = sheetOn(null); return s.shape && s.line.length === pts.length ? s.shape.sides : undefined; };
+
+  /** Puts a bend at every corner that has none yet. */
+  const fillRadii = () => { radii = Array.from({ length: Math.max(0, pts.length - 2) }, (_, i) => radii[i] ?? bendRadius.get()); };
+
+  const bends = createBendEditor({
+    app,
+    line: () => (plane && shape.get() === 'sheet' && pts.length >= 2 ? { pts: pts.map((q) => toWorld(plane!, q).toArray() as Vec3), radii: [...radii] } : null),
+    change(line: BendLine) {
+      const p = plane;
+      if (!p) return;
+      pts = line.pts.map((q) => { const d = new Vector3(...q).sub(p.origin); return new Vector2(d.dot(p.u), d.dot(p.v)); });
+      radii = [...line.radii];
+    },
+    redraw: () => draw(),
+    frame: () => plane ?? { origin: new Vector3(), normal: new Vector3(0, 0, 1), u: new Vector3(1, 0, 0), v: new Vector3(0, 1, 0) },
+    flat: true,
+    grid: () => (plane ? grid(plane) : 1),
+    radius: bendRadius,
+    least: () => 0,
+    inset(line, i) {
+      const s = sheetOn(null), t = thickness.get();
+      if (s.side === 'middle') return t / 2;
+      const left = (turnAt(line.pts, i).axis ? new Vector3(...turnAt(line.pts, i).axis!).dot(plane!.normal) : 1) > 0;
+      return (s.side === 'left') === left ? t : 0;
+    },
+    word: 'Inside radius',
+    shown: () => shape.get() === 'sheet',
+    problem: () => sheetOn(null).shape?.problem ?? null,
+  });
+  /** The line is there to be bent: the pointer works on it rather than drawing more of it. */
+  const bending = () => bends.active && shape.get() === 'sheet' && pts.length >= 2;
+
   const draw = () => {
     const v = vp();
     v.clearToolLayer();
@@ -239,7 +295,7 @@ export function createDrawTool(app: App): BuildTool {
     const closed = !multi() || closing;
     const slicing = mode.get() === 'slice';
     const ink = slicing ? COLORS.cut : COLORS.dykem;
-    for (let i = 0; i + 1 < W.length; i++) v.toolLayer.add(rod(W[i], W[i + 1], 1.4 * wpp, ink, i + 2 === W.length && shape.get() === 'outline' && !closing && at ? 0.7 : 1));
+    for (let i = 0; i + 1 < W.length; i++) v.toolLayer.add(rod(W[i], W[i + 1], 1.4 * wpp, ink, i + 2 === W.length && straight() && !closing && at ? 0.7 : 1));
     if (W.length > 2 && closed) v.toolLayer.add(rod(W[W.length - 1], W[0], 1.4 * wpp, ink));
     // an open slice line carries straight on past its ends
     if (slicing && !closed && ring.length >= 2) {
@@ -252,13 +308,25 @@ export function createDrawTool(app: App): BuildTool {
         v.toolLayer.add(rod(toWorld(p, e), toWorld(p, e.clone().addScaledVector(dir, far)), 0.8 * wpp, COLORS.cut, 0.35));
       }
     }
+    // a bent sheet as it will be: its thickness, its round bends and its width
+    if (shape.get() === 'sheet' && ring.length >= 2) {
+      const s = sheetOn(at), bad = !!s.shape?.problem || mode.get() === 'cut';
+      const w = mode.get() === 'cut' ? -sheetWidth.get() : sheetWidth.get();
+      if (s.shape) {
+        const m = raisedMesh(s.shape.outline, 0, w, (x, y, z) => toWorld(p, new Vector2(x, y)).addScaledVector(p.normal, z), bad ? COLORS.cut : COLORS.dykem);
+        if (m) v.toolLayer.add(m);
+        const edge = s.shape.outline.map(([x, y]) => toWorld(p, new Vector2(x, y)));
+        edge.forEach((q, i) => v.toolLayer.add(rod(q, edge[(i + 1) % edge.length], 0.8 * wpp, bad ? COLORS.cut : COLORS.dykem, 0.9)));
+      }
+    }
     // spinning: where it turns
     if (mode.get() === 'spin' && ring.length >= 2) {
       const left = Math.min(...ring.map((q) => q.x)), lo = Math.min(...ring.map((q) => q.y)), hi = Math.max(...ring.map((q) => q.y));
       const pad = (hi - lo) * 0.15 + 4 * wpp;
       v.toolLayer.add(rod(toWorld(p, new Vector2(left, lo - pad)), toWorld(p, new Vector2(left, hi + pad)), 1 * wpp, COLORS.dykemSoft));
     }
-    if (multi()) {
+    if (bending()) bends.draw(sheetSides());
+    else if (multi()) {
       pts.forEach((q, i) => v.toolLayer.add(dot(toWorld(p, q), (i === 0 && closing ? 6 : 3.5) * wpp)));
       if (at && !closing) v.toolLayer.add(dot(toWorld(p, at), 3 * wpp, COLORS.dykemSoft));
     } else if (pts[0]) v.toolLayer.add(dot(toWorld(p, pts[0]), 3.5 * wpp));
@@ -294,7 +362,7 @@ export function createDrawTool(app: App): BuildTool {
         : s === 'circle' ? `Ø${fmt(2 * at.distanceTo(last))} mm`
         : `${fmt(at.distanceTo(last))} mm, ${fmt(((Math.atan2(at.y - last.y, at.x - last.x) * 180) / Math.PI + 360) % 360)}°`;
       const label = new CSS2DObject(el);
-      label.position.copy(s === 'outline' ? toWorld(p, last.clone().add(at).multiplyScalar(0.5)) : toWorld(p, at)).addScaledVector(p.normal, 4 * wpp);
+      label.position.copy(straight() ? toWorld(p, last.clone().add(at).multiplyScalar(0.5)) : toWorld(p, at)).addScaledVector(p.normal, 4 * wpp);
       v.toolLayer.add(label);
     }
     v.invalidate();
@@ -303,6 +371,8 @@ export function createDrawTool(app: App): BuildTool {
   const reset = () => {
     plane = null;
     pts = [];
+    radii = [];
+    bends.reset();
     closing = false;
     aim = null;
     clearTyped();
@@ -342,7 +412,39 @@ export function createDrawTool(app: App): BuildTool {
     app.setStatus(`Sliced ${what} into two pieces${names.length > 1 ? ' each' : ''}. Move them apart with the Move tool, or draw another slice. Esc stops.`);
   };
 
+  /** Makes the bent sheet: a part of its own, joined onto the part it is drawn on, or a slot of its shape cut in. */
+  const finishSheet = () => {
+    const p = plane, s = sheetOn(null);
+    if (!p || !s.shape) { toast('Click at least two points: where the sheet starts and where it ends.'); return; }
+    if (s.shape.problem) { toast(s.shape.problem, 'error'); return; }
+    let m = mode.get();
+    if (m === 'cut' && !p.body) { toast('A cut has to be drawn on a part. This one is made as a part instead.'); m = 'add'; }
+    if (m === 'join' && !p.body) m = 'add';
+    const w = (x: Vector3) => [x.x, x.y, x.z].map((c) => Math.round(c * 1e4) / 1e4) as Vec3;
+    let joined = '';
+    const { shape: made, line, side } = s;
+    const res = app.tryApply(m === 'cut' ? 'Cut a bent line' : m === 'join' ? 'Add a bent sheet' : 'Draw a bent sheet', (d) => {
+      const got = buildSheet(d, {
+        origin: w(p.origin), normal: w(p.normal), xAxis: w(p.u), line, radii: s.radii, side,
+        thickness: thickness.get(), width: sheetWidth.get(), mode: m === 'cut' ? 'cut' : 'add', body: p.body ?? undefined,
+      });
+      if (m !== 'join' || !p.body || !d.nodes[p.body]) return got;
+      const target = topLevelOf(d, p.body);
+      joined = d.nodes[target].name;
+      return { id: got.id, body: combineBodies(d, app.engine, 'union', [target, got.id]).id };
+    });
+    if (!res) return;
+    app.store.select([res.body ?? res.id]);
+    reset();
+    at = null;
+    draw();
+    const n = made.bends.length;
+    app.setStatus(m === 'cut' ? `Cut the bent line ${fmt(sheetWidth.get())} mm deep. Draw another, or Esc to stop.`
+      : `${joined ? `Added a bent sheet onto ${joined}` : 'Made a bent sheet'}: ${made.sides.map(fmt).join(' + ')} mm with ${n === 1 ? 'one bend' : `${n || 'no'} bends`}, ${fmt(made.flat)} mm long when flat. Change its radius, angles and lengths in Properties. Draw another, or Esc to stop.`);
+  };
+
   const finish = () => {
+    if (shape.get() === 'sheet') { finishSheet(); return; }
     if (mode.get() === 'slice') { slice(); return; }
     const p = plane;
     const s = shape.get();
@@ -403,12 +505,13 @@ export function createDrawTool(app: App): BuildTool {
   const commitTyped = () => {
     const s = shape.get();
     (document.activeElement as HTMLElement | null)?.blur();
-    if (s === 'outline') {
+    if (straight()) {
       const last = pts[pts.length - 1];
-      if (!last) { app.setStatus('Click where the outline starts, then type the length of each side.'); return; }
+      if (!last) { app.setStatus('Click where the line starts, then type the length of each side.'); return; }
       const p = constrain(null);
       if (p && p.distanceTo(last) > 1e-6) {
         pts.push(p);
+        fillRadii();
         clearTyped();
         syncBar();
       }
@@ -471,8 +574,32 @@ export function createDrawTool(app: App): BuildTool {
   const shapeSeg = segmented('Shape', [
     ['outline', 'Outline', 'Straight sides: click corner after corner'],
     ['curve', 'Curve', 'A smooth curve through the points you click, for rounded and irregular shapes'],
-    ['rect', 'Rectangle', 'Two opposite corners'], ['circle', 'Circle', 'The middle, then the edge']],
-    shape.get, (v) => { shape.set(v); reset(); draw(); app.setStatus(tool.hint()); });
+    ['rect', 'Rectangle', 'Two opposite corners'], ['circle', 'Circle', 'The middle, then the edge'],
+    ['sheet', 'Bent sheet', 'A line with a thickness: sheet metal seen from its edge, with a round bend at every corner']],
+    shape.get, (v) => { setShape(v); draw(); app.setStatus(tool.hint()); });
+  /** Another shape starts a new drawing; a line that is drawn already can go on as a bent sheet. */
+  const setShape = (v: DrawShape) => {
+    const keep = v === 'sheet' && shape.get() === 'outline' && pts.length >= 2;
+    shape.set(v);
+    if (v === 'sheet' && (mode.get() === 'spin' || mode.get() === 'slice')) { mode.set('join'); modeSeg.update(); }
+    if (v !== 'sheet') bends.setActive(false);
+    if (keep) { fillRadii(); at = null; clearTyped(); syncBar(); } else reset();
+    shapeSeg.update();
+  };
+  const lineSeg = segmented<'draw' | 'bend'>('Line', [
+    ['draw', 'Draw line', 'Click point after point; every corner becomes a bend'],
+    ['bend', 'Bend', 'Click the line where it should bend and swing the end round, or drag a bend to change it (B)']],
+    () => (bends.active ? 'bend' : 'draw'), (v) => setBending(v === 'bend'));
+  const setBending = (on: boolean) => {
+    if (on && shape.get() !== 'sheet') setShape('sheet');
+    if (on) { at = null; clearTyped(); }
+    bends.setActive(on);
+    lineSeg.update();
+    syncBar();
+    draw();
+    app.setStatus(tool.hint());
+  };
+  const bendBtn = h('button', { class: 'btn small', type: 'button', title: 'Bend this line, as a sheet of metal with a round bend at every corner (B)', onclick: () => setBending(true) }, 'Bend it');
   const modeSeg = segmented('Then', [
     ['join', 'Add on', 'Raise it and join it onto the part it is drawn on, as one solid (on the ground it is a new part)'],
     ['add', 'New part', 'Raise it as a separate part'],
@@ -481,6 +608,12 @@ export function createDrawTool(app: App): BuildTool {
     ['slice', 'Slice', 'Cut the parts it crosses into two pieces: along a line or curve (press Enter to finish it open), or round a closed shape']],
     mode.get, (v) => { mode.set(v); syncBar(); draw(); app.setStatus(tool.hint()); });
   const heightField = numberField('Height', 'mm', height.get, (v) => { if (v > 0) height.set(v); app.setStatus(tool.hint()); }, { min: 0.2, step: 1, width: 58 });
+  const thickField = numberField('Thickness', 'mm', thickness.get, (v) => { if (v > 0) thickness.set(v); bends.sync(); draw(); }, { min: 0.1, step: 0.5, width: 52 });
+  const sheetField = numberField('Width', 'mm', sheetWidth.get, (v) => { if (v > 0) sheetWidth.set(v); draw(); }, { min: 0.2, step: 1, width: 56 });
+  sheetField.el.title = 'How wide the sheet is, along its bends';
+  const lineIsSel = h('select', { 'aria-label': 'The line is on', title: 'Which face of the sheet the line you draw is. Outside: the lengths you draw are its outside lengths', onchange: () => { lineIs.set(lineIsSel.value as LineIs); bends.sync(); draw(); } },
+    h('option', { value: 'outside' }, 'Line on the outside'), h('option', { value: 'middle' }, 'Line in the middle'), h('option', { value: 'inside' }, 'Line on the inside'));
+  lineIsSel.value = lineIs.get();
   const radiusField = numberField('Round corners', 'mm', radius.get, (v) => radius.set(v), { min: 0, step: 0.5, width: 52 });
   const finishBtn = h('button', { class: 'btn small primary', type: 'button', onclick: () => finish() }, 'Finish');
   const undoBtn = h('button', { class: 'btn small', type: 'button', title: 'Remove the last point (Backspace)', onclick: () => { tool.back!(); } }, 'Undo point');
@@ -488,26 +621,41 @@ export function createDrawTool(app: App): BuildTool {
     const s = shape.get();
     diaField.el.hidden = s !== 'circle';
     widthField.el.hidden = depthField.el.hidden = s !== 'rect';
-    lengthField.el.hidden = angleField.el.hidden = s !== 'outline';
+    const sheet = s === 'sheet', bend = bending();
+    lengthField.el.hidden = angleField.el.hidden = !straight() || bend;
+    lineSeg.el.hidden = thickField.el.hidden = sheetField.el.hidden = lineIsSel.hidden = !sheet;
+    lineSeg.update();
+    for (const el of bends.controls) if (!sheet) el.hidden = true;
+    if (sheet) bends.sync();
+    bendBtn.hidden = s !== 'outline' || pts.length < 2 || mode.get() === 'spin' || mode.get() === 'slice';
+    for (const b of modeSeg.el.querySelectorAll<HTMLElement>('[data-value="spin"], [data-value="slice"]')) b.hidden = sheet;
     finishBtn.hidden = undoBtn.hidden = !multi();
     const slicing = mode.get() === 'slice';
-    finishBtn.disabled = pts.length < (slicing ? 2 : 3);
+    finishBtn.disabled = pts.length < (slicing || sheet ? 2 : 3);
     finishBtn.textContent = slicing ? 'Slice' : 'Finish';
-    finishBtn.title = slicing ? 'Slice along the line as drawn (Enter)' : 'Close the outline and make it (Enter)';
+    finishBtn.title = sheet ? 'Make the bent sheet (Enter)' : slicing ? 'Slice along the line as drawn (Enter)' : 'Close the outline and make it (Enter)';
     undoBtn.disabled = !pts.length;
     const flat = mode.get() === 'spin' || slicing;
-    heightField.el.hidden = flat;
-    radiusField.el.hidden = flat || shape.get() === 'circle' || shape.get() === 'curve';
+    undoBtn.hidden ||= bend;
+    heightField.el.hidden = flat || sheet;
+    radiusField.el.hidden = flat || sheet || shape.get() === 'circle' || shape.get() === 'curve';
   }
 
-  const tool: BuildTool & { startShape?: DrawShape; startMode?: DrawMode } = {
+  const tool: BuildTool & { startShape?: DrawShape; startMode?: DrawMode; startBend?: boolean } = {
     kind: 'draw',
     label: 'Draw',
     cursor: 'crosshair',
-    bar: h('div', { class: 'tool-controls' }, shapeSeg.el, diaField.el, widthField.el, depthField.el, lengthField.el, angleField.el, modeSeg.el, heightField.el, radiusField.el, undoBtn, finishBtn),
+    bar: h('div', { class: 'tool-controls' }, shapeSeg.el, lineSeg.el, diaField.el, widthField.el, depthField.el, lengthField.el, angleField.el, ...bends.controls, thickField.el, sheetField.el, lineIsSel, modeSeg.el, heightField.el, radiusField.el, bendBtn, undoBtn, finishBtn),
     hint() {
       const s = shape.get();
       const m = mode.get();
+      if (s === 'sheet') {
+        const what = `${fmt(thickness.get())} mm sheet, ${fmt(sheetWidth.get())} mm wide`;
+        if (bending()) return `${bends.hint()} Enter makes it.`;
+        if (!pts.length) return `${app.workPlane ? `Click on the grid on ${app.workPlane.label}` : 'Click on the ground or on a flat face'} where the edge of the sheet starts (${what}). Esc stops.`;
+        return pts.length < 2 ? 'Click where the first side ends, or type its length and press Enter. Shift keeps to 15° steps, Alt turns off the grid.'
+          : `Click the next corner: it gets a round bend, ${fmt(bendRadius.get())} mm inside. Or press B to bend the line itself. Enter or a double-click makes it.`;
+      }
       const then = m === 'slice' ? 'cut out of the parts it crosses, as separate pieces'
         : m === 'cut' ? `cut ${fmt(height.get())} mm into the part`
         : m === 'spin' ? 'spun about its left-most edge into a round part'
@@ -538,6 +686,7 @@ export function createDrawTool(app: App): BuildTool {
         : `Click the next corner or type a length, or click the first point to close (Enter or double-click also close it). It will be ${then}.`;
     },
     move(e, hit) {
+      if (bending()) { at = null; bends.move(e); return; }
       if (!plane) {
         candidate = planeFor(hit);
         const q = onPlane(candidate, e);
@@ -551,7 +700,11 @@ export function createDrawTool(app: App): BuildTool {
       }
       draw();
     },
+    down: (e) => bending() && bends.down(e),
+    drag: (e) => bends.drag(e),
+    up(e, moved) { bends.up(e, moved); syncBar(); },
     click(e, hit) {
+      if (bending()) { bends.click(e); syncBar(); return; }
       if (!plane) {
         plane = planeFor(hit);
         const q = onPlane(plane, e);
@@ -583,38 +736,47 @@ export function createDrawTool(app: App): BuildTool {
       if (closing) { finish(); return; }
       const last = pts[pts.length - 1];
       if (last && last.distanceTo(p) < 1e-6) {
-        if (pts.length >= (mode.get() === 'slice' ? 2 : 3)) finish();
+        if (pts.length >= (mode.get() === 'slice' || shape.get() === 'sheet' ? 2 : 3)) finish();
         return;
       }
       pts.push(p);
+      fillRadii();
+      if (bends.active) at = null;
       clearTyped();
       syncBar();
       draw();
       app.setStatus(tool.hint());
     },
     dblclick() {
-      if (multi() && pts.length >= (mode.get() === 'slice' ? 2 : 3)) finish();
+      if (multi() && !bending() && pts.length >= (mode.get() === 'slice' || shape.get() === 'sheet' ? 2 : 3)) finish();
     },
     leave() {
+      if (bending()) { bends.leave(); return; }
       // the drawing stays, held where the pointer last was, while a size is typed in the bar
       if (plane) at = constrain(aim);
       else { at = null; candidate = null; }
       draw();
     },
     back() {
+      if (bending()) { if (bends.back()) syncBar(); else setBending(false); return true; }
       if (!pts.length) return false;
-      if (multi()) pts.pop(); else pts = [];
+      if (multi()) { pts.pop(); radii.length = Math.max(0, pts.length - 2); } else pts = [];
       if (!pts.length) plane = null;
       syncBar();
       draw();
       app.setStatus(tool.hint());
       return true;
     },
+    /** The Bend command, while a line is being drawn: bends that line. */
+    bend() { setBending(!bends.active); },
     key(e) {
+      if (bending() && bends.key(e)) { syncBar(); return true; }
+      if (e.key.toLowerCase() === 'b' && !e.ctrlKey && !e.metaKey && (shape.get() === 'sheet' || (shape.get() === 'outline' && pts.length >= 2))) { setBending(!bends.active); return true; }
+      if (bending() && /^[0-9.]$/.test(e.key)) return true;
       // typing a number goes to the size box for what is being drawn
       if (/^[0-9.]$/.test(e.key)) {
         const s = shape.get();
-        const f = s === 'circle' ? diaField : s === 'rect' ? widthField : s === 'outline' && pts.length ? lengthField : null;
+        const f = s === 'circle' ? diaField : s === 'rect' ? widthField : straight() && pts.length ? lengthField : null;
         if (f) {
           f.input.focus();
           f.input.value = e.key;
@@ -629,8 +791,12 @@ export function createDrawTool(app: App): BuildTool {
     refresh() {
       // Line (L), Rectangle (R) and Circle (C) start the tool with that shape
       if (tool.startShape) {
-        if (tool.startShape !== shape.get()) { shape.set(tool.startShape); reset(); shapeSeg.update(); }
+        if (tool.startShape !== shape.get()) setShape(tool.startShape);
         tool.startShape = undefined;
+      }
+      if (tool.startBend !== undefined) {
+        if (tool.startBend !== bends.active) setBending(tool.startBend);
+        tool.startBend = undefined;
       }
       if (tool.startMode) {
         if (tool.startMode !== mode.get()) { mode.set(tool.startMode); modeSeg.update(); }
@@ -638,7 +804,7 @@ export function createDrawTool(app: App): BuildTool {
       }
       syncBar();
     },
-    stop() { reset(); at = null; candidate = null; },
+    stop() { bends.setActive(false); reset(); at = null; candidate = null; },
   };
   syncBar();
   return tool;

@@ -6,6 +6,7 @@ import { getNode, localMatrix, patternInstances, placeOf, worldMatrix } from './
 import { THREAD_DEPTH, coilPath, threadMesh } from './helix';
 import { CHAINS } from './chain';
 import { holeGeometry } from './holes';
+import { cornerRadii, sheetOf } from './bends';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
 import { sculptSolid } from './sculpt';
@@ -492,6 +493,11 @@ export function buildPart(node: PartNode): Manifold {
         return pipeSolid(p);
       case 'profile_sweep':
         return profileSweepSolid(p);
+      case 'sheet': {
+        const s = sheetOf(p);
+        if (s.problem) throw new Error(s.problem);
+        return keep(new CS([s.outline as MVec2[]], 'NonZero')).extrude(p.width!, 0, 0, [1, 1], true);
+      }
       case 'loft':
         return loftSolid(p, keep);
       case 'sculpt':
@@ -713,7 +719,8 @@ function roundBar(path: Vec3[], r: number, sides: number, domed: boolean, mitre:
 
 /** The centre line of a pipe or sweep, and the tightest radius it turns on. */
 export function routeOf(p: ShapeParams, size: number): { path: Vec3[]; tightest: number } {
-  return centreLine(p.path!, p.corners ?? 'smooth', p.bend_radius ?? size * 1.5, size);
+  const each = p.bend_radius ?? size * 1.5;
+  return centreLine(p.path!, p.corners ?? 'smooth', p.bend_radii?.length ? cornerRadii(p.path!.length, each, p.bend_radii) : each, size);
 }
 
 /**

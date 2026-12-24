@@ -29,7 +29,8 @@ export type ShapeType =
   | 'profile_sweep'
   | 'sculpt'
   | 'thread'
-  | 'spring';
+  | 'spring'
+  | 'sheet';
 
 /**
  * Shapes that can be added directly. A sweep (a cable) is made by Route, along the path it
@@ -37,7 +38,7 @@ export type ShapeType =
  */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
-  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep', 'sculpt',
+  'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep', 'sculpt', 'sheet',
 ];
 
 /** A pipe's ends: open, sealed flat, or domed. */
@@ -46,6 +47,10 @@ export const PIPE_ENDS: PipeEnds[] = ['open', 'closed', 'round'];
 /** How a route turns at its points: a smooth curve through them, straight runs with bends, or sharp mitred corners. */
 export type PathCorners = 'smooth' | 'bend' | 'sharp';
 export const PATH_CORNERS: PathCorners[] = ['smooth', 'bend', 'sharp'];
+
+/** Which side of its drawn line a bent sheet's thickness is on, going along the line. */
+export type SheetSide = 'left' | 'middle' | 'right';
+export const SHEET_SIDES: SheetSide[] = ['left', 'middle', 'right'];
 
 /** One cross-section of a loft: an outline in the part's XY plane, at height z. */
 export interface LoftProfile {
@@ -179,8 +184,14 @@ export interface ShapeParams {
   ends?: PipeEnds;
   /** Pipe and sweep: how the route turns at its points. */
   corners?: PathCorners;
-  /** Pipe and sweep with bend corners: radius of each bend, on the centre line. */
+  /** Pipe and sweep with bend corners: radius of each bend, on the centre line. Bent sheet: radius on the inside of each bend. */
   bend_radius?: number;
+  /** Where the bends are not all the same: the radius of each, one for every point between the ends. */
+  bend_radii?: number[];
+  /** Bent sheet: the line it follows seen from its edge, in the part's XY plane, with a bend at every point between the ends. */
+  line?: Vec2[];
+  /** Bent sheet: which side of the line its thickness is on. */
+  side?: SheetSide;
   /** Loft: the cross-sections it passes through, from the bottom up. */
   profiles?: LoftProfile[];
   /** Loft: a smooth surface through the sections (else straight between them). Revolve: a smooth curve through the profile's points. */

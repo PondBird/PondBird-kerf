@@ -34,6 +34,7 @@ const AXIS_PARAM: Partial<Record<ShapeType, Partial<Record<Axis, keyof ShapePara
   hole: { 2: 'depth' },
   gear: { 2: 'thickness' },
   extrude: { 2: 'height' },
+  sheet: { 2: 'width' },
 };
 
 const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {

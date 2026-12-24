@@ -69,6 +69,7 @@ const GROUPS: Array<{ title: string; items: Item[] }> = [
       { shape: 'revolve', name: 'Smooth turned', about: 'A profile spun round with a smooth curve through its points: vases, knobs, bottles.', icon: 'revolve',
         params: { points: [[0, 0], [16, 0], [18, 8], [11, 24], [13, 36], [8, 44], [0, 44]], angle: 360, smooth: true } },
       { shape: 'pipe', name: 'Pipe', about: 'A round pipe or rod along a route, with its wall, ends and corners. The Pipe tool draws these by clicking (P).', icon: 'pipe' },
+      { shape: 'sheet', name: 'Bent sheet', about: 'Sheet metal with round bends: an L bracket to start from. Draw makes these from a line, and Bend changes the radius and angle of each bend (B).', icon: 'sheet' },
       { shape: 'loft', name: 'Loft', about: 'A solid that blends from one cross-section to the next up its height: a square base to a round top, a bottle, a duct.', icon: 'loft' },
       { shape: 'profile_sweep', name: 'Sweep', about: 'Any outline carried along a route: a rail, a frame, a gasket, a handle.', icon: 'profile_sweep' },
       { shape: 'sculpt', name: 'Sculpt', about: 'Balls, limbs and puffed outlines melted into one smooth body: animals, characters, grips. The assistant makes these from a description or a picture.', icon: 'sculpt' },

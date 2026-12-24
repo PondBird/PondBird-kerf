@@ -8,6 +8,7 @@
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type { Doc, Joint, JointLink, JointSpec, ModelProgram, PartSpec, SavedOutline, SculptItem, SeenFrom, ShapeParams, ShapeType, Vec2, Vec3 } from './types';
 import { SHAPE_TYPES } from './types';
+import { faceSide } from './bends';
 import { DEFAULT_MATERIAL, isMaterialId, materialNamed, MATERIALS } from './materials';
 import { SHAPE_KEYS, SHAPE_LABEL, addPart, combine, composeMatrix, createPattern, cutInto, decompose, deleteNodes, duplicate, getNode, localMatrix, normalizeParams, uniqueName } from './doc';
 import { buildPart, kernel, offsetOutline, type GeometryEngine } from './kernel';
@@ -177,12 +178,12 @@ export function resolvePart(raw: PartSpec, vars: Record<string, number>, outline
 
 const COMMON = ['ref', 'name', 'shape', 'at', 'position', 'turn', 'rotation', 'color', 'material', 'mirror', 'mirror_at', 'add', 'cut', 'keep', 'round', 'bevel', 'as_one', 'weighs', 'repeated', 'params', 'plane', 'axis', 'spin', 'span', 'from', 'to'];
 const EXTRA: Record<string, string[]> = {
-  revolve: ['profile', 'to_axis', 'sides'], loft: ['sections'], sweep: ['section', 'holes', 'corners', 'bend_radius'], sculpt: [], box: ['size'], wedge: ['size'], pyramid: ['size'],
+  revolve: ['profile', 'to_axis', 'sides'], loft: ['sections'], sweep: ['section', 'holes', 'corners', 'bend_radius'], sheet: ['points'], sculpt: [], box: ['size'], wedge: ['size'], pyramid: ['size'],
   cylinder: ['radius'], sphere: ['radius'], polygon: ['radius'], ellipsoid: ['size'],
 };
 /** The setting that holds how long a shape is along its own Z. */
 const LONG: Partial<Record<string, keyof ShapeParams>> = {
-  cylinder: 'height', tube: 'height', cone: 'height', slot: 'height', polygon: 'height', star: 'height', extrude: 'height', text: 'height', hole: 'depth', gear: 'thickness', box: 'height', wedge: 'height', pyramid: 'height',
+  cylinder: 'height', tube: 'height', cone: 'height', slot: 'height', polygon: 'height', star: 'height', extrude: 'height', text: 'height', hole: 'depth', gear: 'thickness', sheet: 'width', box: 'height', wedge: 'height', pyramid: 'height',
 };
 const D2R = Math.PI / 180;
 const rot = (x: number, y: number, z: number) => composeMatrix([0, 0, 0], [x, y, z]);
@@ -223,6 +224,7 @@ function baseOf(c: Concrete): { shape: ShapeType; params: ShapeParams; place: Ma
   const given = { ...(c.params ?? {}), ...c } as Concrete;
   delete given.params;
   if (shape === 'profile_sweep') shape = 'sweep';
+  if (shape === 'bent_sheet') shape = 'sheet';
   if (shape === 'gear' && given.bore !== undefined) { given.bore_diameter ??= given.bore; delete given.bore; }
   if (shape === 'ellipsoid' ? false : !SHAPE_TYPES.includes(shape as ShapeType) && shape !== 'sweep') {
     throw new Error(`unknown shape "${shape}". Use ${SHAPE_TYPES.filter((t) => t !== 'profile_sweep').join(', ')}, sweep, ellipsoid, inlay, surface_pattern, or a group with parts`);
@@ -272,6 +274,17 @@ function baseOf(c: Concrete): { shape: ShapeType; params: ShapeParams; place: Ma
       p.bend_radius ??= 1.5 * (p.diameter ?? 1);
     }
     p.corners ??= 'smooth';
+  }
+  if (shape === 'sheet') {
+    // its line is the outside of its first bend unless it says otherwise, so the line's own sizes are the part's
+    const line = (given.line ?? given.points) as Vec2[] | undefined;
+    if (!Array.isArray(line) || line.length < 2 || !line.every((q) => Array.isArray(q) && q.length === 2)) throw new Error('sheet needs a line of at least 2 [x, y] points: the bent metal seen from its edge');
+    p.line = line;
+    const where = String(given.side ?? 'outside');
+    if (!['outside', 'inside', 'middle', 'left', 'right'].includes(where)) throw new Error('side says where the line is on the metal: outside, middle or inside');
+    p.side = where === 'left' || where === 'right' ? where : faceSide(line, where as 'outside');
+    p.thickness ??= 3;
+    p.bend_radius ??= p.thickness;
   }
   if (shape === 'sculpt') p.items = (given.items as SculptItem[]) ?? [];
   if (shape === 'extrude') p.holes ??= [];
@@ -737,8 +750,8 @@ function eased(b: { shape: ShapeType; params: ShapeParams }, m: Maker, label: st
   if (tryIt(b.params)) return;
   const d = b.params.diameter ?? 0;
   const ways: ShapeParams[] = [
-    { ...b.params, corners: 'bend', bend_radius: Math.max(0.55 * d, 0.5) },
-    { ...b.params, corners: 'sharp' },
+    { ...b.params, corners: 'bend', bend_radius: Math.max(0.55 * d, 0.5), bend_radii: undefined },
+    { ...b.params, corners: 'sharp', bend_radii: undefined },
   ];
   const got = ways.find(tryIt);
   if (!got) return;

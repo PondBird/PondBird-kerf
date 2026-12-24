@@ -13,6 +13,7 @@ import { descendants, getNode, localMatrix, patternInstances, worldMatrix } from
 import { getMaterial } from './materials';
 import { holeGeometry } from './holes';
 import { isCable, isFabricated } from './stock';
+import { sheetOf } from './bends';
 import { findResize, MIN_SIZE } from './pushpull';
 import type { AxisDir, Doc, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from './types';
 
@@ -36,7 +37,7 @@ export const PRINT_VOLUME = 256;
 
 export type Severity = 'error' | 'warning' | 'info';
 export type DfmRule =
-  | 'thin-wall' | 'thick-wall' | 'deep-hole' | 'small-hole' | 'sharp-corner' | 'unreachable' | 'setups' | 'tube-stock'
+  | 'thin-wall' | 'thick-wall' | 'deep-hole' | 'small-hole' | 'sharp-corner' | 'unreachable' | 'setups' | 'tube-stock' | 'sheet-stock' | 'tight-bend' | 'short-side'
   | 'overhang' | 'too-big' | 'undercut' | 'no-draft';
 
 export interface DfmFix {
@@ -202,7 +203,7 @@ export function checkBody(doc: Doc, engine: GeometryEngine, id: string, opts: { 
   if (opts.timing) { opts.timing.sample = performance.now() - t0; opts.timing.tris = bvh.count; opts.timing.samples = S.count; }
   const ctx: Ctx = { doc, engine, id, bvh, S, process, up, material: n.material, issues: report.issues, places: placements(doc, id), report };
 
-  const steps: [string, (c: Ctx) => void][] = process === 'fab' ? [['tube', tubeStock]] : [['walls', walls], ['holes', holes]];
+  const steps: [string, (c: Ctx) => void][] = process === 'fab' ? [['tube', tubeStock], ['sheet', sheetStock]] : [['walls', walls], ['holes', holes]];
   // a pipe on its own is bent from tube or rod, not cut from a block
   if (process === 'cnc') steps.push(['corners', corners], n.kind === 'part' && n.shape === 'pipe' ? ['tube', tubeStock] : ['reach', reach]);
   else if (process === 'print') steps.push(['overhangs', overhangs], ['size', printSize]);
@@ -642,12 +643,59 @@ function tubeStock(c: Ctx) {
   const d = p.diameter ?? 10, w = p.wall ?? 0;
   const stock = w > 0 && w * 2 < d ? `Ø${fmt(d, 1)} × ${fmt(w, 1)} mm wall tube` : `Ø${fmt(d, 1)} mm rod`;
   const turns = (p.path?.length ?? 2) > 2;
-  const bend = p.corners === 'bend' ? `bend it to ${fmt(p.bend_radius ?? d * 1.5, 0)} mm radius at each corner` : p.corners === 'sharp' ? 'cut the straight lengths at the corner angles and weld them' : 'bend it along the curve';
+  const radii = [...new Set(p.bend_radii?.length ? p.bend_radii : [p.bend_radius ?? d * 1.5])].map((r) => fmt(r, 0));
+  const bend = p.corners === 'bend' ? (radii.length > 1 ? `bend its corners to ${radii.join(', ')} mm radius in turn` : `bend it to ${radii[0]} mm radius at each corner`) : p.corners === 'sharp' ? 'cut the straight lengths at the corner angles and weld them' : 'bend it along the curve';
   c.issues.push({
     id: 'tube-stock', rule: 'tube-stock', severity: 'info',
     title: `Made from ${stock}`,
     detail: `Buy ${stock}${turns ? ` and ${bend}` : ', cut to length'}. A bend radius of at least ${fmt(d * 1.5, 0)} mm (1.5 × the diameter) keeps tube from kinking; tighter needs a mandrel bender.`,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Bent sheet: cut flat, then bent
+// ---------------------------------------------------------------------------
+
+/** The tightest inside radius each metal is usually bent to, in thicknesses; tighter tends to crack on the outside. */
+const BEND_MIN: Record<string, number> = {
+  steel_1018: 1, steel_4140: 2, stainless_304: 1, stainless_316: 1, copper_c110: 0.5, brass_c360: 2, aluminum_6061: 3, aluminum_7075: 4, titanium_ti64: 4,
+};
+
+function sheetStock(c: Ctx) {
+  const all = [c.id, ...descendants(c.doc, c.id)].map((id) => c.doc.nodes[id]).filter((n) => n.kind === 'part' && n.shape === 'sheet');
+  for (const n of all) {
+    if (n.kind !== 'part') continue;
+    const s = sheetOf(n.params), t = n.params.thickness ?? 1, w = n.params.width ?? 10;
+    if (!s.bends.length) continue;
+    const key = all.length > 1 ? `-${n.id}` : '', metal = getMaterial(n.material).name;
+    const angles = [...new Set(s.bends.map((b) => fmt(b.angle, 1)))], radii = [...new Set(s.bends.map((b) => fmt(b.radius, 1)))];
+    c.issues.push({
+      id: `sheet-stock${key}`, rule: 'sheet-stock', severity: 'info',
+      title: `Bent from ${fmt(t, 1)} mm sheet, ${fmt(s.flat, 1)} × ${fmt(w, 1)} mm flat`,
+      detail: `Cut a flat piece ${fmt(s.flat, 1)} × ${fmt(w, 1)} mm, then bend it ${s.bends.length === 1 ? 'once' : `${s.bends.length} times`}: ${angles.join('°, ')}° with ${radii.join(', ')} mm inside radius. The flat length is measured where the metal neither stretches nor shrinks, ${fmt(s.bends[0].neutral, 2)} mm from the inside of the bend.`,
+    });
+    const least = (BEND_MIN[n.material] ?? 1) * t;
+    const tight = s.bends.filter((b) => b.radius < least - 1e-6);
+    if (tight.length) {
+      const r = Math.ceil(least * 2) / 2, room = s.bends.every((b) => b.most >= r) && !sheetOf({ ...n.params, bend_radius: r, bend_radii: [] }).problem;
+      c.issues.push({
+        id: `tight-bend${key}`, rule: 'tight-bend', severity: 'warning',
+        title: `${tight.length === 1 ? 'A bend' : `${tight.length} bends`} tight enough to crack`,
+        detail: `${metal} ${fmt(t, 1)} mm thick is usually bent to an inside radius of at least ${fmt(least, 1)} mm (${fmt(least / t, 1)} × its thickness); the ${tight.length === 1 ? 'bend here is' : 'tightest here is'} ${fmt(Math.min(...tight.map((b) => b.radius)), 1)} mm. ${/aluminum/.test(n.material) ? 'Mild steel bends to 1 × its thickness.' : 'Use a larger radius or thinner sheet.'}`,
+        ...(room ? { fix: { label: `Bend to ${fmt(r, 1)} mm radius`, change: `${n.name}: inside radius of every bend ${radii.join(', ')} → ${fmt(r, 1)} mm`, part: { id: n.id, params: { bend_radius: r, bend_radii: undefined } } } } : {}),
+      });
+    }
+    // the machine holds each side across the gap of its lower tool
+    const short = s.sides.map((L, i) => ({ L, i, need: 3 * t + Math.max(...s.bends.filter((b) => b.corner === i || b.corner === i + 1).map((b) => b.radius)) })).filter((x) => x.L < x.need - 1e-6);
+    if (short.length) {
+      const x = short[0];
+      c.issues.push({
+        id: `short-side${key}`, rule: 'short-side', severity: 'warning',
+        title: `A side too short to hold while it is bent`,
+        detail: `Side ${x.i + 1} is ${fmt(x.L, 1)} mm long. A bending machine needs about ${fmt(x.need, 1)} mm (3 × the thickness plus the inside radius) to hold on to. Make it longer, or bend it longer and trim it afterwards.`,
+      });
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

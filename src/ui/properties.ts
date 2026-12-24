@@ -13,6 +13,7 @@ import { componentOptions, getComponent } from '../core/components';
 import { describeHardware, suggestionsFor } from '../core/mount';
 import { CABLES, GAP, cableType, pathLength, routeIsStale } from '../core/route';
 import { centreLine, pathLength as routeLength } from '../core/curves';
+import { cornerRadii, sheetOf, shorterEnd, turnAt, withAngle, withRun, withSide } from '../core/bends';
 import type { LoftProfile, SculptItem } from '../core/types';
 import { h, svgIcon } from './dom';
 import { ICONS } from './icons';
@@ -27,6 +28,7 @@ const PARAM_LABEL: Partial<Record<keyof ShapeParams, string>> = {
   sides: 'Sides', text: 'Text', letter_height: 'Letter height', section: 'Section',
   chamfer: 'Bevel edges', wall: 'Hollow: wall', open_top: 'Open top',
   ends: 'Ends', corners: 'Corners', bend_radius: 'Bend radius', path: 'Route', profiles: 'Sections', smooth: 'Smooth',
+  line: 'Line (x, y), seen from the edge', side: 'Line is',
   items: 'Forms', blend: 'Melt together by', detail: 'Detail (0: automatic)',
 };
 
@@ -43,6 +45,7 @@ const SHAPE_PARAM_LABEL: Partial<Record<string, Partial<Record<keyof ShapeParams
   pipe: { wall: 'Wall (0 = solid rod)' },
   revolve: { smooth: 'Smooth curve through the points', sides: 'Flat sides (0 = round)', sides_turn: 'Turn the flats' },
   loft: { smooth: 'Smooth between sections' },
+  sheet: { thickness: 'Thickness', width: 'Width (along the bends)', bend_radius: 'Inside radius' },
 };
 
 const UNIT: Partial<Record<keyof ShapeParams, string>> = { teeth: '', sides: '', sides_turn: '°', pressure_angle: '°', angle: '°', module: 'mm' };
@@ -222,11 +225,27 @@ export function createProperties(app: App) {
         out.push(selectField(key, label, String(v), [{ value: 'smooth', label: 'Smooth curve' }, { value: 'bend', label: 'Bends' }, { value: 'sharp', label: 'Sharp (mitred)' }], set));
         continue;
       }
-      if (key === 'bend_radius' && n.params.corners !== 'bend') continue;
+      if (key === 'bend_radii') continue;
+      if (key === 'bend_radius' && n.shape !== 'sheet' && n.params.corners !== 'bend') continue;
+      // bends of different sizes each have their own field, below
+      if (key === 'bend_radius' && n.params.bend_radii?.length) continue;
+      if (key === 'side') {
+        // outside and inside go by its first bend
+        const at = (n.params.line ?? []).map(([x, y]) => [x, y, 0] as Vec3);
+        const first = at.findIndex((_, i) => i > 0 && i + 1 < at.length && turnAt(at, i).angle >= 0.5);
+        const left = first < 0 || turnAt(at, first).axis![2] > 0;
+        out.push(selectField(key, label, String(v), [{ value: left ? 'left' : 'right', label: 'The outside' }, { value: 'middle', label: 'The middle' }, { value: left ? 'right' : 'left', label: 'The inside' }], set));
+        continue;
+      }
+      if (key === 'line') {
+        out.push(outlineField(key, label, (v as Vec2[]) ?? [], set));
+        continue;
+      }
       if (key === 'path') {
         out.push(routeField(key, label, (v as Vec3[]) ?? [], set));
         const size = n.shape === 'pipe' ? n.params.diameter ?? 10 : 10;
-        const line = centreLine(n.params.path ?? [], n.params.corners ?? 'smooth', n.params.bend_radius ?? 15, size);
+        const all = n.params.bend_radius ?? 15;
+        const line = centreLine(n.params.path ?? [], n.params.corners ?? 'smooth', n.params.bend_radii?.length ? cornerRadii(n.params.path?.length ?? 0, all, n.params.bend_radii) : all, size);
         const tight = Number.isFinite(line.tightest) ? `, tightest bend ${fmt(line.tightest, 1)} mm radius` : '';
         out.push(h('p', { class: 'muted small' }, `Route ${fmt(routeLength(line.path), 1)} mm long${tight}.`));
         continue;
@@ -274,6 +293,54 @@ export function createProperties(app: App) {
         out.push(numberField(key, label, v, unit, set, { integer: key === 'teeth' || key === 'sides', lengths: unit === 'mm' }));
       }
     }
+    return out;
+  }
+
+  /** The sides and bends of a bent sheet, or of a pipe with bends: each length, radius and angle on its own. */
+  function bendsSection(n: PartNode): HTMLElement | null {
+    if (n.route || (n.shape !== 'sheet' && n.shape !== 'pipe')) return null;
+    const sheet = n.shape === 'sheet', p = n.params;
+    const out = h('div', { class: 'comp-section bends-section' }, h('h3', {}, 'Bends'));
+    const button = h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', title: 'Bend it in the view: click the line where it should bend, or drag a bend (B)', onclick: () => { if (app.tool?.kind !== 'bend') app.startTool('bend'); } }, svgIcon(ICONS.sheet, 14), 'Bend in the view'));
+    const pts = sheet ? (p.line ?? []).map(([x, y]) => [x, y, 0] as Vec3) : p.path ?? [];
+    if (!sheet && (p.corners !== 'bend' || pts.length < 2)) {
+      out.append(h('p', { class: 'muted small' }, pts.length > 2 ? 'Its corners are a smooth curve or mitred. Bending it gives it straight runs with a round bend at each corner.' : 'Bend it anywhere along its length.'), button);
+      return out;
+    }
+    const s = sheet ? sheetOf(p) : null;
+    const radii = cornerRadii(pts.length, p.bend_radius ?? 0, p.bend_radii);
+    const round = (x: number) => Math.round(x * 1e4) / 1e4 + 0;
+    const put = (label: string, next: Vec3[] | null, r = radii) => edit(n.id, label, {
+      params: { ...(next ? (sheet ? { line: next.map(([x, y]) => [round(x), round(y)] as Vec2) } : { path: next.map((q) => q.map(round) as Vec3) }) : {}), bend_radii: r },
+    });
+    const grid = h('div', { class: 'grid2' });
+    const many = pts.length <= 14;
+    for (let j = 0; many && j + 1 < pts.length; j++) {
+      const long = s ? s.sides[j] : routeLength([pts[j], pts[j + 1]]);
+      const side = numberField(`side.${j}`, `Side ${j + 1}`, Math.round(long * 100) / 100, 'mm', (v) => {
+        if (!(v > 0)) return;
+        put(`Change side ${j + 1}`, s ? withSide(p.line!, s, j, v).map(([x, y]) => [x, y, 0] as Vec3) : withRun(pts, j, v));
+      });
+      side.title = sheet ? 'Measured to the outside of its bends' : 'Between its corners, along the centre line';
+      grid.append(side);
+      const i = j + 1;
+      if (i + 1 >= pts.length) break;
+      grid.append(numberField(`angle.${i}`, `Bend ${i} angle`, Math.round(turnAt(pts, i).angle * 100) / 100, '°', (v) => {
+        if (Math.abs(v) > 170) return;
+        put(`Change bend ${i}`, withAngle(pts, i, v, [0, 0, 1], shorterEnd(pts, i)));
+      }, { lengths: false }));
+      if (pts.length > 3) {
+        grid.append(numberField(`radius.${i}`, `Bend ${i} radius`, radii[i - 1], 'mm', (v) => put(`Change bend ${i}`, null, radii.map((r, k) => (k === i - 1 ? v : r)))), h('span', {}));
+      }
+    }
+    out.append(grid);
+    if (s) {
+      const inside = [...new Set(s.bends.map((b) => fmt(b.neutral, 2)))];
+      out.append(h('p', { class: 'muted small' }, s.bends.length
+        ? `Cut ${fmt(s.flat, 1)} × ${fmt(p.width ?? 0, 1)} mm flat, then bend. Sides are measured to the outside; the neutral axis is ${inside.join(' or ')} mm from the inside of the bend.`
+        : 'It has no bends yet: bend it in the view.'));
+    }
+    out.append(button);
     return out;
   }
 
@@ -568,6 +635,8 @@ export function createProperties(app: App) {
     body.append(h('div', { class: 'field wide' }, h('label', { for: nameId }, 'Name'), name));
 
     if (n.kind === 'part' && !n.route && !n.clip) body.append(h('div', { class: 'grid2' }, partFields(n)));
+    const bent = n.kind === 'part' && !n.clip ? bendsSection(n) : null;
+    if (bent) body.append(bent);
     const routed = routeSection(n);
     if (routed) body.append(routed);
     if (n.kind === 'combine' && !n.component && !n.hardware) {

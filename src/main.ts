@@ -172,7 +172,7 @@ async function start() {
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
   // the settings of the building tool in use (round edges, drill, draw, connect)
-  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', pipe: 'pipe', connect: 'connect', combine: 'union', mirror: 'mirror' } as const;
+  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', pipe: 'pipe', connect: 'connect', combine: 'union', mirror: 'mirror', bend: 'sheet' } as const;
   let shownLabel = '';
   const toolHost = h('div', { class: 'tool-bar-slot' });
   const toolTitle = h('strong', {});

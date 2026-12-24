@@ -6,6 +6,7 @@ import { SHAPE_TYPES, isGroup } from '../core/types';
 import {
   addPart, combine as combineNodes, createPattern, deleteNodes, duplicate, getNode, normalizeParams, ungroup, updateNode, worldTransform, SHAPE_KEYS,
 } from '../core/doc';
+import { sheetOf } from '../core/bends';
 import { cleanOutline, pathLength } from '../core/curves';
 import { drawQuad } from './sheet';
 import { drawComparison, drawInspect, drawParts, drawTrace, plainPixels } from './picture';
@@ -55,7 +56,7 @@ export type { ToolContext, ToolOutcome } from './toolkit';
 // ---------------------------------------------------------------------------
 
 const ParamsSchema = z.strictObject({
-  width: num('box, wedge, pyramid: size along X; slot: width (also the end radius × 2); section: outline width').optional(),
+  width: num('sheet: size along Z, along its bends; box, wedge, pyramid: size along X; slot: width (also the end radius × 2); section: outline width').optional(),
   depth: num('box, wedge, pyramid: size along Y; hole: length of the hole along its axis').optional(),
   height: num('box, cylinder, tube, cone, slot, extrude, wedge, pyramid, polygon, star: size along Z; text: how far the letters stand up; section: outline height').optional(),
   corner_radius: num('box: radius of the 4 vertical edges (plate corners); extrude, polygon: rounds every corner of the outline; section: inside corner radius. 0 for sharp').optional(),
@@ -73,7 +74,7 @@ const ParamsSchema = z.strictObject({
   head: z.enum(['none', 'counterbore', 'countersink']).describe('hole: recess at the +Z end').optional(),
   module: num('gear: module in mm (pitch diameter = module × teeth)').optional(),
   teeth: z.number().int().describe('gear: number of teeth').optional(),
-  thickness: num('gear: face width along Z; section: wall thickness').optional(),
+  thickness: num('gear: face width along Z; section: wall thickness; sheet: how thick the metal is').optional(),
   pressure_angle: num('gear: pressure angle in degrees, usually 20').optional(),
   bore_diameter: num('gear: centre bore, 0 for none').optional(),
   points: z.array(vec2).describe('extrude: [x, y] outline in the part\'s XY plane. revolve: [radius, z] outline, radius ≥ 0. profile_sweep: the [x, y] section seen looking along the route where it starts (x to the right, y up)').optional(),
@@ -82,7 +83,10 @@ const ParamsSchema = z.strictObject({
   smooth: z.boolean().describe('revolve: a smooth curve through the profile points (straight where it meets the axis). loft: a smooth surface through the sections, else straight between them').optional(),
   path: z.array(vec3('')).describe('pipe, profile_sweep: the route as [x, y, z] points relative to the part\'s position (start at [0, 0, 0])').optional(),
   corners: z.enum(['smooth', 'bend', 'sharp']).describe('pipe, profile_sweep: a smooth curve through the route points, straight runs joined by bends of bend_radius, or sharp mitred corners').optional(),
-  bend_radius: num('pipe, profile_sweep with corners "bend": radius of each bend on the centre line').optional(),
+  bend_radius: num('pipe, profile_sweep with corners "bend": radius of each bend on the centre line; sheet: inside radius of each bend').optional(),
+  bend_radii: z.array(z.number().min(0)).describe('sheet, and pipe or profile_sweep with corners "bend": a radius for each point between the ends, in order, when they differ').optional(),
+  line: z.array(vec2).describe('sheet: the metal seen from its edge, as an open line of [x, y] points in the part\'s XY plane with a bend at each point between the ends').optional(),
+  side: z.enum(['left', 'middle', 'right']).describe('sheet: which side of the line its thickness is on, going along it from its start: left makes the line the outside of a bend to the left').optional(),
   ends: z.enum(['open', 'closed', 'round']).describe('pipe: open ends, ends sealed by a disc as thick as the wall, or domed ends').optional(),
   profiles: z.array(z.object({ z: z.number(), points: z.array(vec2) })).describe('loft: sections from the bottom up, each an [x, y] outline at height z in the part\'s frame').optional(),
   sides: z.number().int().describe('polygon: number of sides (6 for a hexagon); star: number of points').optional(),
@@ -435,6 +439,7 @@ export const schemas = {
     holes: z.array(z.array(vec2)).describe('[x, y] outlines inside the section to leave open (a hollow rail)').optional(),
     corners: z.enum(['smooth', 'bend', 'sharp']).describe('smooth (default): a smooth curve through the route points; bend: straight runs with bends of bend_radius; sharp: mitred corners').optional(),
     bend_radius: num('With corners "bend": the radius of each bend on the centre line. Default 1.5 × the section size').optional(),
+    bend_radii: z.array(z.number().min(0)).describe('With corners "bend": a radius for each point between the ends, in order, when they differ').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
     color: ColorField,
@@ -446,6 +451,7 @@ export const schemas = {
     ends: z.enum(['open', 'closed', 'round']).describe('open (default), closed (sealed by a disc as thick as the wall) or round (domed)').optional(),
     corners: z.enum(['smooth', 'bend', 'sharp']).describe('smooth (default): a smooth curve through every point (a spline); bend: straight runs joined by bends of bend_radius (bent tube, plumbing); sharp: mitred corners (welded frame)').optional(),
     bend_radius: num('With corners "bend": the radius of each bend on the centre line, at least diameter / 2. Default 1.5 × diameter').optional(),
+    bend_radii: z.array(z.number().min(0)).describe('With corners "bend": a radius for each point between the ends, in order, when they differ').optional(),
     name: z.string().optional(),
     material: MaterialEnum.optional(),
     color: ColorField,
@@ -561,6 +567,10 @@ export function describeNode(doc: Doc, engine: GeometryEngine, id: string, withB
     const params: Record<string, unknown> = {};
     for (const k of SHAPE_KEYS[n.shape]) if (n.params[k] !== undefined) params[k] = compact ? brief(k, n.params[k]) : n.params[k];
     out.params = params;
+    if (n.shape === 'sheet' && !compact) {
+      const s = sheetOf(n.params);
+      Object.assign(out, { sides_mm: s.sides.map((x) => r(x, 2)), bend_angles: s.bends.map((b) => r(b.angle, 1)), flat_length_mm: r(s.flat, 1) });
+    }
   } else if (n.kind === 'combine') {
     out.combine = n.op;
     out.target = n.children[0];
@@ -2364,7 +2374,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const points = profileOutline(input.section as ProfileSpec);
         const size = 2 * Math.max(...points.map(([x, y]) => Math.hypot(x, y)));
         const params = normalizeParams('profile_sweep', {
-          points, holes: input.holes ?? [], path, corners: input.corners ?? 'smooth', bend_radius: input.bend_radius ?? Math.max(1, 1.5 * size),
+          points, holes: input.holes ?? [], path, corners: input.corners ?? (input.bend_radii ? 'bend' : 'smooth'), bend_radius: input.bend_radius ?? Math.max(1, 1.5 * size), bend_radii: input.bend_radii,
         });
         checkBuilds('profile_sweep', params);
         const id = store.apply(`Add ${input.name ?? 'sweep'}`, (d) => addPart(d, {
@@ -2380,7 +2390,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const d0 = input.diameter as number;
         const solid = !((input.wall ?? 0) > 0);
         const params = normalizeParams('pipe', {
-          path, diameter: d0, wall: input.wall ?? 0, ends: input.ends ?? 'open', corners: input.corners ?? 'smooth', bend_radius: input.bend_radius ?? 1.5 * d0,
+          path, diameter: d0, wall: input.wall ?? 0, ends: input.ends ?? 'open', corners: input.corners ?? (input.bend_radii ? 'bend' : 'smooth'), bend_radius: input.bend_radius ?? 1.5 * d0, bend_radii: input.bend_radii,
         });
         checkBuilds('pipe', params);
         const id = store.apply(`Add ${input.name ?? (solid ? 'rod' : 'pipe')}`, (d) => addPart(d, {

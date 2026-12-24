@@ -9,7 +9,7 @@ import type { PickTool } from '../viewport/viewport';
 import { storage } from '../storage';
 import { h } from '../ui/dom';
 
-export type ToolKind = 'edges' | 'drill' | 'draw' | 'pipe' | 'connect' | 'combine' | 'mirror';
+export type ToolKind = 'edges' | 'drill' | 'draw' | 'pipe' | 'connect' | 'combine' | 'mirror' | 'bend';
 
 export interface BuildTool extends PickTool {
   readonly kind: ToolKind;
@@ -22,6 +22,8 @@ export interface BuildTool extends PickTool {
   back?(): boolean;
   /** Keys while the tool is on. True when the key was used. */
   key?(e: KeyboardEvent): boolean;
+  /** The Bend command while this tool is drawing a line: bends that line. */
+  bend?(): void;
   /** The design or selection changed. */
   refresh?(): void;
   /** Clears what the tool draws in the view. */

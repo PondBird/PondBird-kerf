@@ -7,6 +7,7 @@ import type { Doc, DocNode } from './types';
 import { descendants } from './doc';
 import { getMaterial } from './materials';
 import { pathLength } from './curves';
+import { sheetOf } from './bends';
 
 export interface StockPiece { kind: 'tube' | 'bar' | 'section' | 'plate' | 'block'; /** Longest side, mm. */ long: number; /** Diameter or thickness, mm. */ thick: number; bends: number }
 export interface Fabricated { pieces: StockPiece[]; holes: number }
@@ -48,6 +49,10 @@ export function stockOf(doc: Doc, id: string): Fabricated | null {
       const t = p.height ?? 10, flat = n.shape === 'slot' ? [[0, 0], [p.length ?? 10, p.width ?? 10]] : p.points ?? [];
       const across = [0, 1].map((k) => Math.max(...flat.map((q) => q[k])) - Math.min(...flat.map((q) => q[k])));
       return t <= 12 && Math.max(...across) > 2 * t ? one('plate', Math.max(...across), t) : null;
+    }
+    case 'sheet': {
+      const s = sheetOf(p);
+      return one('plate', Math.max(s.flat, p.width ?? 0), p.thickness ?? 1, s.bends.length);
     }
     default: return null;
   }
