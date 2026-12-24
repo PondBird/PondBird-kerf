@@ -15,7 +15,7 @@ import { holeGeometry } from './holes';
 import { isCable, isFabricated } from './stock';
 import { sheetOf } from './bends';
 import { findResize, MIN_SIZE } from './pushpull';
-import type { AxisDir, Doc, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from './types';
+import type { AxisDir, Doc, DocNode, MakeSetting, PartNode, Process, ShapeParams, Vec2, Vec3 } from './types';
 
 export const PROCESSES: Process[] = ['print', 'cnc', 'fab', 'mould', 'none'];
 export const PROCESS_LABEL: Record<Process, string> = {
@@ -99,6 +99,15 @@ export function defaultProcess(n: DocNode): Process {
   return 'cnc';
 }
 
+/**
+ * The setting for a body with another way up. Rubber nobody has said how to make stays that way:
+ * turning its mould is not asking for a metal one, and a few pieces are cast by hand (see cost.ts).
+ */
+export function turnedMake(doc: Doc, id: string, up: AxisDir): MakeSetting {
+  const { process } = makeOf(doc, id);
+  return process === 'mould' && !getNode(doc, id).make?.process ? { up } : { process, up };
+}
+
 export function makeOf(doc: Doc, id: string): { process: Process; up: AxisDir } {
   const n = getNode(doc, id);
   const own = n.make?.process ?? defaultProcess(n);
@@ -115,8 +124,7 @@ export function applyDfmFix(doc: Doc, fix: DfmFix): void {
     if (fix.part.position) n.position = fix.part.position;
   }
   if (fix.make) {
-    const n = getNode(doc, fix.make.body);
-    n.make = { process: makeOf(doc, fix.make.body).process, up: fix.make.up };
+    getNode(doc, fix.make.body).make = turnedMake(doc, fix.make.body, fix.make.up);
   }
 }
 

@@ -289,7 +289,8 @@ export type AxisDir = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
 export type Process = 'print' | 'cnc' | 'fab' | 'mould' | 'none';
 
 export interface MakeSetting {
-  process: Process;
+  /** Unset: chosen from the material, with only `up` set by hand. */
+  process?: Process;
   /**
    * Printing: which of the body's own directions points up on the printer (the opposite face is on the bed).
    * Moulding: the direction the mould opens along. Default +z.

@@ -1,7 +1,7 @@
 import type { App } from '../app';
 import type { AxisDir, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from '../core/types';
 import { SHAPE_KEYS, SHAPE_LABEL, getNode, topLevelOf, updateNode, worldTransform } from '../core/doc';
-import { AXIS_DIRS, FACE_NAME, OPPOSITE, PROCESSES, PROCESS_LABEL, makeOf, type DfmReport } from '../core/dfm';
+import { AXIS_DIRS, FACE_NAME, OPPOSITE, PROCESSES, PROCESS_LABEL, defaultProcess, makeOf, turnedMake, type DfmReport } from '../core/dfm';
 import { MATERIALS, getMaterial } from '../core/materials';
 import { CUSTOM_HOLE, HOLE_SIZES } from '../core/holes';
 import { SECTION_KINDS } from '../core/types';
@@ -518,18 +518,22 @@ export function createProperties(app: App) {
     const bodyId = topLevelOf(doc, n.id);
     const b = doc.nodes[bodyId];
     if (!b || b.component || b.hardware || b.route || b.clip || (b.kind === 'part' && b.shape === 'hole')) return null;
-    const { process, up } = makeOf(doc, bodyId);
+    const { process, up } = makeOf(doc, bodyId), either = defaultProcess(b) === 'mould';
     const out = h('div', { class: 'comp-section make-section' },
       h('h3', {}, bodyId === n.id ? 'Manufacturing' : `Manufacturing: ${b.name}`));
     const grid = h('div', { class: 'make-fields' },
-      selectField('make', 'Made by', process, PROCESSES.map((p) => ({ value: p, label: PROCESS_LABEL[p] })),
-        (v) => app.setMake(bodyId, { process: v as Process, ...(b.make?.up ? { up: b.make.up } : {}) })));
+      // rubber is cast by hand or moulded, whichever costs less for the batch, unless one is asked for
+      selectField('make', 'Made by', either && !b.make?.process ? 'either' : process, [...(either ? [{ value: 'either', label: 'Cast or moulded, by batch size' }] : []), ...PROCESSES.map((p) => ({ value: p as string, label: PROCESS_LABEL[p] }))],
+        (v) => {
+          const turned = b.make?.up ? { up: b.make.up } : {};
+          app.setMake(bodyId, v !== 'either' ? { process: v as Process, ...turned } : b.make?.up ? turned : undefined);
+        }));
     if (process === 'print') {
       grid.append(selectField('bed', 'Face on the bed', OPPOSITE[up], AXIS_DIRS.map((d) => ({ value: d, label: capital(FACE_NAME[d]) })),
         (v) => app.setMake(bodyId, { process, up: OPPOSITE[v as AxisDir] })));
     } else if (process === 'mould') {
       grid.append(selectField('pull', 'Mould opens along', up[1], ['z', 'x', 'y'].map((a) => ({ value: a, label: a.toUpperCase() })),
-        (v) => app.setMake(bodyId, { process, up: `+${v}` as AxisDir })));
+        (v) => app.setMake(bodyId, turnedMake(doc, bodyId, `+${v}` as AxisDir))));
     }
     out.append(grid);
     if (process === 'none') {

@@ -616,8 +616,9 @@ export class App {
       .map((i) => ({ body: r.body, issue: i.id, severity: i.severity as 'error' | 'warning' })));
   }
 
-  setMake(id: string, make: MakeSetting) {
-    this.tryApply('Change how it is made', (d) => { getNode(d, id).make = make; });
+  /** Sets how a body is made; with nothing given, its material decides. */
+  setMake(id: string, make?: MakeSetting) {
+    this.tryApply('Change how it is made', (d) => { if (make) getNode(d, id).make = make; else delete getNode(d, id).make; });
   }
 
   fixDfm(body: string, issueId: string) {

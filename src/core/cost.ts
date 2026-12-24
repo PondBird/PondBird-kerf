@@ -8,6 +8,8 @@
  *
  * - Made parts: material (stock for machining, filament for printing, pellets
  *   for moulding) plus machine time and, per batch, setups or the mould tool.
+ *   Parts of the same shape share them. Rubber is cast by hand in printed
+ *   moulds until there are enough pieces to pay for a metal one.
  * - Bought parts: typical one-off prices from distributors, cheaper in bulk.
  * - Carbon: cradle to gate, in kg CO2e: the material's embodied carbon,
  *   electricity to make the part, and a typical figure for each bought part.
@@ -20,9 +22,10 @@ import type { DfmReport } from './dfm';
 import { makeOf } from './dfm';
 import { isCable, sayStock, stockOf } from './stock';
 import { getMaterial } from './materials';
+import { compareShapes, shapePrint, type ShapePrint } from './alike';
 import { massProperties } from './analysis';
 import { CHAINS } from './chain';
-import { getComponent } from './components';
+import { getComponent, knownKg } from './components';
 import { cableType, pathLength } from './route';
 
 /** Batch sizes the estimate can be made for. */
@@ -69,6 +72,11 @@ export const RATES = {
   mouldKwhPerKg: 1.5,
   /** Embodied carbon of a small aluminium mould tool, kg CO2e. */
   mouldToolCo2: 150,
+  /** Rubber cast by hand: minutes to mix, pour, open and trim each piece, at the workshop's rate. */
+  castMinutes: 15,
+  /** A printed mould: its wall all round the piece, mm, and how many pieces it lasts for. */
+  castWall: 5,
+  castLife: 25,
 } as const;
 
 /**
@@ -76,8 +84,11 @@ export const RATES = {
  * printing plastics), pellet price for moulding ($/kg), embodied carbon
  * (kg CO2e/kg, cradle to gate, typical values from the ICE database and
  * producers' declarations) and roughing removal rate on a small mill (cm³/min).
+ * Rubbers also have the price of the two-part liquid that is cast by hand
+ * ($/kg, between what a gallon and a pint kit work out at).
  */
-const MATERIAL_DATA: Record<string, { kg: number; pellet?: number; co2: number; mrr: number }> = {
+interface MaterialData { kg: number; pellet?: number; pour?: number; co2: number; mrr: number }
+const MATERIAL_DATA: Record<string, MaterialData> = {
   aluminum_6061: { kg: 9, co2: 12, mrr: 40 },
   aluminum_7075: { kg: 16, co2: 13, mrr: 35 },
   steel_1018: { kg: 2.5, co2: 1.9, mrr: 12 },
@@ -94,8 +105,8 @@ const MATERIAL_DATA: Record<string, { kg: number; pellet?: number; co2: number; 
   acetal_pom: { kg: 40, pellet: 3.5, co2: 3.8, mrr: 60 },
   polycarbonate: { kg: 30, pellet: 4, co2: 7.6, mrr: 50 },
   tpu: { kg: 35, pellet: 6, co2: 4.5, mrr: 30 },
-  rubber: { kg: 6, pellet: 3, co2: 3.2, mrr: 30 },
-  silicone: { kg: 15, pellet: 8, co2: 4, mrr: 30 },
+  rubber: { kg: 6, pellet: 3, pour: 30, co2: 3.2, mrr: 30 },
+  silicone: { kg: 15, pellet: 8, pour: 40, co2: 4, mrr: 30 },
   eva_foam: { kg: 8, co2: 2.5, mrr: 200 },
   oak: { kg: 5, co2: 0.9, mrr: 80 },
   // cut from sheet and ground to shape
@@ -294,11 +305,32 @@ function cablePrice(id: string): { perM: number; fitting: number; co2PerKg: numb
   return { perM: id === 'hose-6' ? 15 : 12, fitting: id === 'hose-6' ? 10 : 8, co2PerKg: 4, search: `${c.name.replace(/"/g, ' inch')}` };
 }
 
+/** "a" or "an" before a price as it is read out: an $8,260 mould, an $18 one. */
+const aOr = (v: number) => (/^(8|11(,|$)|18(,|$))/.test(money(v).slice(1).replace(/\..*/, '')) ? 'an' : 'a');
 const money = (v: number) => (v >= 100 ? `$${Math.round(v).toLocaleString('en')}` : `$${v.toFixed(2)}`);
 
 interface Made { unit: number; setup: number; co2Material: number; co2Making: number; mass: number; lead: number; how: string; detail: string; waste?: number }
 
-function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: string, q: number, dfm: DfmReport | null): Made {
+/** Rubber mixed from two liquids and poured by hand into 3D printed moulds: how `all` pieces are made when they are few. */
+function castCost(mass: number, area: number, all: number, md: MaterialData, name: string): Made & { /** Share of a mould that each piece uses up. */ perCast: number } {
+  const moulds = Math.ceil(all / RATES.castLife), pla = MATERIAL_DATA.pla;
+  const shell = area * (RATES.castWall / 10) * getMaterial('pla').density * RATES.printFill, hours = 0.2 + shell / RATES.printRate;
+  const mould = shell * 1.1 / 1000 * pla.kg + hours * RATES.print, poured = mass * 1.1 / 1000, pour = md.pour ?? md.kg;
+  return {
+    unit: poured * pour + RATES.castMinutes / 60 * RATES.fab, setup: mould * moulds, mass, perCast: mould / RATES.castLife,
+    co2Material: poured * md.co2, co2Making: (shell * 1.1 / 1000 * pla.co2 + hours * RATES.printKw * GRID_CO2) * moulds / all,
+    // the moulds are printed first, then each gives a piece a day
+    lead: Math.ceil(hours * moulds / 20) + Math.ceil(all / moulds),
+    how: `Cast by hand in ${moulds > 1 ? `${moulds} printed moulds` : 'a printed mould'}, ${name}`,
+    detail: `${moulds > 1 ? `${money(mould * moulds)} of printed moulds` : `${aOr(mould)} ${money(mould)} printed mould`}, ${fmt1(poured * 1000)} g of two-part rubber at $${pour}/kg, about ${RATES.castMinutes} min by hand at $${RATES.fab}/h`,
+  };
+}
+
+/**
+ * What one piece takes in a batch of `q` assemblies that hold `count` of it each. A mould that
+ * nobody asked for (not `chosen`) gives way to casting by hand while that costs less.
+ */
+function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: string, q: number, dfm: DfmReport | null, count: number, chosen: boolean): Made {
   const mp = massProperties(doc, id, solid);
   const mat = getMaterial(n.material);
   const md = materialData(n.material);
@@ -377,13 +409,22 @@ function madeCost(n: DocNode, process: Process, solid: Manifold, doc: Doc, id: s
     const cycle = 12 + 1.5 * wall * wall;
     const pellet = md.pellet ?? md.kg;
     const material = mass * 1.05 / 1000 * pellet;
-    const lead = LEAD.mouldTool + Math.ceil(q * cycle / 3600 / 8);
+    const all = q * count, unit = material + cycle / 3600 * RATES.mould;
+    if (!chosen && md.pour) {
+      const cast = castCost(mass, area, all, md, mat.name);
+      if (cast.unit + cast.setup / all < unit + tool / all) {
+        // how many it takes to pay for the metal mould, to two figures
+        const even = Number((tool / (cast.unit + cast.perCast - unit)).toPrecision(2));
+        return { ...cast, detail: `${cast.detail}. Injection moulding, with ${aOr(tool)} ${money(tool)} mould, costs less from about ${even.toLocaleString('en')} pieces` };
+      }
+    }
+    const lead = LEAD.mouldTool + Math.ceil(all * cycle / 3600 / 8);
     return {
-      unit: material + cycle / 3600 * RATES.mould, setup: tool, mass,
+      unit, setup: tool, mass,
       co2Material: mass * 1.05 / 1000 * md.co2,
-      co2Making: mass / 1000 * RATES.mouldKwhPerKg * GRID_CO2 + RATES.mouldToolCo2 / q, lead,
+      co2Making: mass / 1000 * RATES.mouldKwhPerKg * GRID_CO2 + RATES.mouldToolCo2 / all, lead,
       how: `Injection moulded in ${mat.name}`,
-      detail: `a ${money(tool)} single-cavity aluminium mould, ${fmt1(mass)} g of pellets at $${pellet}/kg, ${Math.round(cycle)} s a shot at $${RATES.mould}/h`,
+      detail: `${aOr(tool)} ${money(tool)} single-cavity aluminium mould, ${fmt1(mass)} g of pellets at $${pellet}/kg, ${Math.round(cycle)} s a shot at $${RATES.mould}/h`,
     };
   }
   return {
@@ -397,10 +438,26 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const fmt1 = (v: number) => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
 const hoursText = (h: number) => (h < 1 ? `${Math.max(5, Math.round(h * 60 / 5) * 5)} min` : `${h < 10 ? h.toFixed(1) : Math.round(h)} h`);
 
-/** Pieces of one body, each made by itself: the same programme and fixture for all of them. */
-function eachCost(pieces: Manifold[], cost: (s: Manifold) => Made): Made {
-  const all = pieces.slice(0, 12).map(cost), scale = pieces.length / all.length, sum = (f: (m: Made) => number) => all.reduce((s, m) => s + f(m), 0) * scale;
-  return { ...all[0], unit: sum((m) => m.unit), co2Material: sum((m) => m.co2Material), co2Making: sum((m) => m.co2Making), mass: sum((m) => m.mass), lead: Math.max(...all.map((m) => m.lead)), detail: `${pieces.length} pieces, each: ${all[0].detail}` };
+/** A part to be made, and every body or piece of a body that is that same part: they share a mould or a setup. */
+interface MadePart {
+  id: string; n: DocNode; process: Process;
+  /** The person set how it is made, rather than its material. */
+  chosen: boolean;
+  solid: Manifold;
+  /** The solid is all of the body, not one piece of it. */
+  whole: boolean;
+  print: ShapePrint | null; volume: number; area: number; kg: number | null;
+  ids: string[]; names: string[]; count: number;
+  /** The mirror image of a part listed before it. */
+  mirrored: boolean;
+  line: CostLine;
+}
+
+/** What to call parts that are the same: "Wheel" for Wheel, Wheel 2 and Wheel 3, or all their names. */
+function sharedName(names: string[]): string {
+  if (names.length === 1) return names[0];
+  const stems = [...new Set(names.map((s) => s.replace(/( \d+)+$/, '')))];
+  return stems.length <= 3 ? stems.join(' / ') : `${stems[0]} and others like it`;
 }
 
 /**
@@ -415,6 +472,7 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
   const brk = priceBreak(q);
   const lines: CostLine[] = [];
   const wasteful: string[] = [];
+  const parts: MadePart[] = [], pieces: Manifold[] = [];
   const bought = new Map<string, CostLine>();
   const buy = (key: string, id: string, b: Bought, count: number, how = 'Bought') => {
     const cur = bought.get(key);
@@ -513,19 +571,48 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
     const solid = opts.solids?.get(id) ?? engine.localSolid(doc, id);
     if (!solid) continue;
     const { process } = makeOf(doc, id);
-    const dfm = opts.dfm?.(id) ?? null;
-    // a mirrored or repeated part whose copies do not touch is made one at a time
-    const apart = process === 'cnc' && n.kind === 'pattern' ? solid.decompose() : [];
-    const m = apart.length > 1 ? eachCost(apart, (s) => madeCost(n, process, s, doc, id, q, null)) : madeCost(n, process, solid, doc, id, q, dfm && dfm.process === process ? dfm : null);
-    for (const s of apart) s.delete();
-    lines.push({
-      key: `made:${id}`, ids: [id], name: n.name, kind: 'made', how: m.how, qty: 1, unit: m.unit, setup: m.setup,
-      co2Material: m.co2Material, co2Making: m.co2Making, co2Bought: 0, mass: m.mass, lead: m.lead, detail: m.detail,
-    });
-    if ((m.waste ?? 0) > 0.7) {
-      wasteful.push(`${n.name}: ${Math.round(100 * m.waste!)} % of its block ends up as chips, and the carbon of that metal counts too. A thinner stock size, bent plate, an extrusion or a casting would use less.`);
+    // copies in one body that do not touch are pieces of their own, made one at a time
+    const apart = n.kind === 'pattern' && (process === 'cnc' || process === 'mould') ? solid.decompose() : [];
+    pieces.push(...apart);
+    for (const s of apart.length > 1 ? apart : [solid]) {
+      const it: MadePart = {
+        id, n, process, chosen: !!n.make?.process, solid: s, whole: s === solid, print: null, volume: s.volume(), area: s.surfaceArea(), kg: knownKg(doc, id),
+        ids: [id], names: [n.name], count: 1, mirrored: false, line: {} as CostLine,
+      };
+      const like = parts.find((p) => {
+        if (p.process !== it.process || p.n.material !== n.material || p.kg !== it.kg) return false;
+        if (Math.abs(p.volume - it.volume) > 1e-4 * it.volume || Math.abs(p.area - it.area) > 1e-4 * it.area) return false;
+        const same = compareShapes(p.print ??= shapePrint(p.solid), it.print ??= shapePrint(s));
+        if (same === 'mirrored') it.mirrored = true;
+        return same === 'same';
+      });
+      if (like) {
+        like.count++;
+        // a metal mould asked for one of them does for the rest
+        like.chosen ||= it.chosen;
+        if (!like.ids.includes(id)) { like.ids.push(id); like.names.push(n.name); }
+      } else {
+        // its place in the list is where the design has the first of them
+        parts.push(it);
+        lines.push(it.line);
+      }
     }
   }
+  const named = new Set<string>();
+  for (const [i, p] of parts.entries()) {
+    const dfm = p.whole ? opts.dfm?.(p.id) ?? null : null;
+    const m = madeCost(p.n, p.process, p.solid, doc, p.id, q, dfm && dfm.process === p.process ? dfm : null, p.count, p.chosen);
+    const shared = sharedName(p.names), name = p.mirrored && named.has(shared) ? `${shared}, mirrored` : shared;
+    named.add(shared);
+    Object.assign(p.line, {
+      key: `made:${p.id}${parts.findIndex((o) => o.id === p.id) < i ? `:${i}` : ''}`, ids: p.ids, name, kind: 'made', how: m.how, qty: p.count, unit: m.unit, setup: m.setup,
+      co2Material: m.co2Material, co2Making: m.co2Making, co2Bought: 0, mass: m.mass, lead: m.lead, detail: m.detail,
+    } satisfies CostLine);
+    if ((m.waste ?? 0) > 0.7) {
+      wasteful.push(`${name}: ${Math.round(100 * m.waste!)} % of its block ends up as chips, and the carbon of that metal counts too. A thinner stock size, bent plate, an extrusion or a casting would use less.`);
+    }
+  }
+  for (const s of pieces) s.delete();
 
   const setup = lines.reduce((s, l) => s + l.setup, 0);
   const perUnit = lines.reduce((s, l) => s + l.unit * l.qty, 0) + setup / q;
@@ -539,8 +626,9 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
   const slow = lines.reduce<CostLine | null>((a, l) => (!a || l.lead > a.lead ? l : a), null);
   const notes: string[] = [];
   for (const l of lines) {
-    if (l.kind === 'made' && l.setup > 0 && l.setup / q > l.unit) {
-      notes.push(`${l.name}: the one-off ${l.how.startsWith('Injection') ? 'mould' : 'setup'} (${money(l.setup)}) is most of its cost at ${q.toLocaleString('en')} ${q === 1 ? 'piece' : 'pieces'}.`);
+    if (l.kind === 'made' && l.setup > 0 && l.setup / q > l.unit * l.qty) {
+      const all = q * l.qty, what = l.how.startsWith('Injection') ? 'mould' : l.how.startsWith('Cast') ? 'printed mould' : 'setup';
+      notes.push(`${l.name}: the one-off ${what} (${money(l.setup)}) is most of its cost at ${all.toLocaleString('en')} ${all === 1 ? 'piece' : 'pieces'}.`);
     }
   }
   notes.push(...wasteful);
