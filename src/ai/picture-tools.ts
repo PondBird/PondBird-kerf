@@ -664,7 +664,7 @@ const shapeWords = (f: ShapeFit, mm: number) => (f.shape === 'circle' ? `a circl
 const eyeOf = (c: PhotoCamera) => ({ right: c.right, up: c.up, toward: c.toward, centre: c.centre, u: c.u, v: c.v, s: c.s, k: c.k, cx: c.cx, cy: c.cy });
 
 /** Outlines taken from a picture go with its camera when that is found better. */
-function keepOutlines(ctx: ToolContext, n: number, cam: PhotoCamera): void {
+export function keepOutlines(ctx: ToolContext, n: number, cam: PhotoCamera): void {
   const of = Object.entries(ctx.store.doc.outlines ?? {}).filter(([, o]) => o.seen?.picture === n);
   if (!of.length) return;
   ctx.store.apply('Line up outlines with their picture', (d) => { for (const [k, o] of of) d.outlines![k] = { ...o, seen: { ...o.seen!, ...eyeOf(cam) } }; });

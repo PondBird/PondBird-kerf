@@ -384,6 +384,7 @@ export const schemas = {
     region: z.array(z.number()).length(4).describe('Look only inside this part of the picture: [left, top, right, bottom] as fractions 0–1').optional(),
     background: z.enum(['auto', 'light', 'dark']).describe('As for trace_image (default auto)').optional(),
     show: z.boolean().describe('Also return the picture with the differences coloured and numbered over it, beside a render of the design (default true)').optional(),
+    differs_on_purpose: z.boolean().describe('true when the user asked for something the picture does not show, so that the design should differ from it. Otherwise Kerf puts an earlier version back at the end of your reply if that one matched the picture clearly better').optional(),
   }),
   fit_to_image: z.object({
     image: z.number().int().min(1).describe('Which picture in this conversation, counting from 1 (default: the latest)').optional(),
@@ -1459,7 +1460,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
     return info;
   };
   const held = heldBack(ctx, name, input);
-  if (held) return fail('Waiting for you to check the drawn sides', held);
+  if (held) return fail(ctx.sides?.now?.ready ? 'Waiting for you to check the drawn sides' : 'Not built yet: the drawn sides do not fit your picture', held);
   try {
     if (name === 'draw_sides') return await drawSides(ctx, input);
     if (name === 'build_model') return await buildModel(ctx, input);

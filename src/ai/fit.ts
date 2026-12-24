@@ -41,8 +41,14 @@ export function distanceTo(mark: Uint8Array, w: number, h: number, most: number)
   return d;
 }
 
+/** The picture's own lines, with the way the colour changes across each (its gradient). */
+export interface LineField { on: Uint8Array; gx: Float32Array; gy: Float32Array }
+
 /** The picture's own lines: thin ridges of colour change, the strong ones. */
-export function pictureLines(lab: Float32Array, w: number, h: number, within?: Uint8Array | null): Uint8Array {
+export const pictureLines = (lab: Float32Array, w: number, h: number, within?: Uint8Array | null): Uint8Array => lineField(lab, w, h, within).on;
+
+/** The same with directions. `most`: a change of colour this strong is always a line, however strong the others are. */
+export function lineField(lab: Float32Array, w: number, h: number, within?: Uint8Array | null, most = Infinity): LineField {
   const gx = new Float32Array(w * h), gy = new Float32Array(w * h), mag = new Float32Array(w * h);
   const at = (x: number, y: number, c: number) => lab[3 * (y * w + x) + c];
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
@@ -60,7 +66,7 @@ export function pictureLines(lab: Float32Array, w: number, h: number, within?: U
   const vals: number[] = [];
   for (let i = 0; i < mag.length; i++) if (mag[i] > 0.6 && (!within || within[i])) vals.push(mag[i]);
   vals.sort((a, b) => a - b);
-  const least = Math.max(1.6, vals.length ? 0.6 * vals[Math.floor(0.8 * (vals.length - 1))] : 2);
+  const least = Math.min(most, Math.max(1.6, vals.length ? 0.6 * vals[Math.floor(0.8 * (vals.length - 1))] : 2));
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x;
     if (mag[i] < least) continue;
@@ -68,7 +74,7 @@ export function pictureLines(lab: Float32Array, w: number, h: number, within?: U
     const step = ax > 2.4 * ay ? 1 : ay > 2.4 * ax ? w : gx[i] * gy[i] > 0 ? w + 1 : w - 1;
     if (mag[i] >= mag[i - step] && mag[i] > mag[i + step]) out[i] = 1;
   }
-  return out;
+  return { on: out, gx, gy };
 }
 
 /** The pixels of a shape that border something else. */

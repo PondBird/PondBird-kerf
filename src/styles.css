@@ -393,6 +393,9 @@ fieldset.vec .input-wrap::before { position: absolute; left: 8px; top: 50%; tran
 .tool-call.failed { background: var(--red-wash); color: #9b2121; }
 .tool-call .icon { flex: none; }
 .tool-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-call.whole { align-items: flex-start; color: var(--text); font-size: 13px; line-height: 1.45; padding: 8px; }
+.tool-call.whole .icon { margin-top: 3px; }
+.tool-call.whole .tool-text { white-space: normal; }
 .spinner { width: 13px; height: 13px; border: 2px solid var(--line-strong); border-top-color: var(--blue); border-radius: 50%; animation: spin 0.8s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .thumb-btn { padding: 0; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: none; width: 168px; align-self: flex-start; }

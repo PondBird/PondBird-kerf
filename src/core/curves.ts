@@ -343,8 +343,15 @@ export function smoothOpen2(pts: Vec2[], perSpan = 10): Vec2[] {
   return out.map(to2);
 }
 
+/** A closed outline without points given twice in a row, or the first one again at the end. */
+export function withoutRepeats(pts: Vec2[]): Vec2[] {
+  const out = pts.filter((p, i) => { const q = pts[(i + pts.length - 1) % pts.length]; return Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-6; });
+  return out.length >= 3 ? out : pts;
+}
+
 /** A smooth closed curve through 2D points (centripetal Catmull-Rom). */
-export function smoothClosed2(pts: Vec2[], perSpan = 10): Vec2[] {
+export function smoothClosed2(given: Vec2[], perSpan = 10): Vec2[] {
+  const pts = withoutRepeats(given);
   const P = pts.map(to3);
   const n = P.length;
   if (n < 3) return pts.map((p) => [p[0], p[1]] as Vec2);

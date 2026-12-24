@@ -164,7 +164,7 @@ describe('draw_sides', () => {
   it('still means the user\'s own picture when none is named, and uses the drawn outlines in a build', async () => {
     const { store, ctx, run } = photographed();
     await run('draw_sides', { sides: MUG, ask: false });
-    await run('build_model', { model: 'mug', parts: [...CUP.parts, { ref: 'handle', shape: 'extrusion', points: '@front_handle', holes: '@front_handle', plane: 'front', from: -5, depth: 10 }] });
+    await run('build_model', { model: 'mug', parts: [...CUP.parts, { ref: 'handle', shape: 'extrude', points: '@front_handle', plane: 'front', span: [-5, 5] }] });
     expect(Object.keys(store.doc.outlines ?? {})).toEqual(['front_handle']);
     const real = await run('compare_with_image', {});
     expect(real.d.picture).toBe(1);
@@ -181,11 +181,80 @@ describe('draw_sides', () => {
     expect((await run('draw_sides', { image: 2, sides: MUG })).text).toContain('is a side you drew');
   });
 
+  it('marks as measured only what lies on a line of the picture, whatever it is told', async () => {
+    const { ctx, run } = photographed();
+    // a badge that is not there, said to be measured
+    const { d } = await run('draw_sides', { sides: { ...MUG, front: [...MUG.front, { part: 'badge', rect: [-20, 30, 5, 60], seen: true }] } });
+    const front = ctx.sides!.now!.shapes.front!;
+    expect(front.map((s) => [s.part, s.seen])).toEqual([['handle', true], ['body', true], ['badge', false]]);
+    expect(front[2].checked![0].some(Boolean)).toBe(false);
+    expect(d.against_the_picture.not_where_the_picture_has_lines[0]).toContain('badge (front)');
+    // with no camera there is nothing to check against
+    const other = photographed();
+    delete other.pics[0].camera;
+    await other.run('draw_sides', { sides: MUG });
+    expect(other.ctx.sides!.now!.shapes.front!.some((s) => s.seen)).toBe(false);
+    expect(other.ctx.sides!.now!.ready).toBe(false);
+  });
+
+  it('moves the camera over a drawing that only lies in the wrong place', async () => {
+    const { pics, run } = photographed();
+    pics[0].camera = { ...cam, u: cam.u + 40, v: cam.v - 25 };
+    const { d } = await run('draw_sides', { sides: MUG });
+    expect(d.against_the_picture.overlap_before_percent).toBeLessThan(75);
+    expect(d.against_the_picture.camera_moved).toContain('too far to the right');
+    expect(d.against_the_picture.overlap_percent).toBeGreaterThan(95);
+  });
+
+  it('takes the end view from the end the picture shows', async () => {
+    const { ctx, run } = photographed();
+    // the camera sees the right end; the end view is given as the left one
+    const { d } = await run('draw_sides', { sides: { front: MUG.front, left: MUG.right, top: MUG.top } });
+    expect(Object.keys(ctx.sides!.now!.shapes).sort()).toEqual(['front', 'right', 'top']);
+    expect(d.seen_from).toContain('the right');
+    expect(d.not_drawn).toEqual([expect.stringMatching(/^back/)]);
+  });
+
+  it('gives up holding a drawing back after four tries', async () => {
+    const { ctx, run } = photographed(), tall = { front: [{ part: 'body', rect: [-40, 0, 40, 190] }], right: [{ part: 'body', rect: [-40, 0, 40, 190] }], top: MUG.top };
+    for (let i = 1; i <= 4; i++) {
+      const { o, d } = await run('draw_sides', { sides: tall });
+      expect(o.answers?.length).toBe(i < 4 ? undefined : 2);
+      expect(d.next).toContain(i < 4 ? `drawing ${i} of 4` : 'with a warning that it does not line up well');
+    }
+    expect(ctx.sides!.now!.overlap).toBeLessThan(85);
+  });
+
+  it('finds the openings of the drawing that a build left out', async () => {
+    const { run } = photographed();
+    await run('draw_sides', { sides: MUG, ask: false });
+    const handle = { ref: 'handle', shape: 'extrude', points: '@front_handle', plane: 'front', span: [-5, 5] };
+    const shut = await run('build_model', { model: 'mug', parts: [...CUP.parts, { ...handle, holes: [] }] });
+    expect(shut.d.openings_missing).toEqual([expect.stringMatching(/^handle, front: the opening at x 38 to 53, z 34 to 66/)]);
+    const open = await run('build_model', { model: 'mug', parts: [handle], remove: ['handle'] });
+    expect(open.d.openings_missing).toBeUndefined();
+  });
+
+  it('points out a plain box where the picture shows an octagon', async () => {
+    const { ctx, pics, run } = photographed();
+    const bar = (points: number[][]) => ({ front: [{ part: 'bar', rect: [-80, 30, 80, 70] }], right: [{ part: 'bar', points }], top: [{ part: 'bar', rect: [-80, -20, 80, 20] }] });
+    const eight = bar([[-8, 30], [8, 30], [20, 42], [20, 58], [8, 70], [-8, 70], [-20, 58], [-20, 42]]), view = { ...cam, ...axesFor(-25, 18) };
+    const v = drawModel(roughSolid(read(eight)).meshes, view, 600, 450), data = new Uint8ClampedArray(4 * 600 * 450);
+    for (let i = 0; i < 600 * 450; i++) { const c = v.id[i] < 0 ? 250 : 60 + 110 * Math.max(0, 0.4 * v.normal[3 * i] + 0.7 * v.normal[3 * i + 1]); data.set([c, c, c, 255], 4 * i); }
+    pics[0] = madePicture('bar.jpg', { data, width: 600, height: 450 }, { camera: view, exact: true });
+    const box = await run('draw_sides', { sides: bar([[-20, 30], [20, 30], [20, 70], [-20, 70]]) });
+    expect(box.d.too_plain[0]).toContain('bar is a plain box from every side, but the picture shows');
+    expect(ctx.sides!.now!.ready).toBe(false);
+    expect((await run('draw_sides', { sides: { left: eight.right } })).d.too_plain).toBeUndefined();
+    expect(ctx.sides!.now!.ready).toBe(true);
+  });
+
   it('can be said again in words for a later message', async () => {
     const { ctx, run } = photographed();
     await run('draw_sides', { sides: MUG });
     const text = saySides(ctx.sides!.now!);
-    expect(text).toContain('front (picture 2), as [x, z], far to near: handle (guessed, @front_handle): x 38 to 62, z 25 to 75');
+    expect(text).toContain('front (picture 2), as [x, z], far to near: handle (measured, @front_handle): x 38 to 62, z 25 to 75');
+    expect(text).toContain('handle (guessed, @right_handle)');
     expect(text).toContain('body (measured, @front_body): x -40 to 40, z 0 to 100');
     expect(saySides(ctx.sides!.now!, 120).length).toBeLessThanOrEqual(120);
   });

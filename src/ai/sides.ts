@@ -6,7 +6,7 @@
  * to the real picture, and turned into pictures with an exact camera, so the
  * picture commands can measure from them and compare with them.
  */
-import { smoothClosed2 } from '../core/curves';
+import { smoothClosed2, withoutRepeats } from '../core/curves';
 import { evalWith } from '../core/expr';
 import { kernel } from '../core/kernel';
 import type { SavedOutline, Vec2 } from '../core/types';
@@ -29,8 +29,12 @@ export interface SideShape {
   rings: Vec2[][];
   /** A line drawn on the part (a seam, a groove), which gives it no size. */
   seam: Vec2[] | null;
-  /** Taken from the picture, not guessed. */
+  /** The assistant says it took it from the picture. */
+  said: boolean;
+  /** Taken from the picture, not guessed: what the assistant says, until checkLines settles it. */
   seen: boolean;
+  /** For each ring (or the seam), whether the stretch from each point to the next lies on a line of the picture. */
+  checked?: boolean[][];
   color: string | null;
   /** The mirror image of the shape before it. */
   mirrored: boolean;
@@ -48,6 +52,16 @@ export interface DrawnSides {
   outlines: Record<string, SavedOutline>;
   /** The user has not answered yet: nothing is built until then. */
   waiting: boolean;
+  /** The drawing may be shown to the user: it lines up with the picture, or the tries to make it do so are used up. */
+  ready: boolean;
+  /** Drawings in a row that did not line up. */
+  tries: number;
+  /** How much of it overlaps the object in the picture, in percent; null when that could not be told. */
+  overlap: number | null;
+  /** What was still wrong with it, for the assistant. */
+  faults: string[];
+  /** Parts already pointed out as plain boxes where the picture shows more. */
+  told: string[];
   /** The sheet as the user sees it, when pictures can be drawn here. */
   sheet: string | null;
 }
@@ -118,7 +132,7 @@ export function readShapes(list: Raw[], side: Side, vars: Record<string, number>
         if (!o) throw new Error(`${where}: there is no saved outline "${s.points}"${Object.keys(saved).length ? ` (saved: ${Object.keys(saved).map((k) => `@${k}`).join(', ')})` : ''}`);
         return [o.points, ...o.holes];
       }
-      if (s.points) { const p = pts(s.points as unknown[], `${what}points`); return [s.smooth ? smoothClosed2(p, 8) : p]; }
+      if (s.points) { const p = pts(s.points as unknown[], `${what}points`); return [s.smooth ? smoothClosed2(p, 8) : withoutRepeats(p)]; }
       if (s.line && s.width !== undefined) { const w = num(s.width, `${what}width`); if (w > 0) return band(pts(s.line as unknown[], `${what}line`), w); }
       return [];
     };
@@ -130,7 +144,7 @@ export function readShapes(list: Raw[], side: Side, vars: Record<string, number>
       if (Math.abs(area(rings[0])) < 1e-6) throw new Error(`${where} has no area`);
       rings = [ccw(rings[0]), ...rings.slice(1), ...((raw.holes as Raw[] | undefined) ?? []).flatMap((s, k) => outline(s, `holes[${k}].`))];
     }
-    const one: SideShape = { part: String(raw.part), rings, seam, seen: raw.seen === true, color: typeof raw.color === 'string' && /^#[0-9a-f]{6}$/i.test(raw.color) ? raw.color.toLowerCase() : null, mirrored: false };
+    const one: SideShape = { part: String(raw.part), rings, seam, said: raw.seen === true, seen: raw.seen === true, color: typeof raw.color === 'string' && /^#[0-9a-f]{6}$/i.test(raw.color) ? raw.color.toLowerCase() : null, mirrored: false };
     if (!raw.mirror) return [one];
     const flip = (p: Vec2[]) => p.map(([a, b]) => [-a, b] as Vec2).reverse();
     return [one, { ...one, rings: one.rings.map(flip), seam: seam && flip(seam), mirrored: true }];
@@ -154,10 +168,14 @@ export function mergeShapes(old: SideShape[], now: SideShape[]): SideShape[] {
 type Span = { lo: number; hi: number; seen: boolean };
 const spanOf = (shapes: SideShape[], k: 0 | 1): Span | null => {
   let lo = Infinity, hi = -Infinity, atLo = false, atHi = false;
-  for (const s of shapes) for (const ring of s.rings) for (const q of ring) {
-    if (q[k] < lo - 1e-6) { lo = q[k]; atLo = s.seen; }
-    if (q[k] > hi + 1e-6) { hi = q[k]; atHi = s.seen; }
-  }
+  for (const s of shapes) s.rings.forEach((ring, n) => ring.forEach((q, i) => {
+    // an end is measured when the line that runs along it is, not one that only reaches it
+    const m = ring.length, c = s.checked?.[n], p = ring[(i + m - 1) % m], t = ring[(i + 1) % m];
+    const flat = (v: Vec2) => Math.abs(v[k] - q[k]) < Math.abs(v[1 - k] - q[1 - k]);
+    const seen = c ? (c[i] && flat(t)) || (c[(i + m - 1) % m] && flat(p)) : s.seen;
+    if (q[k] < lo - 1e-6) { lo = q[k]; atLo = seen; } else if (seen && q[k] < lo + 1e-6) atLo = true;
+    if (q[k] > hi + 1e-6) { hi = q[k]; atHi = seen; } else if (seen && q[k] > hi - 1e-6) atHi = true;
+  }));
   return hi > lo ? { lo, hi, seen: atLo && atHi } : null;
 };
 const both = (a: SideShape[] | undefined, b: SideShape[] | undefined) => (a?.some((s) => s.rings.length) ? a : b ?? []);
@@ -173,6 +191,39 @@ const MEASURED: Record<0 | 1 | 2, Array<{ from: 0 | 1 | 2; k: 0 | 1; word: strin
   2: [{ from: 1, k: 1, word: 'the front' }, { from: 0, k: 1, word: 'the side' }],
 };
 const r1 = (v: number) => { const x = Math.round(v * 10) / 10; return Object.is(x, -0) ? 0 : x; };
+
+/** How far a part (or the whole object) reaches along a world axis, as the sides that show it say. */
+export function spanAlong(all: SideShapes, axis: 0 | 1 | 2, part?: string): Span | null {
+  const a = along(all, part);
+  for (const { from, k } of MEASURED[axis]) { const s = spanOf(a[from], k); if (s) return s; }
+  return null;
+}
+
+/**
+ * From where to where a part reaches through a side at [a, b] on it, as the other
+ * sides show it there: at the top of an octagon only as far as its top face goes.
+ */
+export function reachAt(all: SideShapes, part: string, side: Side, [a, b]: Vec2): [number, number] | null {
+  const { through, across, up } = sideAxes(side), shown = along(all, part);
+  let out: [number, number] | null = null;
+  for (const [axis, v] of [[up, b], [across, a]] as Array<[0 | 1 | 2, number]>) {
+    // the direction that shows both this axis and the depth
+    const from = ([0, 1, 2] as const).find((k) => k !== axis && k !== through)!, l = shown[from], own = MEASURED[axis].find((q) => q.from === from)!.k, deep = (1 - own) as 0 | 1;
+    const span = spanOf(l, own);
+    if (!span) continue;
+    const at = v + 0.02 * ((span.lo + span.hi) / 2 - v);
+    let lo = Infinity, hi = -Infinity;
+    for (const s of l) for (const ring of s.rings) for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const p = ring[j], q = ring[i];
+      if ((p[own] > at) === (q[own] > at)) continue;
+      const d = p[deep] + ((at - p[own]) / (q[own] - p[own])) * (q[deep] - p[deep]);
+      lo = Math.min(lo, d); hi = Math.max(hi, d);
+    }
+    if (hi < lo) continue;
+    out = out ? [Math.max(out[0], lo), Math.min(out[1], hi)] : [lo, hi];
+  }
+  return out && out[1] >= out[0] ? out : null;
+}
 
 export const partsOf = (all: SideShapes): string[] => [...new Set(SIDES.flatMap((s) => all[s]?.map((q) => q.part) ?? []))];
 
@@ -308,7 +359,7 @@ export const rgbOf = (hex: string): [number, number, number] => [1, 3, 5].map((i
 const PLAIN: [number, number, number] = [205, 211, 220];
 
 /** A side as a clean picture (parts in their colours, dark lines, white behind) with the camera that sees it square on. */
-export function pictureOfSide(side: Side, shapes: SideShape[], longest = 1000): { px: Pixels; mask: Mask; camera: PhotoCamera } | null {
+export function pictureOfSide(side: Side, shapes: SideShape[], longest = 1000): { px: Pixels; mask: Mask; camera: PhotoCamera; at: Int16Array } | null {
   const b = sideBox(shapes);
   if (!b) return null;
   const mm = Math.max(b[2] - b[0], b[3] - b[1]) / longest, pad = 30 * mm;
@@ -331,7 +382,7 @@ export function pictureOfSide(side: Side, shapes: SideShape[], longest = 1000): 
     const p = l[k - 1], P = [u + (flipA * p[0]) / mm, v - (flipB * p[1]) / mm], Q = [u + (flipA * q[0]) / mm, v - (flipB * q[1]) / mm], n = Math.ceil(Math.hypot(Q[0] - P[0], Q[1] - P[1])) + 1;
     for (let t = 0; t <= n; t++) for (const [dx, dy] of [[0, 0], [1, 0], [0, 1]]) { const x = Math.floor(P[0] + ((Q[0] - P[0]) * t) / n) + dx, y = Math.floor(P[1] + ((Q[1] - P[1]) * t) / n) + dy; if (x >= 0 && y >= 0 && x < w && y < h) ink(y * w + x, [40, 48, 66]); }
   }));
-  return { px: { data, width: w, height: h }, mask: { data: mask, width: w, height: h }, camera: { ...axes, centre: [0, 0, 0], u, v, s: 1 / mm, k: 0, cx: w / 2, cy: h / 2, width: w, height: h } };
+  return { at, px: { data, width: w, height: h }, mask: { data: mask, width: w, height: h }, camera: { ...axes, centre: [0, 0, 0], u, v, s: 1 / mm, k: 0, cx: w / 2, cy: h / 2, width: w, height: h } };
 }
 
 // ---------------------------------------------------------------- for the assistant to read later
@@ -370,6 +421,7 @@ export function saySides(d: DrawnSides, most = 9000): string {
     });
     return [`${side}${d.pictures[side] ? ` (picture ${d.pictures[side]})` : ''}, as [${AXIS[across]}, ${AXIS[up]}], far to near: ${say.join('; ')}`];
   }).join('\n');
+  const state = d.waiting && !d.ready ? `Not right yet, and the user has not seen it: ${d.faults.join('; ')}.\n` : d.overlap !== null ? `${d.overlap}% of it overlaps the object in the picture${d.faults.length ? `; still wrong when the user saw it: ${d.faults.join('; ')}` : ''}.\n` : '';
   const full = lines(24);
-  return full.length <= most ? full : lines(0).slice(0, most);
+  return (state + (full.length <= most ? full : lines(0))).slice(0, most);
 }

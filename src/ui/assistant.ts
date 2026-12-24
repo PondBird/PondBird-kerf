@@ -37,6 +37,7 @@ const TOOL_LABEL: Record<string, string> = {
   trace_image: 'Tracing the picture',
   inspect_part: 'Looking closer at a part',
   draw_sides: 'Drawing the sides the picture does not show',
+  keep_better: 'Checking which version matches your picture better',
   compare_with_image: 'Comparing with the picture',
   refine_to_image: 'Tuning the sizes to the picture',
   fit_to_image: 'Tuning the depths to the picture',
@@ -274,7 +275,7 @@ export function createAssistant(app: App, openSettings: () => void) {
         onToolDone: (id, _name, outcome: ToolOutcome) => {
           const row = tools.get(id);
           if (!row) return;
-          row.className = `tool-call ${outcome.isError ? 'failed' : 'ok'}`;
+          row.className = `tool-call ${outcome.isError ? 'failed' : 'ok'}${outcome.whole ? ' whole' : ''}`;
           row.replaceChildren(svgIcon(outcome.isError ? ICONS.alert : ICONS.check, 14), h('span', { class: 'tool-text' }, outcome.summary));
           if (outcome.image) {
             const img = h('img', { src: outcome.image, alt: outcome.summary, class: 'thumb', onload: scroll });

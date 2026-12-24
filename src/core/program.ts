@@ -105,7 +105,7 @@ function evalValue(v: unknown, key: string, vars: Record<string, number>, res: R
     if (typeof (v as any).trace === 'string') {
       const rings = traceRings(res, o as any);
       if (key === 'outline') return { rings };
-      return key === 'holes' ? rings.slice(1) : key === 'points' || key === 'profile' ? rings[0] : [rings[0]];
+      return key === 'holes' ? rings.slice(1) : key === 'points' || key === 'profile' ? rings[0] : (o as { openings?: boolean }).openings ? rings : [rings[0]];
     }
     return o;
   }
@@ -983,6 +983,36 @@ export function changeProgram(old: ModelProgram | undefined, ch: ModelChange): {
   return { program, sent: seen, gone };
 }
 
+/** The saved outline a setting names, as "@name" or {"trace": "name"}. */
+const namedIn = (v: unknown): string | null =>
+  typeof v === 'string' ? (v.startsWith('@') ? v.slice(1) : null) : v && typeof v === 'object' && typeof (v as { trace?: unknown }).trace === 'string' ? (v as { trace: string }).trace : null;
+
+/**
+ * A part made from a saved outline has that outline's openings too, written into
+ * the part as `holes`, unless it says which holes it wants ("holes": [] for none).
+ * What cannot have openings is said, so none goes missing unseen.
+ */
+function withOpenings(p: PartSpec, sent: PartSpec | null, outlines: Record<string, SavedOutline>, label: string, warnings: string[]): PartSpec {
+  const out: PartSpec = { ...p }, holesOf = (v: unknown) => { const n = namedIn(v); return n ? outlines[n]?.holes.length ?? 0 : 0; };
+  if (p.shape === 'extrude' || p.shape === 'inlay' || p.shape === 'sweep') {
+    const from = p.shape === 'sweep' ? (p.section as { points?: unknown } | undefined)?.points : p.points;
+    // holes that came with the outline before go when the outline changes
+    const stale = !!sent && sent !== p && (p.shape === 'sweep' ? sent.section : sent.points) !== undefined && sent.holes === undefined && namedIn(p.holes) !== null;
+    if (p.holes === undefined || p.holes === null || stale) { if (holesOf(from)) out.holes = structuredClone(from); else delete out.holes; }
+  } else if (p.shape === 'loft') {
+    const n = Math.max(0, ...((p.sections as Array<{ points?: unknown; section?: { points?: unknown } }> | undefined) ?? []).map((s) => holesOf(s?.section?.points ?? s?.points)));
+    if (n) warnings.push(`${label}: its outline has ${n} opening${n === 1 ? '' : 's'}, and a loft is solid. Cut ${n === 1 ? 'it' : 'them'} out with "cut".`);
+  } else if (p.shape === 'revolve' && holesOf(p.profile)) warnings.push(`${label}: its outline has openings, and a revolve is made from the outside line only. Cut them out with "cut".`);
+  if (Array.isArray(p.items)) {
+    out.items = (p.items as Record<string, unknown>[]).map((it) => {
+      const named = ['rings', 'front', 'side', 'top'].filter((k) => holesOf(it?.[k]));
+      return named.length ? { ...it, ...Object.fromEntries(named.map((k) => [k, { ...(typeof it[k] === 'object' ? it[k] as object : {}), trace: namedIn(it[k]), openings: true }])) } : it;
+    });
+  }
+  for (const k of NESTED) if (p[k]) out[k] = (Array.isArray(p[k]) ? p[k] as PartSpec[] : [p[k] as PartSpec]).map((q, i) => (q && typeof q === 'object' ? withOpenings(q, null, outlines, `${label}, ${k} ${i + 1}`, warnings) : q));
+  return out;
+}
+
 /** How a body was left, to tell later whether the person changed it by hand. */
 function leftAs(doc: Doc, ids: string[]): string {
   let h = 5381;
@@ -1023,6 +1053,10 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
   if (!program.parts.length) throw new Error('the model has no parts: give parts');
   const vars = resolveVars(program.vars);
   const m: Maker = { engine, warnings: [], notes: [], bodies: (ref) => program.made[ref]?.ids };
+  for (const [i, p] of program.parts.entries()) {
+    const ref = p.ref as string;
+    if (sent.has(ref)) program.parts[i] = withOpenings(p, ch.parts?.find((q) => q.ref === ref) ?? null, doc.outlines ?? {}, ref, m.warnings);
+  }
   const errors: string[] = [];
   const made: ModelReport['made'] = [];
   const first = doc.order.findIndex((id) => Object.values(old?.made ?? {}).some((x) => x.ids.includes(id)));

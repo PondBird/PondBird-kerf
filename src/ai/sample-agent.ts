@@ -12,6 +12,8 @@ import { dataUrlBlob, pictureRef, type PictureRef } from './picture';
 import { PictureCheck, outcomeData } from './picture-check';
 import { firstLook } from './picture-tools';
 import { saySides } from './sides';
+import { drawnToFix, showAsItIs } from './sides-tool';
+import { Versions, putBack, type Kept } from './keep-better';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -149,6 +151,8 @@ export class SampleAssistant implements AssistantBackend {
   private facts: string[] = [];
   /** The picture check for the reply in progress. */
   private check: PictureCheck | null = null;
+  /** The versions of the design during the reply in progress, to keep the one that matches its picture best. */
+  private versions: Versions | null = null;
 
   /** The sides drawn of an object for the user to check. */
   private sides: NonNullable<ToolContext['sides']> = { now: null };
@@ -204,9 +208,9 @@ export class SampleAssistant implements AssistantBackend {
     }
     const look = ruled.length ? `[Kerf: ${ruled.length === 1 ? `the last image attached is picture ${firstNew}` : `the last ${ruled.length} images attached are pictures ${firstNew} to ${firstNew + ruled.length - 1}`} again, larger, with rulers that count its own pixels. Read corners off them for match_camera.]` : '';
     // the user answers the sheet of drawn sides: Claude remembers nothing, so the pictures, the sheet and the drawing go with it
-    const drawn = this.sides.now, answered = !!drawn?.waiting;
-    if (drawn) drawn.waiting = false;
-    const again = answered && !images.length && this.canShow ? [...this.latestImages.slice(0, Math.max(1, (limits?.images?.maxCount ?? 0) - 1)), ...(drawn!.sheet ? [dataUrlBlob(drawn!.sheet)] : [])] : [];
+    const drawn = this.sides.now, answered = !!drawn?.waiting && drawn.ready, unfinished = !!drawn?.waiting && !drawn.ready;
+    if (answered) drawn!.waiting = false;
+    const again = (answered || unfinished) && !images.length && this.canShow ? [...this.latestImages.slice(0, Math.max(1, (limits?.images?.maxCount ?? 0) - 1)), ...(drawn!.sheet ? [dataUrlBlob(drawn!.sheet)] : [])] : [];
     const recall = drawn ? `[Kerf: ${answered ? `the user answers the sheet of sides you drew for picture ${drawn.image}.` : `the sides you drew earlier for picture ${drawn.image}.`}${again.length ? ` Attached again: ${this.latestImages.length > 1 ? 'the user\'s pictures' : 'the user\'s picture'}${drawn.sheet ? ', then that sheet' : ''}.` : ''} ${this.pictures[drawn.image - 1]?.camera ? `Picture ${drawn.image} has its camera already. ` : ''}The drawing as it stands:\n${saySides(drawn, answered ? 9000 : 3000)}]` : '';
     const latest = `${note ? `${note}\n\n` : ''}${recall ? `${recall}\n\n` : ''}${look ? `${look}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
     const pictures = images.length ? { images: [...images.map((i) => i.blob), ...ruled] } : again.length ? { images: again } : {};
@@ -216,6 +220,9 @@ export class SampleAssistant implements AssistantBackend {
     // a reply built from a picture is compared with it before it ends
     const check = new PictureCheck(store.doc, images.length > 0 || answered);
     this.check = check;
+    const versions = new Versions(store.doc, () => this.toolCtx(), executeTool);
+    this.versions = versions;
+    let kept: Kept | null = null;
     try {
       let reply: string;
       let applied: ModelTier | undefined;
@@ -235,6 +242,13 @@ export class SampleAssistant implements AssistantBackend {
       } else {
         reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
       }
+      if (!signal.aborted) {
+        // a drawing that never lined up is shown as it is, with a warning, so there is something to answer
+        const shown = await showAsItIs(this.toolCtx());
+        if (shown) { events.onToolStart(`${call}.sides`, 'draw_sides'); events.onToolDone(`${call}.sides`, 'draw_sides', shown); log.push('showed the user the drawn sides as they are, with a warning'); }
+        kept = check.active ? await versions.best().catch(() => null) : null;
+        if (kept) log.push(`Kerf kept the ${kept.from === 'start' ? 'design from before this reply' : 'earlier version of the design'}, which matches the picture better (${kept.then}% against ${kept.now}%), not the one you ended with`);
+      }
       if (applied && applied !== tier) {
         events.onProgress(`Answered by the ${TIER_LABEL[applied]} model, because your Claude plan does not include ${TIER_LABEL[tier]} here.`);
       }
@@ -252,7 +266,12 @@ export class SampleAssistant implements AssistantBackend {
       throw err;
     } finally {
       this.check = null;
+      this.versions = null;
       store.endBatch();
+      if (kept && !signal.aborted) {
+        events.onToolStart(`${call}.keep`, 'keep_better');
+        events.onToolDone(`${call}.keep`, 'keep_better', putBack(this.ctx, kept));
+      }
     }
   }
 
@@ -271,15 +290,19 @@ export class SampleAssistant implements AssistantBackend {
     const check = this.check!;
     const { store, engine } = this.ctx;
     const turns = this.input(latest);
-    let reply = first, added = '', logged = 0, sheets = 0;
+    let reply = first, added = '', logged = 0, sheets = 0, nudges = 0;
     for (let round = 1; round < MOST_CALLS && !signal.aborted; round++) {
       const hasBodies = store.doc.order.some((id) => store.doc.nodes[id]?.visible);
       if (check.unchecked(store.doc, hasBodies)) await this.compareHere(`${call}.check${round}`, events, log, signal);
       const looked = maxImages > 0 && this.unseen.some((p) => LOOKS.has(p.op));
       const differs = check.failedEarly(store.doc);
       const waiting = !!this.sides.now?.waiting;
-      if (signal.aborted || (!looked && !differs)) break;
-      if (waiting) sheets++;
+      // a drawing that does not line up yet goes back to be corrected, even when the reply ended without seeing it
+      const fix = drawnToFix(this.toolCtx());
+      if (signal.aborted || (!looked && !differs && !(fix && nudges < 2))) break;
+      if (fix && !looked) nudges++;
+      if (waiting && !fix) sheets++;
+      if (fix && maxImages > 0 && this.sides.now?.sheet && !this.unseen.some((p) => p.op === 'draw_sides')) this.unseen.push({ op: 'draw_sides', about: 'draw_sides: the sheet of sides as you drew it last, not shown to the user yet', url: this.sides.now.sheet });
       if (differs) { check.sentBack(); await this.closeUps(check.last!.closer, maxImages, signal); }
 
       // the user's own pictures first, then the newest of what was drawn
@@ -291,9 +314,11 @@ export class SampleAssistant implements AssistantBackend {
         '[Kerf] You go on with the same message here: this is the next step of your work, not a new request.',
         own.length || drawn.length ? `Attached: ${[...own.map((_, i) => `${own.length === 1 ? 'the user\'s picture' : `the user's picture ${i + 1}`}`), ...drawn.map((d) => d.about)].map((t, i) => `(${i + 1}) ${t}`).join('; ')}.` : '',
         this.facts.length ? `Results of your steps:\n${this.facts.join('\n')}` : '',
-        differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}` : '',
+        differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}${last.before ? `\n${last.before}` : ''}` : '',
         differs
           ? 'Look at the picture and the design side by side. Fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), then add what the picture shows and the design lacks (details, openings, edges, colours), tune sizes with refine_to_image, and end with a compare_with_image step. If what is left cannot be fixed (perspective, a hidden side), say so.'
+          : fix
+            ? `${fix} Give one draw_sides step (after match_camera, if the camera was wrong), and end the reply; you then see the sheet again. Do not build, and do not ask the user anything yet.`
           : waiting
             ? `You see the sheet of sides you drew. Hold every side up against the user's picture: parts missing, shapes too plain, a depth such an object would not have, and whatever the result says does not add up or differs. ${sheets < 3 ? 'If something is wrong, correct it with one draw_sides step that gives only the parts that change, and end the reply; you then see the sheet again. If it is right, do' : 'You have corrected it enough: draw no more, and do'} not build: write two or three short sentences saying which guesses matter most, and ask the user to check the sheet and tell you what to change.`
             : 'Use what you see, and carry on with run_steps until the request is done.',
@@ -336,11 +361,16 @@ export class SampleAssistant implements AssistantBackend {
     const asked = check.last?.input ?? {};
     const keep = Object.fromEntries(['image', 'focus_ids', 'region', 'background', 'view'].filter((k) => k in asked).map((k) => [k, asked[k]]));
     const input = { view: 'auto', ...keep, show: true };
-    const outcome = await executeTool(this.toolCtx(), 'compare_with_image', input, signal);
+    const outcome = await this.weighed('compare_with_image', input, await executeTool(this.toolCtx(), 'compare_with_image', input, signal));
     events.onToolDone(rowId, 'compare_with_image', outcome);
     if (outcome.isError) return;
     log.push(outcome.summary);
     this.note('compare_with_image', input, outcome);
+  }
+
+  /** A comparison, with a word on an earlier version of the design that matched better. */
+  private async weighed(op: string, input: unknown, outcome: ToolOutcome): Promise<ToolOutcome> {
+    return this.versions ? this.versions.compared(op, input, outcome) : outcome;
   }
 
   /** Where the design differs most, large and beside the design, as far as there is room for more images. */
@@ -368,7 +398,7 @@ export class SampleAssistant implements AssistantBackend {
     }
     if (KEEPS.has(op) && op !== 'compare_with_image') {
       const text = JSON.stringify(outcomeData(outcome) ?? {});
-      this.facts = [...this.facts, `- ${op}: ${text.length > 1600 ? `${text.slice(0, 1600)}…` : text}`].slice(-14);
+      this.facts = [...this.facts, `- ${op}: ${text.length > (op === 'draw_sides' ? 4200 : 1600) ? `${text.slice(0, op === 'draw_sides' ? 4200 : 1600)}…` : text}`].slice(-14);
     }
   }
 
@@ -462,7 +492,7 @@ export class SampleAssistant implements AssistantBackend {
       events.onToolStart(rowId, op);
       const outcome = op === 'stress_test'
         ? await this.stressTest(input, signal)
-        : await executeTool(this.toolCtx(), op, input, signal);
+        : await this.weighed(op, input, await executeTool(this.toolCtx(), op, input, signal));
       events.onToolDone(rowId, op, outcome);
       this.note(op, input, outcome);
       log.push(outcome.summary);

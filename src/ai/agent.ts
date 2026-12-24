@@ -7,6 +7,8 @@ import { imageNote } from './images';
 import { pictureRef, type PictureRef } from './picture';
 import { PictureCheck } from './picture-check';
 import { firstLook } from './picture-tools';
+import { drawnToFix, showAsItIs } from './sides-tool';
+import { Versions, putBack, type Kept } from './keep-better';
 
 export { AssistantError, type AgentEvents, type Effort };
 
@@ -45,9 +47,13 @@ export class DesignAssistant implements AssistantBackend {
   private pictures: PictureRef[] = [];
   /** The sides drawn of an object for the user to check. */
   private sides: NonNullable<ToolContext['sides']> = { now: null };
+  /** Told with the next message: that an earlier version of the design was put back after the last reply. */
+  private kept: string | null = null;
+  private replies = 0;
 
   reset() {
     this.messages = [];
+    this.kept = null;
     this.pictures = [];
     this.sides.now = null;
   }
@@ -123,8 +129,8 @@ export class DesignAssistant implements AssistantBackend {
     const shared = this.shared();
     const { store, engine } = this.ctx;
     // whatever the user writes answers the sheet of drawn sides
-    const answered = !!this.sides.now?.waiting;
-    if (this.sides.now) this.sides.now.waiting = false;
+    const answered = !!this.sides.now?.waiting && this.sides.now.ready;
+    if (answered) this.sides.now!.waiting = false;
     const note = imageNote(images, this.pictures.length + 1);
     this.pictures.push(...images.map(pictureRef));
     // each picture once more with rulers in its pixels, so its corners can be marked in the first round
@@ -144,14 +150,19 @@ export class DesignAssistant implements AssistantBackend {
           { type: 'text' as const, text: `[Kerf: picture ${p.n} again, larger, with rulers that count its own pixels. Read corners off them for match_camera.]` },
           { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/jpeg' as const, data: p.data } },
         ]),
+        ...(this.kept ? [{ type: 'text' as const, text: this.kept }] : []),
         { type: 'text', text },
         { type: 'text', text: modelState(store.doc, engine, store.selection) },
       ],
     });
 
+    this.kept = null;
+
     store.beginBatch('Assistant changes');
     // a reply built from a picture is compared with it before it ends
     const check = new PictureCheck(store.doc, images.length > 0 || answered);
+    const versions = new Versions(store.doc, () => this.toolCtx(), executeTool), row = `kerf-${++this.replies}`;
+    let kept: Kept | null = null, nudges = 0;
     const hasBodies = () => store.doc.order.some((id) => store.doc.nodes[id]?.visible);
     try {
       let retries = 0;
@@ -206,8 +217,17 @@ export class DesignAssistant implements AssistantBackend {
 
         const toolUses = message.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
         if (toolUses.length === 0) {
-          const remind = message.stop_reason === 'end_turn' && !signal.aborted ? check.reminder(store.doc, hasBodies()) : null;
-          if (!remind) return;
+          const over = message.stop_reason === 'end_turn' && !signal.aborted, fix = over && nudges < 3 ? drawnToFix(this.toolCtx()) : null;
+          if (fix) nudges++;
+          const remind = fix ? `[Kerf check] ${fix} Correct it with draw_sides now, then ask the user to check the sheet.` : over ? check.reminder(store.doc, hasBodies()) : null;
+          if (!remind) {
+            if (signal.aborted) return;
+            // a drawing that never lined up is shown as it is, with a warning, so there is something to answer
+            const shown = await showAsItIs(this.toolCtx());
+            if (shown) { events.onToolStart(`${row}-sides`, 'draw_sides'); events.onToolDone(`${row}-sides`, 'draw_sides', shown); }
+            kept = check.active ? await versions.best().catch(() => null) : null;
+            return;
+          }
           events.onText('\n\n');
           this.messages.push({ role: 'user', content: [{ type: 'text', text: remind }] });
           continue;
@@ -232,7 +252,7 @@ export class DesignAssistant implements AssistantBackend {
             results.push({ type: 'tool_result', tool_use_id: t.id, content: 'Not run: the user pressed Stop.', is_error: true });
             continue;
           }
-          const outcome = await executeTool(this.toolCtx(), t.name, t.input, signal);
+          const outcome = await versions.compared(t.name, t.input, await executeTool(this.toolCtx(), t.name, t.input, signal));
           events.onToolDone(t.id, t.name, outcome);
           check.ran(t.name, t.input, outcome, store.doc);
           results.push({ type: 'tool_result', tool_use_id: t.id, content: outcome.content, ...(outcome.isError ? { is_error: true } : {}) });
@@ -243,6 +263,12 @@ export class DesignAssistant implements AssistantBackend {
       throw new AssistantError(`Stopped after ${MAX_STEPS} steps. Ask the assistant to continue if it was not finished.`, 'other');
     } finally {
       store.endBatch();
+      if (kept && !signal.aborted) {
+        const outcome = putBack(this.ctx, kept);
+        events.onToolStart(`${row}-keep`, 'keep_better');
+        events.onToolDone(`${row}-keep`, 'keep_better', outcome);
+        this.kept = `[Kerf: after your last reply, ${outcome.summary.charAt(0).toLowerCase()}${outcome.summary.slice(1)} The design below is what is there now.]`;
+      }
       // the allowance left, for the panel
       if (shared) void refreshAccount();
     }

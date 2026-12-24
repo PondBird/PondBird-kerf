@@ -57,6 +57,8 @@ export interface ToolOutcome {
   isError: boolean;
   /** One line for the chat transcript. */
   summary: string;
+  /** The summary is for the user to read, so it is shown whole, over several lines if need be. */
+  whole?: boolean;
   /** Data URL of an image the assistant looked at, for the transcript. */
   image?: string;
   /** The image is for the user to read, so it is shown large. */

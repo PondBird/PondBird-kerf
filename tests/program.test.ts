@@ -63,6 +63,34 @@ describe('model programs', () => {
     expect(doc.order).toHaveLength(3);
   });
 
+  it('cuts the openings a saved outline has, unless told which holes to have', () => {
+    const doc = createDoc();
+    const plate = { points: [[0, 0], [30, 0], [30, 20], [0, 20]] as [number, number][], holes: [[[5, 5], [10, 5], [10, 10], [5, 10]], [[20, 5], [25, 5], [25, 10], [20, 10]]] as [number, number][][] };
+    doc.outlines = { plate, plain: { points: plate.points, holes: [] } };
+    const vol = (ref: string) => box(doc, doc.models!.m.made[ref].ids[0]).v;
+    const rep = buildProgram(doc, engine, 'm', {
+      parts: [
+        { ref: 'named', shape: 'extrude', points: '@plate', span: [0, 2] },
+        { ref: 'moved', shape: 'extrude', points: { trace: 'plate', scale: 2, move: [100, 0] }, span: [0, 2] },
+        { ref: 'whole', shape: 'extrude', points: '@plate', holes: [], span: [0, 2] },
+        { ref: 'block', shape: 'box', from: [0, 0, 0], to: [30, 20, 6], cut: [{ shape: 'extrude', points: '@plate', span: [4, 7] }] },
+        { ref: 'soft', shape: 'sculpt', items: [{ kind: 'outline', rings: '@plate', depth: 4, puff: 0 }] },
+        { ref: 'post', shape: 'loft', sections: [{ z: 0, kind: 'points', points: '@plate' }, { z: 5, kind: 'points', points: '@plate' }] },
+      ],
+    });
+    expect(rep.errors).toEqual([]);
+    expect(vol('named')).toBeCloseTo((600 - 50) * 2, 1);
+    expect(vol('moved')).toBeCloseTo((600 - 50) * 8, 1);
+    expect(vol('whole')).toBeCloseTo(600 * 2, 1);
+    expect(vol('block')).toBeCloseTo(600 * 4 + 50 * 2, 1);
+    expect(vol('soft')).toBeLessThan((600 - 30) * 4);
+    expect(rep.warnings.filter((w) => /post: its outline has 2 openings/.test(w))).toHaveLength(1);
+    // another outline without openings takes the old ones away; a colour alone changes neither
+    buildProgram(doc, engine, 'm', { parts: [{ ref: 'named', points: '@plain' }, { ref: 'moved', color: 'red' }] });
+    expect(vol('named')).toBeCloseTo(600 * 2, 1);
+    expect(vol('moved')).toBeCloseTo((600 - 50) * 8, 1);
+  });
+
   it('faces shapes each way, uses saved outlines, and finds loose parts', () => {
     const doc = createDoc();
     doc.outlines = { arch: { points: [[0, 0], [30, 0], [30, 20], [0, 10]], holes: [[[5, 2], [8, 2], [8, 5], [5, 5]]] } };

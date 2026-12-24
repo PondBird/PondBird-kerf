@@ -10,6 +10,8 @@ import { sayJoint } from '../core/joints';
 import type { GeometryEngine } from '../core/kernel';
 import { whatWorks } from '../core/powered';
 import { sayLink } from '../core/links';
+import { bodiesOf } from './picture-tools';
+import { openingsNotCut } from './sides-check';
 import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import type { Doc, Joint, ModelProgram, PartSpec } from '../core/types';
 
@@ -40,7 +42,7 @@ export const PART_GUIDE = `Any number may be an expression in the named sizes: "
 - bolt_holes, only inside "cut": {"shape": "bolt_holes", "of": "engine", "slot": 24} drills the plate or frame for that component's own bolts (slot: longer holes, so a chain can be tightened; depth). List the component before the part that is drilled.
 - belt, for a drive belt, chain or track: "around": the refs of two or more round parts listed before it (sprockets, pulleys, gears, rollers) on parallel axles; "thickness", "width". It wraps round them and drives them together. Round two sprocket components (or a clutch and a sprocket) it is real roller chain of their size: the notes give its links and the exact distance between the shafts, so move one of them to that. gear: module, teeth, thickness, bore_diameter; two mesh when they have the same module and their axes are module*(teeth1+teeth2)/2 apart.
 - "material": "glass" (clear, its colour is its tint) or "glass_tinted" (dark, as in car windows) is see-through; so are bottles, lamps, lenses and screens made of it.
-- An outline saved by outline_in_picture or trace_image is "@name", or {"trace": "name", "scale": 1, "move": [a, b], "grow": -2} moved, scaled or grown.
+- An outline saved by outline_in_picture or trace_image, or drawn with draw_sides, is "@name", or {"trace": "name", "scale": 1, "move": [a, b], "grow": -2} moved, scaled or grown. In extrude, inlay and sweep it brings the openings it has with it (windows, slots, a trigger guard's hole); "holes": [] leaves the part whole. In a loft or revolve, cut them out yourself.
 - "cut": [parts] takes shapes away, "add": [parts] joins them on, "keep": [parts] keeps only what lies inside them; each entry is written like a part, in the same coordinates. "round": 2 or {"size": 2, "which": "top"} and "bevel" work on the finished part's edges.
 - "mirror": "x" (or ["x","y"]) adds the mirrored copy across x = 0 (or "mirror_at"). "repeat": 6 makes copies with i = 0 to 5 in its expressions, {"i": 4, "j": 3} a grid, {"x": [0, 30, 75]} given values; "as_one": true joins them into one body.
 - A group: {"ref": "wheel", "parts": [...], "at": [...], "turn": [...], "repeat", "mirror"} places several parts together, each keeping its colour.
@@ -117,6 +119,8 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   // whether a machine could be put together: parts through each other, wrong bores, nothing to bolt to
   const skins = new Set(Object.entries(doc.models?.[name]?.made ?? {}).flatMap(([ref, m]) => (/^(inlay|surface_pattern)$/.test(String(doc.models![name].parts.find((p) => p.ref === ref)?.shape)) ? m.ids : [])));
   const check = isMachine(doc, ids) && ids.length <= 400 ? checkBuild(doc, engine, ids, { skins }) : null;
+  // the openings of the drawing it is built from
+  const shut = ctx.sides?.now && ids.length ? openingsNotCut(ctx.sides.now.shapes, bodiesOf(ctx)) : [];
   const box = (id: string) => { const b = boxes.get(id); return b ? { from: b.min.map((v) => r(v, 1)), to: b.max.map((v) => r(v, 1)) } : { error: 'no geometry' }; };
   const parts = rep.made.map((m) => ({
     ref: m.ref, ...(m.ids.length === 1 ? { id: m.ids[0], ...box(m.ids[0]) } : { ids: m.ids.length > 12 ? [...m.ids.slice(0, 11), `and ${m.ids.length - 11} more`] : m.ids, first: m.ids.length ? box(m.ids[0]) : null }),
@@ -130,11 +134,12 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
     ...lacking(doc, engine),
     ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), ...(rep.links.length ? { drives: rep.links.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), try_it: 'Run test_motion to see that it really moves.' } : {}),
     ...(rep.notes.length ? { laid_out: rep.notes } : {}), ...(rep.errors.length ? { failed: rep.errors } : {}),
+    ...(shut.length ? { openings_missing: shut.slice(0, 12), put_right: 'The drawing the user checked has these openings. Cut them with build_model before you say that it is done.' } : {}),
     ...(check ? saidCheck(check) : {}), ...(warnings.length ? { warnings } : {}),
   };
   const moving = rep.joints.filter((j) => j.kind !== 'fixed').length;
   const what = was && jointsOnly && !changed ? `${name}: ${moving} moving joint${moving === 1 ? '' : 's'}` : was ? `Changed ${name}: ${changed} part${changed === 1 ? '' : 's'} rebuilt` : `Built ${name}: ${ids.length} bod${ids.length === 1 ? 'y' : 'ies'}`;
-  const wrong = check ? check.clashes.length + check.problems.length : 0;
+  const wrong = (check ? check.clashes.length + check.problems.length : 0) + shut.length;
   return ok(`${what}${rep.errors.length ? `, ${rep.errors.length} failed` : ''}${wrong ? `, ${wrong} thing${wrong === 1 ? '' : 's'} to put right` : ''}`, data);
 }
 

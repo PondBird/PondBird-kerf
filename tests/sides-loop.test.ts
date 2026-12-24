@@ -5,15 +5,36 @@ import { DesignAssistant } from '../src/ai/agent';
 import { SampleAssistant } from '../src/ai/sample-agent';
 import type { AgentEvents, ChatImage } from '../src/ai/types';
 import type { ToolOutcome } from '../src/ai/tools';
+import { axesFor, drawModel, type PhotoCamera } from '../src/ai/camera';
+import { readShapes, roughSolid } from '../src/ai/sides';
+import type { madePicture } from '../src/ai/picture';
 
 // no canvas here: the sheet is a stand-in, so what is done with it can be followed
-vi.mock('../src/ai/sides-sheet', () => ({ drawSheet: async () => 'data:image/jpeg;base64,c2hlZXQ=' }));
+const sheet = vi.hoisted(() => ({ warnings: [] as Array<string | null | undefined> }));
+vi.mock('../src/ai/sides-sheet', () => ({ drawSheet: async (_a: unknown, _b: unknown, _c: unknown, say?: { warning?: string | null }) => { sheet.warnings.push(say?.warning); return 'data:image/jpeg;base64,c2hlZXQ='; } }));
+// what the user attaches is a photo of a 40 mm cube from above its right corner, its camera known
+vi.mock('../src/ai/picture', async (original) => {
+  const real = await original<typeof import('../src/ai/picture')>();
+  return { ...real, pictureRef: () => photo(real.madePicture) };
+});
+
+const cam: PhotoCamera = { ...axesFor(35, 22), centre: [0, 0, 20], u: 200, v: 150, s: 4, k: 0.001, cx: 200, cy: 150, width: 400, height: 300 };
+let known = true;
+function photo(make: typeof madePicture) {
+  const rough = roughSolid({ front: readShapes(CUBE.front as any, 'front', {}, {}), right: readShapes(CUBE.right as any, 'right', {}, {}), top: readShapes(CUBE.top as any, 'top', {}, {}) });
+  const v = drawModel(rough.meshes, cam, 400, 300), data = new Uint8ClampedArray(4 * 400 * 300);
+  for (let i = 0; i < 400 * 300; i++) { const c = v.id[i] < 0 ? 250 : 60 + 110 * Math.max(0, 0.4 * v.normal[3 * i] + 0.7 * v.normal[3 * i + 1]); data.set([c, c, c, 255], 4 * i); }
+  return make('cube.jpg', { data, width: 400, height: 300 }, known ? { camera: cam, exact: true } : {});
+}
 
 beforeAll(async () => { await initKernel(); });
+beforeEach(() => { known = true; sheet.warnings = []; });
 
 const CUBE = { front: [{ part: 'body', rect: [-20, 0, 20, 40], seen: true }], right: [{ part: 'body', rect: [-20, 0, 20, 40] }], top: [{ part: 'body', rect: [-20, -20, 20, 20] }] };
 const BUILD = { model: 'cube', parts: [{ ref: 'body', shape: 'box', from: [-20, -20, 0], to: [20, 20, 40] }] };
-const picture = (): ChatImage => ({ blob: new Blob(['x'], { type: 'image/jpeg' }), mediaType: 'image/jpeg', base64: 'eA==', url: '', name: 'cube.jpg', width: 10, height: 10 });
+const picture = (): ChatImage => ({ blob: new Blob(['x'], { type: 'image/jpeg' }), mediaType: 'image/jpeg', base64: 'eA==', url: '', name: 'cube.jpg', width: 400, height: 300 });
+/** The cube drawn 60 mm high: it does not match the photo. */
+const TALL = { front: [{ part: 'body', rect: [-20, 0, 20, 90], seen: true }], right: [{ part: 'body', rect: [-20, 0, 20, 90] }], top: CUBE.top };
 
 function setup() {
   const store = new Store(), engine = new GeometryEngine(), done: Array<{ name: string; o: ToolOutcome }> = [];
@@ -87,6 +108,76 @@ describe('drawn sides in the assistant inside Claude', () => {
     expect(calls[2].images).toHaveLength(2);
   });
 
+  it('has it correct a drawing that does not match the picture before the user sees it', async () => {
+    const { events, done, ctx, stop, store } = setup();
+    steps = [[{ op: 'draw_sides', sides: TALL }, { op: 'build_model', ...BUILD }], [{ op: 'draw_sides', sides: CUBE }]];
+    await new SampleAssistant(ctx, () => 'default').send('Make this', events, stop, [picture()]);
+    expect(results[0]).toContain('Nothing is built yet: the sides you drew are not right');
+    const drew = done.filter((d) => d.name === 'draw_sides').map((d) => d.o);
+    // the first is a small picture without buttons, the one that fits is large and asks
+    expect([drew[0].large, drew[0].answers]).toEqual([undefined, undefined]);
+    expect(drew[0].summary).toContain('not good enough yet');
+    expect(calls[1].input.at(-1)!.content).toContain('The sides you drew are not right yet');
+    expect(calls[1].input.at(-1)!.content).not.toContain('ask the user to check the sheet and tell');
+    expect(drew[1].large).toBe(true);
+    expect(drew[1].answers).toHaveLength(2);
+    expect(calls[2].input.at(-1)!.content).toContain('ask the user to check the sheet');
+    expect(sheet.warnings.every((w) => !w)).toBe(true);
+    expect(store.doc.order).toHaveLength(0);
+  });
+
+  it('shows a drawing that never fitted with a warning on it, and takes the answer', async () => {
+    const { store, events, done, ctx, stop } = setup();
+    const agent = new SampleAssistant(ctx, () => 'default');
+    // it draws once and only talks from then on
+    steps = [[{ op: 'draw_sides', sides: TALL }]];
+    await agent.send('Make this', events, stop, [picture()]);
+    const drew = done.filter((d) => d.name === 'draw_sides').map((d) => d.o);
+    expect(drew).toHaveLength(2);
+    expect(drew[1].answers!.map((a) => a.label)).toEqual(['Change something', 'Build from these']);
+    expect(sheet.warnings.at(-1)).toMatch(/does not line up well with your picture: only \d+% of it overlaps/);
+    calls = []; steps = [[{ op: 'build_model', ...BUILD }]];
+    await agent.send('Build from these.', events, stop);
+    expect(calls[0].input.at(-1)!.content).toContain('the user answers the sheet');
+    expect(store.doc.order).toHaveLength(1);
+  });
+
+  it('asks for the camera first when the picture has none', async () => {
+    known = false;
+    const { events, ctx, stop } = setup();
+    steps = [[{ op: 'draw_sides', sides: CUBE }]];
+    await new SampleAssistant(ctx, () => 'default').send('Make this', events, stop, [picture()]);
+    expect(results[0]).toContain('the camera of the picture is not matched yet');
+    expect(sheet.warnings.at(-1)).toContain('could not check this drawing');
+  });
+
+  it('keeps the version that matches the picture better when it builds again, and Undo brings the new one back', async () => {
+    const { store, events, done, ctx, stop } = setup();
+    const agent = new SampleAssistant(ctx, () => 'default');
+    steps = [[{ op: 'draw_sides', sides: CUBE, ask: false }, { op: 'build_model', ...BUILD }]];
+    await agent.send('Make this', events, stop, [picture()]);
+    const first = JSON.stringify(store.doc.nodes);
+    expect(done.some((d) => d.name === 'keep_better')).toBe(false);
+    // built again, much too tall, and left at that
+    calls = [];
+    const again = { op: 'build_model', model: 'cube', parts: [{ ref: 'body', shape: 'box', from: [-20, -20, 0], to: [20, 20, 90] }] };
+    steps = [[again, { op: 'compare_with_image' }]];
+    await agent.send('Build it again, better', events, stop);
+    expect(calls[1].input.at(-1)!.content).toContain('when this reply began overlaps the picture by');
+    const kept = done.find((d) => d.name === 'keep_better')!.o;
+    expect(kept.summary).toMatch(/^Kept the version from before this reply: it matches your picture better \(\d+% against \d+%\)/);
+    expect(JSON.stringify(store.doc.nodes)).toBe(first);
+    store.undo();
+    expect(JSON.stringify(store.doc.nodes)).toContain('90');
+    // asked for on purpose, it stays
+    calls = []; done.length = 0;
+    store.undo();
+    steps = [[again, { op: 'compare_with_image', differs_on_purpose: true }]];
+    await agent.send('Make it twice as tall', events, stop);
+    expect(done.some((d) => d.name === 'keep_better')).toBe(false);
+    expect(JSON.stringify(store.doc.nodes)).not.toBe(first);
+  });
+
   it('forgets the drawing with a new conversation', async () => {
     const { events, ctx, stop } = setup();
     const agent = new SampleAssistant(ctx, () => 'default');
@@ -115,5 +206,21 @@ describe('drawn sides in the assistant on the website', () => {
     expect(store.doc.order).toHaveLength(0);
     await agent.send('Build it from these.', events, stop);
     expect(store.doc.order).toHaveLength(1);
+  });
+
+  it('sends a drawing that does not fit back, and shows it with a warning when it is left so', async () => {
+    const { events, done, ctx, stop } = setup();
+    const sent: any[] = [];
+    const tool = (id: string, name: string, input: unknown) => ({ content: [{ type: 'tool_use', id, name, input }], stop_reason: 'tool_use', usage: {} });
+    const text = (t: string) => ({ content: [{ type: 'text', text: t }], stop_reason: 'end_turn', usage: {} });
+    const script: any[] = [tool('a', 'draw_sides', { sides: TALL }), text('Please check.')];
+    const client = { beta: { messages: { stream(params: any) { sent.push(structuredClone(params.messages)); return { on() {}, finalMessage: async () => script.shift() ?? text('Done.') }; } } } };
+    const agent = new DesignAssistant(ctx, () => ({ apiKey: 'test', model: 'claude-opus-5-5', effort: 'medium' }), () => client as any);
+    await agent.send('Make this', events, stop, [picture()]);
+    // told three times, then shown as it is
+    expect(sent.at(-1).filter((m: any) => JSON.stringify(m.content).includes('The sides you drew are not right yet'))).toHaveLength(3);
+    const drew = done.filter((d) => d.name === 'draw_sides').map((d) => d.o);
+    expect([drew[0].answers, drew.at(-1)!.answers?.length]).toEqual([undefined, 2]);
+    expect(sheet.warnings.at(-1)).toContain('does not line up well');
   });
 });
