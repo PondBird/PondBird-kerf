@@ -46,7 +46,7 @@ describe('every component that gives a turning force', () => {
       const rpm = rpmOf(run(doc), bar)!;
       expect(Math.abs(rpm)).toBeGreaterThan(10);
       const world = new PhysicsWorld(R, buildPhysicsModel(doc, engine)), i = world.model.bodies.findIndex((x) => x.bodies.includes(bar));
-      for (let t = 0; t < 40; t++) world.advance(0.05);
+      for (let t = 0; t < 40; t++) world.advance(0.05, 1e6);
       const now = world.readout(i).rpm;
       world.dispose();
       // a servo goes to its angle and holds it
