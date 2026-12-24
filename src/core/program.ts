@@ -1079,7 +1079,7 @@ export function buildProgram(doc: Doc, engine: GeometryEngine, name: string, ch:
 }
 
 /** Settings of a joint that hold words. */
-const JOINT_WORDS = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'follows', 'keys', ...LINK_KINDS]);
+const JOINT_WORDS = new Set(['ref', 'name', 'part', 'parts', 'turns_on', 'slides_on', 'fixed_to', 'follows', 'keys', 'pedal', 'brakes', ...LINK_KINDS]);
 /** Whether a joint's setting is kept as it is written: words, a direction by name, and what a link goes to. */
 const saysWords = (s: JointSpec, k: string) => JOINT_WORDS.has(k) || ((k === 'axis' || k === 'toward') && typeof s[k] === 'string') || (k === 'to' && isLink(s));
 
@@ -1156,7 +1156,7 @@ function modelJoints(doc: Doc, engine: GeometryEngine, name: string, program: Mo
     const i = got.specOf[n];
     const from = { model: name, ref: i < 0 ? 'rest' : moving[i].ref, key: i < 0 ? '' : JSON.stringify(moving[i].s) };
     const o = old.get(j.id);
-    return o && o.from?.key === from.key && j.kind !== 'fixed' ? { ...j, drive: o.drive, range: o.range, steer: o.steer, name: o.name, from } : { ...j, from };
+    return o && o.from?.key === from.key && j.kind !== 'fixed' ? { ...j, drive: o.drive, range: o.range, steer: o.steer, pedal: o.pedal ?? j.pedal, name: o.name, from } : { ...j, from };
   });
   put([...others, ...joints]);
   if (linking.length) {

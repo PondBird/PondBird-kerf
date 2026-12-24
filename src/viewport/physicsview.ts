@@ -1,8 +1,11 @@
 import { BufferAttribute, BufferGeometry, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshStandardMaterial, Vector3 } from 'three';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Doc } from '../core/types';
+import { coilShare } from '../core/helix';
 import type { MeshData, PhysicsModel } from '../physics/model';
 import type { PhysicsWorld } from '../physics/world';
+import { CHAINS } from '../core/chain';
+import { chainMover, type ChainMover } from './chainmover';
 
 export interface PhysicsHost {
   doc(): Doc;
@@ -57,6 +60,8 @@ export class PhysicsView {
   world: PhysicsWorld | null = null;
   private rigid: Rigid[] = [];
   private skins: Skin[] = [];
+  /** Chains, drawn going round: by index into the model's belts. */
+  private chains: { belt: number; pitch: number; mover: ChainMover }[] = [];
   playing = true;
   /** The fraction of real time it runs at. */
   speed = 1;
@@ -102,6 +107,9 @@ export class PhysicsView {
         group.add(mesh, edges);
         this.root.add(group);
         this.rigid.push({ body: i, seg: 0, group, id: piece.id });
+        const belt = model.belts.findIndex((t) => t.id === piece.node || t.id === piece.id), doc = this.host.doc();
+        const mover = belt >= 0 ? chainMover(doc, model.belts[belt].id, mesh, edges) : null, n = mover && doc.nodes[model.belts[belt].id];
+        if (mover && n?.kind === 'part') this.chains.push({ belt, pitch: CHAINS[n.params.chain!].pitch, mover });
       }
     });
     this.afterSync();
@@ -209,6 +217,7 @@ export class PhysicsView {
       r.group.matrixWorldNeedsUpdate = true;
     }
     for (const s of this.skins) this.bend(s);
+    for (const c of this.chains) c.mover.move(world.beltTravel(c.belt) / c.pitch);
     this.host.invalidate();
   }
 
@@ -221,6 +230,15 @@ export class PhysicsView {
       const n = pos.length / 3;
       const seg = new Uint16Array(n), w = new Float32Array(n);
       const L = (soft.t1 - soft.t0) / soft.segments;
+      if (soft.coil) {
+        // a spring's wire stays round: each bit of it goes by how far along the coil it is
+        const { spec, frame } = soft.coil, back = frame.clone().invert(), p = new Vector3();
+        for (let i = 0; i < n; i++) {
+          p.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]).applyMatrix4(back);
+          w[i] = coilShare(spec, p.x, p.y, p.z);
+        }
+        return { seg, w };
+      }
       for (let i = 0; i < n; i++) {
         const t = (pos[3 * i] - soft.origin[0]) * soft.axis[0] + (pos[3 * i + 1] - soft.origin[1]) * soft.axis[1] + (pos[3 * i + 2] - soft.origin[2]) * soft.axis[2];
         const u = Math.min(soft.segments - 1, Math.max(0, (t - soft.t0) / L - 0.5));
@@ -290,5 +308,6 @@ export class PhysicsView {
     }
     this.rigid = [];
     this.skins = [];
+    this.chains = [];
   }
 }

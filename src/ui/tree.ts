@@ -8,7 +8,7 @@ import { openStart } from './start';
 function iconFor(n: DocNode): string {
   if (n.kind === 'part') return ICONS[n.shape === 'extrude' ? 'extrude' : n.shape === 'revolve' ? 'revolve' : n.shape];
   if (n.kind === 'combine') return ICONS[n.op === 'union' ? 'union' : n.op === 'subtract' ? 'subtract' : 'intersect'];
-  return ICONS.pattern;
+  return n.pattern.type === 'mirror' ? ICONS.mirror : ICONS.pattern;
 }
 
 function roleOf(app: App, n: DocNode): string | null {

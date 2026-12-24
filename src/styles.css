@@ -761,6 +761,25 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .ph-pull { font-variant-numeric: tabular-nums; }
 .ph-make { display: flex; flex-direction: column; gap: 8px; }
 
+/* the exploded view */
+.explode-slot { display: contents; }
+.explode-panel {
+  position: absolute; top: 176px; right: 14px; z-index: 4; width: 244px; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px;
+  background: rgba(255, 255, 255, 0.97); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); font-size: 13px;
+}
+.explode-panel[hidden] { display: none; }
+.explode-panel header { display: flex; align-items: center; gap: 8px; color: var(--blue); }
+.explode-panel h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.explode-panel p { margin: 0; }
+.explode-panel > .btn { align-self: flex-start; }
+.explode-row { display: flex; align-items: center; gap: 10px; }
+.explode-row input[type='range'] { flex: 1; min-width: 0; accent-color: var(--blue); }
+.explode-box { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); }
+.explode-box input { width: 48px; height: 28px; text-align: right; font-variant-numeric: tabular-nums; }
+.explode-panel .check { display: flex; align-items: center; gap: 8px; }
+.explode-panel .check input { width: auto; margin: 0; accent-color: var(--blue); }
+@media (max-width: 720px) { .explode-panel { top: auto; bottom: 86px; right: 12px; } }
+
 /* driving a machine in Simulate */
 .drive-pad {
   position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 16px;
@@ -774,6 +793,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
   width: 44px; height: 34px; display: grid; place-items: center; padding: 0; border: 1px solid var(--line-strong); border-radius: var(--r);
   background: #fff; color: var(--text); font-weight: 600; touch-action: none;
 }
+.drive-key.pedal { width: 72px; }
 .drive-key:hover { border-color: var(--blue); color: var(--blue-strong); }
 .drive-key.held { background: var(--blue); border-color: var(--blue); color: #fff; }
 .to-up svg { transform: rotate(180deg); }

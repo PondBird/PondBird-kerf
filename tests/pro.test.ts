@@ -457,9 +457,9 @@ describe('Kerf Pro: the monthly allowance', () => {
 });
 
 describe('free components', () => {
-  it('names nine components that are in the library, and leaves the rest to Kerf Pro', () => {
+  it('names eleven components that are in the library, and leaves the rest to Kerf Pro', () => {
     const ids = new Set(COMPONENTS.map((c) => c.id));
-    expect(FREE_COMPONENTS.size).toBe(9);
+    expect(FREE_COMPONENTS.size).toBe(11);
     for (const id of FREE_COMPONENTS) expect(ids.has(id), id).toBe(true);
     expect(COMPONENTS.length).toBeGreaterThan(FREE_COMPONENTS.size);
   });

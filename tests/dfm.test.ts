@@ -120,6 +120,24 @@ describe('machining', () => {
     engine.dispose();
   });
 
+  it('leaves alone the corners a cutter makes from an open side', () => {
+    const doc = createDoc();
+    const engine = new GeometryEngine();
+    const cutBy = (size: [number, number, number], position: [number, number, number]) => {
+      const block = addPart(doc, { shape: 'box', name: 'Block', params: { width: 60, depth: 40, height: 30 } });
+      const cut = addPart(doc, { shape: 'box', name: 'Cut', params: { width: size[0], depth: size[1], height: size[2] }, position });
+      return rules(checkBody(doc, engine, combine(doc, 'subtract', block, [cut]))!).includes('sharp-corner');
+    };
+    // a step along one edge, and a wide slot right through from the front
+    expect(cutBy([30, 30, 40], [25, -15, 0])).toBe(false);
+    expect(cutBy([20, 30, 40], [0, -15, 0])).toBe(false);
+    // a slot too deep for a cutter that fits it, a step that stops on a floor, and a window
+    expect(cutBy([4, 30, 40], [0, -15, 0])).toBe(true);
+    expect(cutBy([30, 30, 40], [25, -15, 10])).toBe(true);
+    expect(cutBy([20, 20, 40], [0, 0, 0])).toBe(true);
+    engine.dispose();
+  });
+
   it('rounds the notch of an L-shaped profile', () => {
     const doc = createDoc();
     const engine = new GeometryEngine();

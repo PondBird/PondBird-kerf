@@ -18,7 +18,7 @@ import type { Doc, DocNode, HardwareTag, Process } from './types';
 import type { GeometryEngine } from './kernel';
 import type { DfmReport } from './dfm';
 import { makeOf } from './dfm';
-import { sayStock, stockOf } from './stock';
+import { isCable, sayStock, stockOf } from './stock';
 import { getMaterial } from './materials';
 import { massProperties } from './analysis';
 import { CHAINS } from './chain';
@@ -226,6 +226,14 @@ function componentPrice(id: string, o: Record<string, string>, fallbackName: str
       return { name: `${size} ball bearing`, price: 0.5 + D * 0.03, mass: m, co2: m / 1000 * 3.5, search: `${size} ball bearing` };
     }
     case 'socket-head-screw': return hardwarePrice('screw', o.size ?? 'M3', Number(o.length ?? 10));
+    case 'screw': {
+      const h = o.head ?? 'Pan', b = hardwarePrice('screw', o.size ?? 'M4', Number(o.length ?? 20)), say = { Pan: 'pan head screw', Countersunk: 'countersunk screw', Button: 'button head screw', Socket: 'socket head screw', Hex: 'hex bolt' }[h] ?? 'screw';
+      return { ...b, name: `${o.size} × ${o.length} ${say}`, search: `${o.size} x ${o.length} ${say.replace('socket head', 'socket head cap')}` };
+    }
+    case 'spring': {
+      const w = Number(o.wire ?? 1.5), D = Number(o.diameter ?? 15), m = 0.785 * w * w * Math.PI * (D - w) * Number(o.coils ?? 8) * 7.85e-3;
+      return { name: `Compression spring Ø${o.diameter} × ${o.length}, ${o.wire} mm wire`, price: 0.35 + m * 0.02, mass: m, co2: m / 1000 * 3, search: `compression spring ${o.wire}mm wire ${o.diameter}mm OD ${o.length}mm` };
+    }
     case 'hex-nut': return hardwarePrice('nut', o.size ?? 'M3');
     case 'washer': return hardwarePrice('washer', o.size ?? 'M3');
     case 'standoff': return hardwarePrice('standoff', o.size ?? 'M3', Number(o.length ?? 10));
@@ -460,6 +468,14 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
       };
       bought.set(key, line);
       lines.push(line);
+      continue;
+    }
+    if (isCable(n) && n.kind === 'part' && !n.make?.process) {
+      const long = pathLength(n.params.path ?? []) / 1000, d = n.params.diameter ?? 5;
+      buy(`cord:${d}:${Math.round(long * 1000)}`, id, {
+        name: `${Number(d.toFixed(1))} mm cable, ${Math.round(long * 1000).toLocaleString('en')} mm`, price: 3 + 5 * long, mass: 1000 * long * 0.0036 * d * d, co2: 0.25 * long, search: `${Math.round(d)}mm bowden control cable`,
+        detail: 'cut to length, with its end fittings',
+      }, 1);
       continue;
     }
     if (n.clip) {

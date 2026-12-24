@@ -355,9 +355,10 @@ export function createProperties(app: App) {
     const out = h('div', { class: 'comp-section' }, h('h3', {}, def.name));
     if (def.options?.length) {
       out.append(h('div', { class: 'grid2' }, def.options.map((o) => (o.range
-        ? numberField(`opt-${o.key}`, o.label, Number(opts[o.key]), 'mm', (v) => app.changeComponent(n.id, { [o.key]: String(v) }), { lengths: true })
+        ? numberField(`opt-${o.key}`, o.label, Number(opts[o.key]), o.unit ?? 'mm', (v) => app.changeComponent(n.id, { [o.key]: String(v) }), { lengths: o.unit === undefined })
         : selectField(`opt-${o.key}`, o.label, opts[o.key], o.values.map((v) => ({ value: v, label: v })), (v) => app.changeComponent(n.id, { [o.key]: v }))))));
     }
+    if (def.words) out.append(h('p', { class: 'muted small' }, def.words(opts)));
     const m = n.mount;
     if (m) {
       const plate = doc.nodes[m.plate];
@@ -558,7 +559,7 @@ export function createProperties(app: App) {
     }
     const n = getNode(doc, sel[0]);
     title.textContent = n.component && !n.parent ? 'Component' : n.hardware ? 'Fasteners' : n.clip ? 'Cable clip'
-      : n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : 'Pattern';
+      : n.kind === 'part' ? SHAPE_LABEL[n.shape] : n.kind === 'combine' ? 'Combined body' : n.pattern.type === 'mirror' ? 'Mirror' : 'Pattern';
     const nameId = `f${++fieldSeq}`;
     const name = h('input', { id: nameId, type: 'text', value: n.name, dataset: { key: 'name' }, autocomplete: 'off' });
     const commitName = () => { if (name.value.trim() && name.value !== n.name) edit(n.id, 'Rename', { name: name.value }); };

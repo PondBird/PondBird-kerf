@@ -1,5 +1,6 @@
 import { Matrix4 } from 'three';
-import type { Mechanism, RunState } from './mechanism';
+import type { BeltDrive, Mechanism, RunState } from './mechanism';
+import { closeLoops, driveAt, leadOf, poseJoints } from './jointmotion';
 import { linkMatrix, solveLinkage } from './linkage';
 
 /** Turns bigger than this between solves are taken in steps, so a linkage follows smoothly (rad). */
@@ -19,8 +20,15 @@ export class Motion {
   /** Per linkage: where each link is (x, y and turn from where it is drawn), and the group angles it was solved for. */
   private links: { q: Float64Array; at: Map<number, number> }[];
 
+  /** How far each set of things on joints that move in step has gone, for how long joints' own drives have run, and where every piece is. */
+  private steps: Float64Array;
+  private time = 0;
+  private poses: Matrix4[] = [];
+
   constructor(readonly mech: Mechanism) {
     this.angles = mech.trains.map(() => 0);
+    this.steps = new Float64Array(mech.joints?.steps.length ?? 0);
+    if (mech.joints) poseJoints(mech.joints, this.steps, this.poses);
     this.links = (mech.linkages ?? []).map((L) => ({ q: new Float64Array(3 * L.links.length), at: new Map(L.groups.map((g) => [g, 0])) }));
   }
 
@@ -43,7 +51,57 @@ export class Motion {
       l.q.fill(0);
       for (const g of l.at.keys()) l.at.set(g, 0);
     }
+    this.time = 0;
+    this.steps.fill(0);
+    if (this.mech.joints) poseJoints(this.mech.joints, this.steps, this.poses);
     this.followLinks();
+    this.followJoints();
+  }
+
+  /** Moves everything on joints to where the motors, or the joints' own drives, have it. Returns true when something moved. */
+  private followJoints(): boolean {
+    const plan = this.mech.joints, trains = this.state?.trains;
+    if (!plan?.steps.length || !trains) return false;
+    const want = new Map<number, number>();
+    for (const s of plan.steps) {
+      const lead = leadOf(s, trains);
+      if (lead) want.set(s.index, this.trainAngle(lead.train) / lead.ratio);
+      else if (s.drive && s.drive.mode !== 'keys') want.set(s.index, driveAt(plan, s, this.time));
+    }
+    const from = Float64Array.from(this.steps);
+    let most = 0;
+    for (const [s, q] of want) most = Math.max(most, Math.abs(q - from[s]) * (plan.loops.length ? Math.max(...plan.steps[s].pieces.map((i) => Math.abs(plan.pieces[i].ratio) * (plan.pieces[i].slides ? 1 / plan.size : 1))) : 1));
+    if (!most) return false;
+    const n = plan.loops.length ? Math.min(200, Math.max(1, Math.ceil(most / LINK_STEP))) : 1;
+    for (let k = 1; k <= n; k++) {
+      const q = Float64Array.from(this.steps);
+      for (const [s, to] of want) q[s] = from[s] + (k / n) * (to - from[s]);
+      // where it locks up, it stays as it was
+      if (!closeLoops(plan, q, (s) => want.has(s))) break;
+      this.steps.set(q);
+    }
+    // gears that only a joint's drive turns go with it
+    for (const s of plan.steps) for (const t of s.trains) if (trains[t.train]?.byJoint) this.angles[t.train] = this.steps[s.index] * t.ratio;
+    poseJoints(plan, this.steps, this.poses);
+    return true;
+  }
+
+  /** How far a train's first group has turned, rad. */
+  private trainAngle(t: number): number {
+    const m = this.state?.trains[t];
+    if (!m?.servo) return this.angles[t] ?? 0;
+    const s = this.servo.get(t);
+    return s ? ((s.angle - 90) * Math.PI) / 180 / this.mech.groups[m.servo.group].ratio : 0;
+  }
+
+  /** The world transform that moves a piece on a joint from where the design draws it. */
+  pieceTransform(i: number): Matrix4 {
+    return this.poses[i];
+  }
+
+  /** How far a belt or chain has gone round, mm, anticlockwise about its axis. */
+  beltTravel(b: BeltDrive): number {
+    return b.train >= 0 ? this.trainAngle(b.train) * b.speedPerOmega : 0;
   }
 
   /** Moves every linkage to follow the gears that drive it, in small steps from where it was. */
@@ -93,11 +151,13 @@ export class Motion {
           moved = true;
           if (!t.servo.sweep) break;
         }
-      } else if (t.omega !== 0) {
+      } else if (t.omega !== 0 && !t.byJoint) {
         this.angles[t.index] = (this.angles[t.index] + t.omega * dt) % (Math.PI * 2 * 1e6);
         moved = true;
       }
     }
+    this.time += dt;
+    if (this.followJoints()) moved = true;
     if (moved) this.followLinks();
     return moved;
   }

@@ -48,6 +48,8 @@ export function openLibrary(app: App) {
   }, svgIcon(ICONS.screw, 16), 'Mount on a face');
   const picture = h('div', { class: 'lib-preview' }, preview ? preview.canvas : h('span', { class: 'muted small' }, 'No preview in this browser'));
 
+  /** What it does at the sizes picked, or why they cannot be made. */
+  const about = h('p', { class: 'small', role: 'status' });
   const getPro = h('button', {
     class: 'btn primary', type: 'button', onclick: () => openPro({ kind: 'component', name: current.name }),
   }, h('span', { class: 'pro-badge' }, 'Pro'), 'Get Kerf Pro to use it');
@@ -121,7 +123,7 @@ export function openLibrary(app: App) {
             drawPreview();
           },
         });
-        return h('div', { class: 'field' }, h('label', { for: id }, `${o.label} (${lo} to ${hi} mm)`), num);
+        return h('div', { class: 'field' }, h('label', { for: id }, `${o.label} (${lo} to ${hi}${o.unit === '' ? '' : ` ${o.unit ?? 'mm'}`})`), num);
       }
       const sel = h('select', {
         id, onchange: () => {
@@ -136,6 +138,7 @@ export function openLibrary(app: App) {
       h('h3', {}, c.name),
       h('p', {}, c.summary),
       ...(fields.length ? [h('div', { class: 'lib-options' }, fields)] : []),
+      about,
       h('p', { class: 'muted small' }, `Origin: ${c.origin}.`),
       ...(open ? [] : [h('p', { class: 'lib-pro-note' }, h('span', { class: 'pro-badge' }, 'Pro'), 'This component comes with Kerf Pro, along with the assistant and the designs gallery.')]),
     );
@@ -150,6 +153,9 @@ export function openLibrary(app: App) {
   }
 
   function drawPreview() {
+    try { about.textContent = current.words?.(options()) ?? ''; } catch { about.textContent = ''; }
+    about.hidden = !about.textContent;
+    insertBtn.disabled = false;
     if (!preview) return;
     const engine = new GeometryEngine();
     try {
@@ -160,8 +166,11 @@ export function openLibrary(app: App) {
         preview.show(solid, getNode(doc, id).color ?? '#a9b0b7');
         solid.delete();
       }
-    } catch {
-      // a preview that cannot be built is left as it was
+    } catch (e) {
+      // sizes that cannot be made: say why, and leave the picture as it was
+      about.textContent = e instanceof Error ? e.message : String(e);
+      about.hidden = false;
+      insertBtn.disabled = true;
     } finally {
       engine.dispose();
     }

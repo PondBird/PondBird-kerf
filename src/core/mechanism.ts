@@ -9,12 +9,14 @@
  * a DC motor is a resistance and a back-EMF, a battery is a voltage behind a
  * resistance, gears multiply torque and divide speed by their tooth ratio.
  */
-import { Box3, Vector3 } from 'three';
+import { Box3, Matrix4, Vector3 } from 'three';
 import type { Manifold } from 'manifold-3d';
 import type { Doc, DocNode, DriveSetting, RunSettings } from './types';
-import { componentOf, CONVEYOR_ROLLER, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
+import { CHAINS } from './chain';
+import { componentInfo, componentOf, CONVEYOR_ROLLER, getComponent, sprocketOf, type BatterySpec, type DcSpec, type DriverSpec, type ServoSpec, type StepperSpec } from './components';
 import { descendants, getNode, worldMatrix } from './doc';
 import type { GeometryEngine } from './kernel';
+import { jointSpeeds, planJoints, type JointPlan, type JointSpeed } from './jointmotion';
 import { rigidSets } from './joints';
 import { findLinkages, pinPairs, type Linkage } from './linkage';
 
@@ -29,15 +31,27 @@ export interface Axis {
   dir: Vector3;
 }
 
+/** An engine, or a motor sold with its own battery pack or controller: it pulls with a set torque up to its power, and needs no wiring in Run. */
+export interface EngineSpec {
+  kind: 'engine';
+  /** Speed with nothing to turn (its governor's, for an engine), and the most it pulls with (N·m). */
+  rpm: number;
+  torque: number;
+  watts?: number;
+  droop?: number;
+  /** Burns fuel, so it only turns one way. */
+  petrol: boolean;
+}
+
 export interface Driver {
   id: string;
   name: string;
-  spec: DriverSpec;
+  spec: DriverSpec | EngineSpec;
   axis: Axis;
   /** Nested pieces that turn: the shaft, the blades, the servo output. */
   rotors: string[];
-  /** + and - wire connections. */
-  terminals: [Vector3, Vector3];
+  /** + and - wire connections. None on an engine. */
+  terminals: [Vector3, Vector3] | null;
   group: number;
 }
 
@@ -99,6 +113,8 @@ export interface BeltDrive {
    * a conveyor's own roller), its centre, and the radius to the middle of the belt.
    */
   pulleys: { group: number; centre: Vector3; radius: number }[];
+  /** A roller chain: roller to roller, mm. */
+  pitch?: number;
   /** Its train, or -1 when nothing turns it. */
   train: number;
   /** Belt speed (mm/s, anticlockwise about `axis`) per rad/s of its train's first group. */
@@ -158,6 +174,8 @@ export interface Mechanism {
   trains: Train[];
   batteries: Battery[];
   packs: Pack[];
+  /** What moves on the design's joints, and what it moves with. */
+  joints: JointPlan;
   /** Things in the geometry that keep parts from working: gears that nearly mesh, and so on. */
   notes: string[];
 }
@@ -269,6 +287,11 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
     if (!n || !n.visible || isCutter(n)) continue;
     const c = componentOf(doc, id);
     const b = c?.behaviour;
+    const engineIs = b ? null : engineOf(doc, id);
+    if (engineIs) {
+      drivers.push({ ...engineIs, group: -1 });
+      continue;
+    }
     if (c && b) {
       const at = (p: number[]) => new Vector3(p[0], p[1], p[2]).applyMatrix4(c.frame);
       if (b.kind === 'battery') {
@@ -306,6 +329,10 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const setOf = (id: string) => sets.of.get(id);
   const sameSet = (a: string, b: string) => setOf(a) !== undefined && setOf(a) === setOf(b);
   const apart = (a: string, b: string) => setOf(a) !== undefined && setOf(b) !== undefined && setOf(a) !== setOf(b);
+  /** On a motor's own shaft, as a joint says: it turns with the shaft, unless the joint has a drive of its own. */
+  const onShaft = (id: string, d: Driver) => sets.free.some((j) => j.joint.kind === 'turn' && setOf(j.parts[0]) === setOf(id)
+    && (j.on === d.id || (j.on !== null && sameSet(j.on, d.id)) || (j.on === null && sets.ground.has(setOf(d.id) ?? -1)))
+    && (!j.joint.drive || !!j.joint.drive.motor) && sameAxis({ origin: j.at, dir: j.axis }, d.axis));
   /** Turning freely on it: touching it does not make one turn the other. */
   const freeOn = (a: string, b: string) => apart(a, b) || (!sameSet(a, b) && loose.has(pairKey(a, b)) && !gripped.has(pairKey(a, b)));
 
@@ -323,7 +350,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   try {
     // 1. each motor's output starts a turning group; bodies touching its shaft join it
     for (const d of drivers) {
-      const rotor = rotorSolid(doc, engine, d.rotors);
+      const rotor = d.rotors.length || d.spec.kind !== 'engine' ? rotorSolid(doc, engine, d.rotors) : shaftSolid(doc, engine, d.id);
       rotorSolids.push(rotor);
       let g = groups.find((x) => x.drivers.some((o) => sameAxis(drivers.find((k) => k.id === o)!.axis, d.axis)) && x.bodies.some((b) => Solids.gap(solids.get(b), rotor, TOUCH) < Infinity));
       if (!g) {
@@ -334,7 +361,7 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
       d.group = g.index;
       if (!rotor.solid) continue;
       for (const id of candidates) {
-        if (noTurn.has(id) || freeOn(id, d.id) || Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
+        if (noTurn.has(id) || (freeOn(id, d.id) && !onShaft(id, d)) || Solids.gap(solids.get(id), rotor, TOUCH) === Infinity) continue;
         const had = owner.get(id);
         if (had === undefined) {
           owner.set(id, g.index);
@@ -412,9 +439,12 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
             grow(g);
           }
         }
-        return { group: g ? g.index : -1, centre: line.origin, radius: r + t / 2 };
+        // a chain moves on by one roller for each tooth
+        const pitch = n.params.chain ? CHAINS[n.params.chain].pitch : 0;
+        const sprocket = pitch ? g?.bodies.map((q) => sprocketOf(doc, q)).find((s) => s && s.chain === n.params.chain && Math.abs(new Vector3().setFromMatrixPosition(s.frame).sub(line.origin).dot(axis)) < 3) : null;
+        return { group: g ? g.index : -1, centre: line.origin, radius: sprocket ? (sprocket.teeth * pitch) / (2 * Math.PI) : r + t / 2 };
       });
-      belts.push({ id, name: n.name, kind: 'belt', axis, pulleys, train: -1, speedPerOmega: 0 });
+      belts.push({ id, name: n.name, kind: 'belt', axis, pulleys, train: -1, speedPerOmega: 0, ...(n.params.chain ? { pitch: CHAINS[n.params.chain].pitch } : {}) });
     }
     for (const id of candidates) {
       const c = componentOf(doc, id);
@@ -535,7 +565,8 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   let found: ReturnType<typeof findLinkages>;
   try {
     found = findLinkages({
-      pairs, groups, owner, loose: new Set(boxes.keys()), boxes, servoTrains, names: (id) => doc.nodes[id]?.name ?? id,
+      // joints say how these move on each other
+      pairs: pairs.filter((p) => !apart(p.pinBody, p.holeBody)), groups, owner, loose: new Set(boxes.keys()), boxes, servoTrains, names: (id) => doc.nodes[id]?.name ?? id,
       still: new Set([...boxes.keys(), ...drivers.map((d) => d.id), ...batteries.map((b) => b.id)]),
       touching: (a, b) => Solids.gap(touchSolids.get(a), touchSolids.get(b), TOUCH) < Infinity,
     });
@@ -564,12 +595,41 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const isDriver = new Set(drivers.map((d) => d.id));
   const isBattery = new Set(batteries.map((b) => b.id));
   const wires = laidWires(doc).filter((w) => isDriver.has(w.driver) && isBattery.has(w.battery));
-  return { wires, linkages: found.linkages, drivers, groups, meshes, belts, trains, batteries, packs, notes: [...new Set(notes)] };
+  const joints = planJoints(doc, sets, groups);
+  return { wires, linkages: found.linkages, drivers, groups, meshes, belts, trains, batteries, packs, joints, notes: [...new Set(notes)] };
+}
+
+/** An engine, or a motor that brings its own power: its shaft, and what it pulls with. */
+function engineOf(doc: Doc, id: string): Omit<Driver, 'group'> | null {
+  const c = componentInfo(doc, id), power = c?.def.power?.(c.options);
+  if (!c || !power) return null;
+  const x = c.def.along === 'x', turns = power.turns ?? 1;
+  const dir = new Vector3(x ? turns : 0, 0, x ? 0 : turns).transformDirection(c.frame).normalize();
+  // (designs saved before its shaft was marked as turning still have it by name)
+  const rotors = descendants(doc, id).filter((d) => (doc.nodes[d]?.rotor || /^(keyed )?shaft$/i.test(doc.nodes[d]?.name ?? '')) && !hasRotorAncestor(doc, d, id));
+  const top = rotors.filter((r) => !rotors.includes(doc.nodes[r].parent ?? ''));
+  return {
+    id, name: doc.nodes[id].name, axis: { origin: new Vector3().setFromMatrixPosition(c.frame), dir }, rotors: top, terminals: null,
+    spec: { kind: 'engine', rpm: power.rpm, torque: power.torque, ...(power.watts ? { watts: power.watts } : {}), ...(power.droop ? { droop: power.droop } : {}), petrol: !!power.needsClutch },
+  };
+}
+
+/** Where an engine's shaft is, for one whose own shaft is not a piece of it. Caller deletes. */
+function shaftSolid(doc: Doc, engine: GeometryEngine, id: string): { solid: Manifold | null; box: Box3 } {
+  const c = componentInfo(doc, id), fit = c?.def.fit?.(c.options), box = new Box3();
+  if (!c || !fit?.shaft) return { solid: null, box };
+  const long = fit.to - fit.from, at = (fit.from + fit.to) / 2, x = c.def.along === 'x';
+  const m = c.frame.clone().multiply(new Matrix4().makeTranslation(x ? at : 0, 0, x ? 0 : at));
+  if (x) m.multiply(new Matrix4().makeRotationY(Math.PI / 2));
+  const solid = engine.cylinder(fit.shaft / 2, long, m), b = solid.boundingBox();
+  box.min.set(b.min[0], b.min[1], b.min[2]);
+  box.max.set(b.max[0], b.max[1], b.max[2]);
+  return { solid, box };
 }
 
 /** Bodies that turn without a joint: gears, and what sits on a motor's shaft. */
 export function turnsAlready(doc: Doc, engine: GeometryEngine, jointed: Set<string> = new Set()): Set<string> {
-  const any = Object.values(doc.nodes).some((n) => (n.kind === 'part' && (n.shape === 'gear' || n.shape === 'belt')) || (n.parent === null && componentOf(doc, n.id)?.behaviour));
+  const any = Object.values(doc.nodes).some((n) => (n.kind === 'part' && (n.shape === 'gear' || n.shape === 'belt')) || (n.parent === null && n.component && (componentOf(doc, n.id)?.behaviour || getComponent(n.component.id)?.power)));
   if (!any) return new Set();
   const mech = analyzeMechanism(doc, engine);
   // only what a motor turns: and where a joint says what turns there, what it does not name does not
@@ -736,6 +796,17 @@ function packBatteries(doc: Doc, engine: GeometryEngine, batteries: Battery[]): 
 
 const RPM = 60 / (2 * Math.PI);
 
+/**
+ * What a motor or engine pulls with at a speed (rad/s) about the way it turns,
+ * N·m. One of limited power pulls as hard as that allows; a plain electric one
+ * less and less up to its top speed.
+ */
+export function motorPull(d: { torque: number; watts?: number; droop?: number }, w: number, top: number, want = top): number {
+  if (!d.watts) return Math.max(-d.torque, Math.min(d.torque, (d.torque * (want - w)) / top));
+  const most = Math.min(d.torque, d.watts / Math.max(Math.abs(w), 1e-3));
+  return most * Math.max(-1, Math.min(1, (want - w) / ((d.droop ?? 0.2) * top)));
+}
+
 /** A DC motor as resistance, back-EMF constant, torque constant and friction, at its output. */
 export interface DcModel {
   R: number;
@@ -816,6 +887,8 @@ export interface DriverState {
   /** At its terminals. */
   volts: number;
   amps: number;
+  /** Engines: what it gives now, W. */
+  watts?: number;
   /** Output speed, signed about its axis. */
   rpm: number;
   /** Torque it delivers now, N·m. */
@@ -856,6 +929,8 @@ export interface TrainMotion {
   index: number;
   /** rad/s of the train's first group. */
   omega: number;
+  /** Turned by a joint's own drive, not by a motor on one of its shafts. */
+  byJoint?: boolean;
   servo?: { driver: string; group: number; rate: number; target: number; sweep: boolean };
 }
 
@@ -864,6 +939,8 @@ export interface RunState {
   groups: GroupState[];
   packs: PackState[];
   trains: TrainMotion[];
+  /** How fast each thing on a joint goes, in the plan's order. */
+  joints: JointSpeed[];
 }
 
 interface Supply {
@@ -877,6 +954,7 @@ interface Supply {
 
 function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
   const p = s.power ?? 'supply';
+  if (d.spec.kind === 'engine') return { pack: null, volts: p === 'off' ? null : 1, source: p === 'off' ? 'Switched off' : d.spec.petrol ? 'Petrol, full throttle' : 'Its own battery, full throttle' };
   if (p === 'off') return { pack: null, volts: null, source: 'Not connected' };
   if (s.duty !== undefined && s.duty <= 0) return { pack: null, volts: null, source: 'Switched off by the board' };
   if (p === 'supply') return { pack: null, volts: d.spec.volts, source: `Bench supply, ${d.spec.volts} V` };
@@ -942,7 +1020,9 @@ export function solveMechanism(m: Mechanism, settings: RunSettings | undefined):
     }
     return { index: p.index, volts: packV[p.index], amps, hours, warning };
   });
-  return { drivers: r.drivers, groups: r.groups, packs, trains: r.trains };
+  // trains no motor turns, but a joint's own drive does
+  const joints = jointSpeeds(m, r.trains, r.groups);
+  return { drivers: r.drivers, groups: r.groups, packs, trains: r.trains, joints };
 }
 
 /** How fast a belt runs, mm/s (positive anticlockwise about its axis), in a solved state. */
@@ -996,7 +1076,8 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
     // resisting torque from loads, reflected to the train's first group
     const loadRef = t.groups.reduce((s, g) => s + Math.abs(m.groups[g].ratio) * groupLoad[g], 0);
     const powered = ds.filter((d) => voltsOf(d) !== null);
-    const controlled = powered.filter((d) => d.spec.kind !== 'dc');
+    const engines = powered.filter((d): d is Driver & { spec: EngineSpec } => d.spec.kind === 'engine');
+    const controlled = powered.filter((d) => d.spec.kind !== 'dc' && d.spec.kind !== 'engine');
     const base = (d: Driver, extra: Partial<DriverState>): DriverState => {
       const sup = supplies.get(d.id)!;
       return {
@@ -1018,7 +1099,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
           if (d.spec.kind === 'dc') amps = V / dcModel(d.spec).R;
           else if (d.spec.kind === 'stepper') amps = Math.min(d.spec.amps, V / (2 * d.spec.ohms)) ** 2 * d.spec.ohms / (0.85 * V);
           else if (d.spec.kind === 'servo') amps = d.spec.stallAmps * Math.min(1, V / d.spec.volts);
-          else amps = d.spec.amps * (V / d.spec.volts) ** 1.5;
+          else if (d.spec.kind === 'fan') amps = d.spec.amps * (V / d.spec.volts) ** 1.5;
         }
         drivers.set(d.id, base(d, { status: V === null ? 'off' : 'jammed', amps, message: V === null ? supplies.get(d.id)!.problem : jammed }));
         const sup = supplies.get(d.id)!;
@@ -1098,10 +1179,14 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       continue;
     }
 
-    // DC motors only: A - B·ω - C·sign(ω) = 0 at the first group
+    // DC motors and engines only: A - B·ω - C·sign(ω) = 0 at the first group
     let A = 0, B = 0, C = loadRef + idleFriction;
     const models = new Map<string, DcModel>();
+    const turns = (d: Driver) => (drives[d.id]?.reverse && !(d.spec.kind === 'engine' && d.spec.petrol) ? -1 : 1);
+    /** What the engines give the first group at a speed of it. */
+    const pulls = (w: number) => engines.reduce((s, d) => { const kd = k(d) * turns(d); return s + kd * motorPull(d.spec, w * kd, d.spec.rpm / RPM); }, 0);
     for (const d of powered) {
+      if (d.spec.kind === 'engine') continue;
       const mdl = dcModel(d.spec as DcSpec);
       models.set(d.id, mdl);
       const s = drives[d.id]?.reverse ? -1 : 1;
@@ -1110,8 +1195,16 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       B += kd * kd * mdl.kt * mdl.ke / mdl.R;
       C += Math.abs(kd) * mdl.friction;
     }
-    const stalled = powered.length > 0 && Math.abs(A) <= C;
-    const omega = !powered.length || stalled ? 0 : (A - C * Math.sign(A)) / B;
+    const start = A + pulls(0);
+    const stalled = powered.length > 0 && Math.abs(start) <= C;
+    let omega = !powered.length || stalled ? 0 : (A - C * Math.sign(A)) / B;
+    if (engines.length && !stalled) {
+      // the faster it goes the less they pull: where that is all taken up by the load
+      const way = Math.sign(start);
+      let lo = 0, hi = Math.max(...powered.map((d) => (1.5 * (d.spec as DcSpec | EngineSpec).rpm) / RPM / Math.abs(k(d))));
+      for (let n = 0; n < 60; n++) { const mid = (lo + hi) / 2, w = way * mid; if (way * (A - B * w + pulls(w)) > C) lo = mid; else hi = mid; }
+      omega = way * (lo + hi) / 2;
+    }
     motion.omega = omega;
     for (const d of ds) {
       const V = voltsOf(d);
@@ -1119,6 +1212,14 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       const w = omega * k(d);
       if (V === null) {
         drivers.set(d.id, base(d, { rpm: w * RPM }));
+        continue;
+      }
+      if (d.spec.kind === 'engine') {
+        const kd = turns(d), torque = stalled ? d.spec.torque : Math.max(0, motorPull(d.spec, w * kd, d.spec.rpm / RPM));
+        drivers.set(d.id, base(d, {
+          status: stalled ? 'stalled' : 'running', rpm: w * RPM, torque, maxTorque: d.spec.torque, watts: torque * Math.abs(w),
+          message: stalled ? 'Stalled: the load is more than it can turn. Gear it down, or take some load off.' : undefined,
+        }));
         continue;
       }
       const mdl = models.get(d.id)!;
@@ -1141,7 +1242,7 @@ function evaluateAll(m: Mechanism, drives: Record<string, DriveSetting>, supplie
       groups[g].rpm = omega * m.groups[g].ratio * RPM;
       if (powered.length) {
         const kg = Math.abs(m.groups[g].ratio);
-        groups[g].maxLoad = Math.max(0, (Math.abs(A) - (C - kg * groupLoad[g])) / kg);
+        groups[g].maxLoad = Math.max(0, (Math.abs(start) - (C - kg * groupLoad[g])) / kg);
       }
     }
   }
@@ -1154,11 +1255,11 @@ const fmtV = (v: number) => `${Number(v.toFixed(2))} V`;
  * A copy of the design where a component body has its turning pieces taken
  * out, to draw the part that stays still while the rotor spins.
  */
-export function withoutRotors(doc: Doc, id: string): Doc {
+export function withoutRotors(doc: Doc, id: string, rotors?: string[]): Doc {
   const copy = structuredClone(doc);
   for (const d of descendants(copy, id)) {
     const n = copy.nodes[d];
-    if (!n?.rotor || !n.parent) continue;
+    if (!n?.parent || !(rotors ? rotors.includes(d) : n.rotor)) continue;
     const p = copy.nodes[n.parent];
     if (p.kind !== 'combine' || p.children.length < 2) continue;
     // a cut or intersection needs its first input; a join can lose any of them
@@ -1170,11 +1271,11 @@ export function withoutRotors(doc: Doc, id: string): Doc {
 
 const PLAYBACK_STEPS = [1, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001];
 
-/** How much to slow the motion down so the fastest part turns about once a second. */
+/** How much to slow the motion down so the fastest part turns about once a second, or twice when others go much slower. */
 export function playbackRate(setting: RunSettings['playback'], state: RunState | null): number {
   if (typeof setting === 'number' && setting > 0) return setting;
-  let fastest = 0;
-  for (const g of state?.groups ?? []) fastest = Math.max(fastest, Math.abs(g.rpm));
-  for (const d of state?.drivers.values() ?? []) fastest = Math.max(fastest, Math.abs(d.rpm));
-  return PLAYBACK_STEPS.find((f) => fastest * f <= 60) ?? PLAYBACK_STEPS[PLAYBACK_STEPS.length - 1];
+  const all = [...(state?.groups ?? []), ...(state?.drivers.values() ?? [])].map((x) => Math.abs(x.rpm))
+    .concat((state?.joints ?? []).filter((j) => !j.slides).map((j) => Math.abs(j.speed))).filter((v) => v > 0);
+  const fastest = Math.max(0, ...all), most = Math.min(...all) < fastest / 3 ? 120 : 60;
+  return PLAYBACK_STEPS.find((f) => fastest * f <= most) ?? PLAYBACK_STEPS[PLAYBACK_STEPS.length - 1];
 }

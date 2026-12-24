@@ -16,8 +16,9 @@
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
-import { gearLink, type PhysicsModel, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
+import { gearLink, type CoilRun, type PhysicsModel, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
 import { aboutAxis, principal, quatOf, type V3 } from './mass';
+import { motorPull } from '../core/mechanism';
 
 export type Rapier = typeof RAPIER_NS;
 type World = InstanceType<Rapier['World']>;
@@ -49,6 +50,8 @@ interface Seg {
   /** Where it started. */
   p0: Vector3;
   q0: Quaternion;
+  /** Another body's: a spring's end, which goes where what holds it goes. */
+  shared?: boolean;
 }
 
 /** A link between shafts as it runs. */
@@ -111,7 +114,7 @@ interface JointRun {
   rate: number;
   /** What its motor pulls with now, N·m, about its axis. */
   pull?: number;
-  /** A knuckle: the inertia its steering has to swing. */
+  /** A knuckle or a pedal: the inertia that has to swing. */
   load?: number;
   /** The upright pin a steering wheel turns about, and where it points now. */
   steer?: { engine: UnitJoint; knuckle: RigidBody; max: number; now: number };
@@ -174,9 +177,7 @@ export function motorTorque(d: PhysDrive, w: number, throttle: number): number {
   const T = d.motor!.torque, top = Math.max(Math.abs(d.speed), 1e-3), want = d.speed * throttle;
   // let go, it only drags a little
   if (!throttle) return (-0.12 * T * Math.max(-top, Math.min(top, w))) / top;
-  if (!d.motor!.power) return Math.max(-T, Math.min(T, (T * (want - w)) / top));
-  const most = Math.min(T, d.motor!.power / Math.max(Math.abs(w), 1e-3));
-  return most * Math.max(-1, Math.min(1, (want - w) / ((d.motor!.droop ?? 0.2) * top)));
+  return motorPull({ torque: T, watts: d.motor!.power, droop: d.motor!.droop }, w, top, want);
 }
 
 export class PhysicsWorld {
@@ -194,6 +195,7 @@ export class PhysicsWorld {
   private jointRuns: JointRun[] = [];
   readonly controls: Controls = { drive: null, steer: 0, keys: new Set() };
   private belts: { belt: PhysBelt; host: RigidBody; drive: RigidBody | null; support: RigidBody | null; runs: RigidBody[] }[] = [];
+  private beltGone: number[] = [];
   private noContact = new Set<string>();
   /** Rapier only runs the contact filter (hooks) when stepping with an event queue. */
   private events: InstanceType<Rapier['EventQueue']>;
@@ -212,7 +214,7 @@ export class PhysicsWorld {
 
   constructor(private R: Rapier, readonly model: PhysicsModel) {
     this.world = new R.World({ x: 0, y: 0, z: -model.gravity * 1000 });
-    const soft = model.bodies.some((b) => b.soft);
+    const soft = model.bodies.some((b) => b.soft && (!b.soft.coil || b.soft.coil.ends.some((e) => e < 0)));
     // fine enough to follow the fastest spin (about 3° a step), and soft parts' springs
     const fastest = Math.max(model.maxOmega, 1);
     let dt = Math.min(1 / 480, 0.05 / fastest);
@@ -224,13 +226,16 @@ export class PhysicsWorld {
     // sweeping every shape along its path keeps small fast things from passing through walls. What drives along has
     // steps short enough without it, and it takes most of the time of a machine of many parts
     if (model.joints.some((j) => j.way)) ip.maxCcdSubsteps = 0;
+    // the light free end of a spring carries all that is on it: firmer ground, so it does not sink in
+    if (model.bodies.some((b) => b.soft?.coil?.ends.some((e) => e < 0))) ip.contact_natural_frequency = 80;
     ip.numSolverIterations = soft || model.joints.length > 4 ? 8 : 4;
     this.events = new R.EventQueue(false);
     this.hooks = {
       filterContactPair: (_c1, _c2, b1, b2) => (this.noContact.has(pairKey(b1, b2)) ? null : R.SolverFlags.COMPUTE_IMPULSE),
       filterIntersectionPair: () => true,
     };
-    model.bodies.forEach((b) => this.segs.push(this.addBody(b)));
+    model.bodies.forEach((b) => this.segs.push(b.soft?.coil ? [] : this.addBody(b)));
+    for (const b of model.bodies) if (b.soft?.coil) this.segs[b.index] = this.addCoil(b, b.soft.coil);
     if (model.floor !== null) {
       // a slab with its top on the grid, as deep as it is wide, so anything below the grid is inside it and pushed up
       const S = Math.max(2000, model.size * 20);
@@ -247,11 +252,13 @@ export class PhysicsWorld {
     this.addGears();
     this.addBelts();
     this.addSoftSprings();
+    this.addCoilSprings();
     this.sortContacts();
     // assemblies drawn partly below the grid start standing on it: every part of one raised together, so joints still line up
     model.bodies.forEach((b, i) => {
       if (!b.lift) return;
       for (const seg of this.segs[i]) {
+        if (seg.shared) continue;
         const t = seg.rb.translation();
         seg.rb.setTranslation({ x: t.x, y: t.y, z: t.z + b.lift }, true);
       }
@@ -515,7 +522,7 @@ export class PhysicsWorld {
       this.world.propagateModifiedBodyPositionsToColliders();
       for (let i = 0; i < m.length; i++) for (let j = i + 1; j < m.length; j++) {
         const a = this.segs[m[i]]?.[0]?.rb, b = this.segs[m[j]]?.[0]?.rb;
-        if (!a || !b || this.noContact.has(pairKey(a.handle, b.handle))) continue;
+        if (!a || !b || a.handle === b.handle || this.noContact.has(pairKey(a.handle, b.handle))) continue;
         if (this.overlap(a, b)) this.noContact.add(pairKey(a.handle, b.handle));
       }
     }
@@ -619,11 +626,17 @@ export class PhysicsWorld {
     return (this.spinAbout(b.drive, axis) - this.spinAbout(b.support, axis)) * d.radius;
   }
 
+  /** How far a belt or chain has gone round since the start, mm. */
+  beltTravel(i: number): number {
+    return this.beltGone[i] ?? 0;
+  }
+
   /** The belts' runs follow their belt's body and move at the belt's speed. */
   private moveBelts() {
     const M = new Matrix4(), q = new Quaternion(), p = new Vector3(), dir = new Vector3(), arm = new Vector3();
     this.belts.forEach((b, i) => {
       const speed = this.beltSpeed(i);
+      this.beltGone[i] = (this.beltGone[i] ?? 0) + speed * this.dt;
       this.delta(b.belt.body, 0, M);
       M.decompose(p, q, tmpV);
       const t = b.host.translation(), w = b.host.angvel(), v = b.host.linvel();
@@ -649,7 +662,7 @@ export class PhysicsWorld {
     const R = this.R;
     for (const b of this.model.bodies) {
       const s = b.soft;
-      if (!s) continue;
+      if (!s || s.coil) continue;
       const segs = this.segs[b.index];
       const len = (s.t1 - s.t0) / s.segments;
       const axis = new Vector3(...s.axis);
@@ -678,6 +691,83 @@ export class PhysicsWorld {
         });
       }
     }
+  }
+
+  /** A coil spring's two ends: what each is held by, or a small ring of its own where it is free. */
+  private addCoil(b: PhysBody, coil: CoilRun): Seg[] {
+    const R = this.R, soft = b.soft!, axis = new Vector3(...soft.axis), { outer, wire, length } = coil.spec;
+    return coil.ends.map((held, e): Seg => {
+      const end = new Vector3(...soft.origin).addScaledVector(axis, (e ? 1 : -1) * length / 2);
+      const seg = held >= 0 && !this.model.bodies[held].soft ? this.segs[held][0] : null;
+      if (seg) return { ...seg, shared: true };
+      const { mass, com, inertia } = soft.pieces[e].mass, { moments, axes } = principal(inertia), [x, y, z, w] = quatOf(axes);
+      // a few grams of wire under kilograms: the engine only holds that up when the ring is as slow to move as a
+      // good part of what it carries. Its weight stays its own
+      const other = coil.ends[1 - e], load = other >= 0 && !this.model.bodies[other].fixed ? 0.5 * this.model.bodies[other].mass.mass : 0, more = Math.max(1, load / Math.max(mass, 1e-7));
+      const desc = R.RigidBodyDesc.dynamic().setTranslation(...com).setCanSleep(false).setLinearDamping(0.01).setAngularDamping(0.05).setGravityScale(1 / more)
+        .setAdditionalMassProperties(Math.max(mass, 1e-7) * more, ORIGIN, { x: Math.max(moments[0] * more, 1e-10), y: Math.max(moments[1] * more, 1e-10), z: Math.max(moments[2] * more, 1e-10) }, { x, y, z, w });
+      if (b.velocity) desc.setLinvel(...b.velocity);
+      const rb = this.world.createRigidBody(desc);
+      this.owner.set(rb.handle, b.index);
+      // open in the middle, so a rod can go through it
+      const N = 10, r = (outer - wire) / 2, q = new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), axis), mid = end.clone().addScaledVector(axis, (e ? -1 : 1) * wire).sub(new Vector3(...com));
+      const places = Array.from({ length: N }, (_, i) => {
+        const a = (2 * Math.PI * i) / N, turn = q.clone().multiply(new Quaternion().setFromAxisAngle(new Vector3(0, 0, 1), a));
+        return { at: mid.clone().add(new Vector3(r, 0, 0).applyQuaternion(turn)), turn };
+      });
+      const half = (outer / 2) * Math.tan(Math.PI / N);
+      this.addShape(R.ColliderDesc.compound(places.map(() => new R.Cuboid(wire / 2, half, wire)), places.map(({ at }) => ({ x: at.x, y: at.y, z: at.z })), places.map(({ turn: t }) => ({ x: t.x, y: t.y, z: t.z, w: t.w }))), rb, b);
+      const own: Seg = { rb, p0: new Vector3(...com), q0: new Quaternion() };
+      if (held >= 0) {
+        // on a soft part, the ring is fixed to the piece it sits on
+        const on = this.nearest(held, end), t = on.rotation();
+        this.world.createImpulseJoint(R.JointData.fixed(this.local(rb, end), { x: 0, y: 0, z: 0, w: 1 }, this.local(on, end), { x: -t.x, y: -t.y, z: -t.z, w: t.w }), rb, on, true).setContactsEnabled(false);
+      }
+      return own;
+    });
+  }
+
+  /** What pushes between a spring's two ends: along it, sideways, bent and twisted, each as stiff as its wire and coils make it. */
+  private addCoilSprings() {
+    const R = this.R;
+    for (const b of this.model.bodies) {
+      const s = b.soft, coil = s?.coil;
+      if (!s || !coil) continue;
+      const [A, B] = this.segs[b.index];
+      if (A.rb.handle === B.rb.handle || (A.rb.isFixed() && B.rb.isFixed())) continue;
+      const mid = new Vector3(...s.origin), D = coil.spec.outer - coil.spec.wire, L = coil.spec.length;
+      const j0 = this.world.createImpulseJoint(R.JointData.generic(this.local(A.rb, mid), this.local(B.rb, mid), { x: s.axis[0], y: s.axis[1], z: s.axis[2] }, 0 as never), A.rb, B.rb, true) as unknown as { rawSet: { jointSetLimits(h: number, axis: number, lo: number, hi: number): void }; bodySet: never; handle: number };
+      const joint = new R.SphericalImpulseJoint(j0.rawSet as never, j0.bodySet, j0.handle);
+      // two bodies on one spring still meet when it is squashed that far
+      joint.setContactsEnabled(true);
+      // the engine only knows a new body's mass once it has taken a step
+      const weights = [A.rb, B.rb].flatMap((rb, e) => (rb.isFixed() ? [] : [coil.ends[e] >= 0 ? this.model.bodies[coil.ends[e]].mass.mass : s.pieces[e].mass.mass]));
+      const m = 1 / weights.reduce((sum, w) => sum + 1 / Math.max(w, 1e-7), 0);
+      const along = coil.rate * 1000, side = (along * 0.696 * D * D) / (0.204 * L * L + 0.265 * D * D);
+      // a steel spring loses little each time it goes back and forth
+      const push = (axis: number, k: number, weight: number) => {
+        joint.configureMotorModel(axis, R.MotorModel.ForceBased);
+        joint.configureMotorPosition(axis, 0, k, 2 * 0.05 * Math.sqrt(k * weight));
+      };
+      push(R.JointAxis.LinX, along, m);
+      push(R.JointAxis.LinY, side, m);
+      push(R.JointAxis.LinZ, side, m);
+      push(R.JointAxis.AngX, coil.twist * 1000, m * D * D);
+      push(R.JointAxis.AngY, coil.bend * 1000, m * L * L);
+      push(R.JointAxis.AngZ, coil.bend * 1000, m * L * L);
+      // until its coils touch
+      j0.rawSet.jointSetLimits(j0.handle, 0, -coil.travel, L);
+    }
+  }
+
+  /** How much shorter than drawn a spring is now, mm (less than 0 when it is pulled longer), and how hard it pushes, N. */
+  coilReadout(i: number): { squash: number; push: number } | null {
+    const s = this.model.bodies[i]?.soft;
+    if (!s?.coil || this.segs[i].length < 2) return null;
+    const half = new Vector3(...s.axis).multiplyScalar(s.coil.spec.length / 2), o = new Vector3(...s.origin);
+    const a = o.clone().sub(half).applyMatrix4(this.moved(i, 0)), b = o.clone().add(half).applyMatrix4(this.moved(i, 1));
+    const squash = s.coil.spec.length - a.distanceTo(b);
+    return { squash, push: squash * s.coil.rate };
   }
 
   // ---------------------------------------------------------------- running
@@ -741,9 +831,17 @@ export class PhysicsWorld {
 
   /** Drives the design's joints: wheels at their speed, arms back and forth, or as the person at the controls asks. */
   private driveJoints(dt: number) {
-    const c = this.controls;
+    const c = this.controls, throttle = this.throttle();
+    this.brake(dt);
     for (const run of this.jointRuns) {
       const { joint: j, drive: d, engine } = run;
+      if (j.pedal) {
+        // a foot goes down in about a sixth of a second, and the pedal comes back as fast
+        const want = this.asked(j.pedal.does) * j.pedal.to, most = (Math.abs(j.pedal.to) / 0.16) * dt;
+        run.command += Math.max(-most, Math.min(most, want - run.command));
+        this.hold(run, 14);
+        continue;
+      }
       if (run.steer) {
         // turns to where it is asked at a hand's pace
         const s = run.steer, want = -s.max * Math.max(-1, Math.min(1, c.steer)), most = 1.6 * dt;
@@ -756,16 +854,13 @@ export class PhysicsWorld {
         const want = -j.knuckle * Math.sign(j.axis[2]) * Math.max(-1, Math.min(1, c.steer)), most = 1.6 * dt;
         run.command += Math.max(-most, Math.min(most, want - run.command));
         // stiff enough for it and the wheel it carries
-        run.load ??= this.model.joints.reduce((s, k) => (k.b === j.a ? s + Math.max(...principal(this.model.bodies[k.a].mass.inertia).moments) : s), Math.max(1, ...principal(this.model.bodies[j.a].mass.inertia).moments));
-        const k = run.load * 1.3 * (2 * Math.PI * 20) ** 2;
-        engine.configureMotorModel(this.R.MotorModel.ForceBased);
-        engine.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * run.load * 1.3));
+        this.hold(run, 20);
         continue;
       }
       if (!d) continue;
       if (d.mode === 'run') {
-        if (d.motor) { this.runMotor(run, d.rolls && c.drive !== null ? c.drive : 1, dt); continue; }
-        const speed = d.speed * (d.rolls && c.drive !== null ? c.drive : 1);
+        if (d.motor) { this.runMotor(run, d.rolls && throttle !== null ? throttle : 1, dt); continue; }
+        const speed = d.speed * (d.rolls && throttle !== null ? throttle : 1);
         // full force until it is within a tenth of its speed, then only what keeps it there
         engine.configureMotorVelocity(speed, d.force / Math.max(0.1 * Math.abs(d.speed), 1e-3));
         continue;
@@ -792,6 +887,53 @@ export class PhysicsWorld {
       const k = d.force / (j.kind === 'hinge' ? 0.02 : 1);
       const I = Math.max(1e-6, d.force / Math.max(j.kind === 'hinge' ? 60 : 2e4, 1e-6));
       engine.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * I));
+    }
+  }
+
+  /** Holds a joint where it is wanted, stiffly enough for it and what it carries to swing at so many times a second. */
+  private hold(run: JointRun, hertz: number) {
+    const j = run.joint, moment = (i: number) => Math.max(...principal(this.model.bodies[i].mass.inertia).moments);
+    run.load ??= this.model.joints.reduce((s, k) => (k.b === j.a ? s + moment(k.a) : s), Math.max(1, moment(j.a)));
+    const k = run.load * 1.3 * (2 * Math.PI * hertz) ** 2;
+    run.engine.configureMotorModel(this.R.MotorModel.ForceBased);
+    run.engine.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * run.load * 1.3));
+  }
+
+  /** How far whoever is at the controls wants a pedal pressed, 0 to 1. With nobody there, the machine runs by itself. */
+  private asked(does: 'throttle' | 'brake'): number {
+    const drive = this.controls.drive;
+    return Math.max(0, Math.min(1, does === 'throttle' ? drive ?? 1 : -(drive ?? 0)));
+  }
+
+  /** How far a pedal is pressed now, 0 to 1, from where it really is. Null when the design has none. */
+  pedal(does: 'throttle' | 'brake'): number | null {
+    let most: number | null = null;
+    for (const r of this.jointRuns) if (r.joint.pedal?.does === does) most = Math.max(most ?? 0, Math.min(1, Math.max(0, r.travelled / r.joint.pedal.to)));
+    return most;
+  }
+
+  /** What the motors that move the machine are asked for, -1 to 1: by the throttle pedal if there is one, else by the arrow keys. Null: nobody asks, so they run as the design sets them. */
+  private throttle(): number | null {
+    const drive = this.controls.drive, pedal = this.pedal('throttle'), stops = this.pedal('brake') !== null;
+    if (drive !== null && drive < 0) return stops ? pedal ?? 0 : drive;
+    return pedal ?? drive;
+  }
+
+  /** The brake pedals: pads that grip what they are on as hard as they are pressed, and never turn it back. */
+  private brake(dt: number) {
+    for (const p of this.jointRuns) {
+      const pedal = p.joint.pedal;
+      if (pedal?.does !== 'brake') continue;
+      const share = Math.min(1, Math.max(0, p.travelled / pedal.to));
+      if (share < 0.02) continue;
+      const on = this.jointRuns.filter((r) => r.joint.kind === 'hinge' && (pedal.on ? pedal.on.includes(r.joint.id ?? '') : !!r.joint.way));
+      for (const r of on) {
+        const w = this.jointSpeed(r), I = aboutAxis(this.model.bodies[r.joint.a].mass.inertia, r.joint.axis);
+        const J = -Math.sign(w) * Math.min((share * pedal.torque * NM * dt) / on.length, Math.abs(w) * I);
+        const v = this.axisOf(r.b, new Vector3(...r.joint.axis), new Vector3()).multiplyScalar(J);
+        r.a.applyTorqueImpulse({ x: v.x, y: v.y, z: v.z }, true);
+        r.b.applyTorqueImpulse({ x: -v.x, y: -v.y, z: -v.z }, true);
+      }
     }
   }
 
@@ -900,21 +1042,26 @@ export class PhysicsWorld {
   }
 
   private driveMotors(dt: number) {
+    const throttle = this.throttle();
     for (const run of this.motorRuns) {
       const m = this.model.motors[run.index];
-      if (m.dc) {
+      if (m.dc || m.engine) {
         const axis = this.axisOf(run.housing, run.axis0, new Vector3());
         const w = this.spinAbout(run.rotor, axis) - this.spinAbout(run.housing, axis);
-        const { R, ke, kt, friction } = m.dc;
         // at the controls, the arrow keys are its throttle
-        const drive = this.controls.drive, volts = m.way && drive !== null ? Math.abs(m.volts) * m.way * drive : m.volts;
-        const tau = (kt * (volts - ke * w)) / R - friction * Math.max(-1, Math.min(1, w / 2));
+        const drive = m.way ? throttle : null;
+        let tau: number;
+        if (m.engine) tau = m.volts ? motorTorque(m.way ? { ...m.engine, speed: Math.abs(m.engine.speed) * m.way } : m.engine, w, drive ?? 1) : 0;
+        else {
+          const { R, ke, kt, friction, air = 0 } = m.dc!, volts = m.way && drive !== null ? Math.abs(m.volts) * m.way * drive : m.volts;
+          tau = (kt * (volts - ke * w)) / R - friction * Math.max(-1, Math.min(1, w / 2)) - air * w * Math.abs(w);
+        }
         run.pull = tau;
         const J = axis.multiplyScalar(tau * NM * dt);
         run.rotor.applyTorqueImpulse({ x: J.x, y: J.y, z: J.z }, true);
         run.housing.applyTorqueImpulse({ x: -J.x, y: -J.y, z: -J.z }, true);
       } else if (m.stepper && run.joint && m.way) {
-        const drive = this.controls.drive;
+        const drive = throttle;
         (run.joint as never as UnitJoint).configureMotorVelocity(drive === null ? m.stepper.omega : Math.abs(m.stepper.omega) * m.way * drive, (m.stepper.torque * NM) / 0.2);
       } else if (m.servo && run.joint && m.servo.torque > 0) {
         // heads for its angle no faster than the servo turns; a sweeping one swings end to end

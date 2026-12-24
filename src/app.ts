@@ -43,12 +43,13 @@ import { createDrawTool } from './tools/draw-tool';
 import { createPipeTool } from './tools/pipe-tool';
 import { createConnectTool } from './tools/connect-tool';
 import { createCombineTool } from './tools/combine-tool';
+import { createMirrorTool } from './tools/mirror-tool';
 import { alignBodies, connect, roundFeatures, type AlignHow, type Box as AlignBox, type ConnectResult, type Fit } from './core/features';
 import { addMeshingGear, attachAll, autoConnect, buildBelt, nearSnap, placeOffTip, snapFit } from './core/build';
 import { VIEW_TITLE, viewAxes, workPlaneFor, worldPlaneFor, spacingText, type GridView, type WorkPlane } from './core/workplane';
 
 const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
-  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool,
+  edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool, mirror: createMirrorTool,
 };
 
 export type Mode = 'design' | 'run' | 'simulate' | 'physics';
@@ -74,6 +75,8 @@ interface PhysicsView {
   held: Set<string>;
   /** The arrow keys have been used, so the wheels do what they say instead of running by themselves. */
   driving: boolean;
+  /** Asked to run with nobody at the controls, for a machine with pedals. */
+  byItself?: boolean;
   /** The view goes along with a machine that drives about. */
   follow: boolean;
   /** The design and settings the world was built from. */
@@ -112,7 +115,9 @@ export class App {
   readonly assistant: AssistantBackend;
   settings: Settings = loadSettings();
   evalResult: EvalResult | null = null;
-  mode: Mode = 'design';
+/** Opens or closes the exploded view's panel. */
+  toggleExplode?: () => void;
+    mode: Mode = 'design';
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
   run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
@@ -238,6 +243,13 @@ export class App {
     this.viewport.applySnap();
     this.viewport.onFacePick = (kind, face) => (kind === 'fixed' ? this.addFixed(face) : this.addLoad(face));
     this.viewport.onMoved = (id) => this.offerSnap(id);
+    // a click on a pedal presses it for as long as it is held
+    this.viewport.onPress = (body, down) => {
+      const does = this.physics.model?.joints.find((j) => j.a === body && j.pedal)?.pedal?.does;
+      if (!does) return false;
+      this.holdControl(does === 'throttle' ? 'up' : 'down', down);
+      return true;
+    };
     this.store.subscribe((e) => {
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
       // an offer is for the design as it was: any change takes it away
@@ -663,7 +675,7 @@ export class App {
       return;
     }
     const doc = this.store.doc;
-    const stamp = JSON.stringify([doc.order, doc.nodes]);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.joints ?? null, doc.links ?? null]);
     if (!this.run.mech || stamp !== this.run.stamp) {
       this.run.mech = analyzeMechanism(doc, this.engine);
       this.run.stamp = stamp;
@@ -770,6 +782,8 @@ export class App {
       p.world.setGravity(physicsSettings(this.store.doc).gravity);
       p.error = null;
       this.viewport.showPhysics(p.model, p.world);
+      // a machine with a throttle pedal waits for a foot on it
+      if (this.pedals().up && !p.byItself) p.driving = true;
       this.viewport.setPhysicsFollow(p.follow);
       this.workControls();
     } catch (e) {
@@ -778,10 +792,17 @@ export class App {
     }
   }
 
+  /** The arrow key that presses a pedal of the machine, and what each pedal does. */
+  pedals(): { up: boolean; down: boolean } {
+    const does = (d: string) => !!this.physics.model?.joints.some((j) => j.pedal?.does === d);
+    return { up: does('throttle'), down: does('brake') };
+  }
+
   /** Starts again from the design's own pose. */
   restartPhysics() {
     if (this.mode !== 'physics' || !this.physics.engine) return;
     this.physics.driving = false;
+    this.physics.byItself = false;
     this.buildPhysics(this.physics.stamp);
     this.emit();
   }
@@ -795,7 +816,7 @@ export class App {
   /** Whether a key works the machine that is running: an arrow for wheels, or a letter a joint is moved with. */
   worksMachine(key: string): boolean {
     const joints = this.physics.model?.joints ?? [];
-    if (key === 'up' || key === 'down') return joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
+    if (key === 'up' || key === 'down') return this.pedals()[key] || joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
     if (key === 'left' || key === 'right') return joints.some((j) => j.steer || j.knuckle);
     return joints.some((j) => j.drive?.keys?.includes(key));
   }
@@ -815,7 +836,7 @@ export class App {
   /** Lets go of everything, and with `byItself` hands the wheels back to the speeds set in the design. */
   releaseControls(byItself = false) {
     this.physics.held.clear();
-    if (byItself) this.physics.driving = false;
+    if (byItself) { this.physics.driving = false; this.physics.byItself = true; }
     this.workControls();
     if (byItself) this.emit();
   }
@@ -1546,7 +1567,7 @@ export class App {
     return id;
   }
 
-  patternSelected(type: Exclude<PatternSpec['type'], 'places'>) {
+  patternSelected(type: 'linear' | 'circular') {
     const sel = this.store.selection;
     if (!sel.length) {
       toast('Select the bodies to pattern first.');
@@ -1556,8 +1577,8 @@ export class App {
     const size = box ? box.getSize(new Vector3()) : new Vector3(20, 20, 20);
     const spec: PatternSpec = type === 'linear'
       ? { type, count: 3, step: [Number((size.x + 10).toFixed(2)), 0, 0] }
-      : type === 'circular' ? { type, count: 6, axis: 'z', angle: 360 } : { type, plane: 'yz' };
-    const id = this.tryApply(type === 'mirror' ? 'Mirror' : 'Pattern', (d) => createPattern(d, sel, spec, type === 'linear' ? undefined : [0, 0, 0]));
+      : { type, count: 6, axis: 'z', angle: 360 };
+    const id = this.tryApply('Pattern', (d) => createPattern(d, sel, spec, type === 'linear' ? undefined : [0, 0, 0]));
     if (id) this.store.select([id]);
   }
 

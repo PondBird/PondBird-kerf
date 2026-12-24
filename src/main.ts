@@ -11,6 +11,7 @@ import { createProperties } from './ui/properties';
 import { createLegend, createSimPanel } from './ui/simpanel';
 import { createRunPanel } from './ui/runpanel';
 import { createPhysicsPanel } from './ui/physicspanel';
+import { createExplodePanel } from './ui/explodepanel';
 import { CONTROL_KEYS, createDrivePad } from './ui/drivepad';
 import { costSummary, createCostPanel } from './ui/costpanel';
 import { createAssistant } from './ui/assistant';
@@ -171,7 +172,7 @@ async function start() {
     svgIcon(ICONS.route, 16), h('strong', {}, 'Route'), cableSelect, routeInfo,
     h('button', { class: 'btn small', type: 'button', onclick: () => app.cancelRoute() }, 'Cancel'));
   // the settings of the building tool in use (round edges, drill, draw, connect)
-  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', pipe: 'pipe', connect: 'connect', combine: 'union' } as const;
+  const TOOL_ICON = { edges: 'fillet', drill: 'drill', draw: 'draw', pipe: 'pipe', connect: 'connect', combine: 'union', mirror: 'mirror' } as const;
   let shownLabel = '';
   const toolHost = h('div', { class: 'tool-bar-slot' });
   const toolTitle = h('strong', {});
@@ -195,7 +196,8 @@ async function start() {
     h('button', { class: 'btn small', type: 'button', title: 'Esc', onclick: () => app.dismissAttach() }, 'Not now'));
   const drivePad = createDrivePad(app);
   let shownTool: unknown = null;
-  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, drivePad.el, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
+  const explodeSlot = h('div', { class: 'explode-slot' });
+  const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, drivePad.el, explodeSlot, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const work = h('div', { class: 'work' }, left, stage, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
@@ -208,6 +210,9 @@ async function start() {
     openMarkingMenu(app, commands, e.clientX, e.clientY);
   };
   mountGuide(app, stage);
+  const explodePanel = createExplodePanel(app);
+  explodeSlot.replaceChildren(explodePanel.el);
+  app.toggleExplode = explodePanel.toggle;
   app.viewport.onMeasure = (text) => app.setStatus(text ?? '');
 
   let assistantOpen = storage.get('kerf.assistant') !== 'closed';
@@ -324,13 +329,13 @@ async function start() {
     if (p.error) return p.error;
     if (!p.engine) return 'Loading the physics engine…';
     if (!p.playing) return 'Paused. Press Space or Play to carry on.';
-    if (p.model?.driven !== null && p.model?.driven !== undefined) return 'Drive with the arrow keys. Drag a part to pull it; drag empty space to turn the view.';
+    if (p.model?.driven !== null && p.model?.driven !== undefined) return app.pedals().up ? `Hold the Up arrow, or the throttle pedal itself, to go${app.pedals().down ? '; the Down arrow or the brake pedal to stop' : ''}. Left and Right steer.` : 'Drive with the arrow keys. Drag a part to pull it; drag empty space to turn the view.';
     if (p.model?.joints.some((j) => j.drive?.keys)) return 'Hold the keys shown to move its parts. Drag a part to pull it; drag empty space to turn the view.';
     return 'Drag a part to pull it; drag empty space to turn the view. Restart puts everything back.';
   }
   function runHint() {
     const m = app.run.mech;
-    if (!m?.drivers.length) return 'Add a motor, servo or fan from Components to see it run.';
+    if (!m?.drivers.length && !app.run.state?.joints.some((j) => j.speed)) return 'Add a motor, engine, servo or fan from Components to see it run.';
     if (!app.run.playing) return 'Paused. Press Space or Play to carry on.';
     const rate = app.run.rate;
     return `${rate === 1 ? 'Shown at real speed' : `Shown ${Math.round(1 / rate).toLocaleString('en')} times slower than real life so you can follow it`}. Choose power, speeds and loads on the left.`;
@@ -377,6 +382,7 @@ async function start() {
       case 'Escape':
         if (navbar.cancel()) { /* Look at is off */ }
         else if (app.tool) app.toolEscape();
+        else if (app.viewport.exploded) app.viewport.endExplode();
         else if (app.routing) app.cancelRoute();
         else if (app.mounting) app.cancelMount();
         else if (app.facePick) app.setFacePick(null);

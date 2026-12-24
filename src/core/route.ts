@@ -1175,7 +1175,7 @@ function terminalsOf(scene: RouteScene, doc: Doc, id: string): { kind: 'battery'
     };
   }
   const d = m.drivers.find((x) => x.id === id);
-  if (d) {
+  if (d?.terminals) {
     const plus = v3(d.terminals[0]), minus = v3(d.terminals[1]);
     return {
       kind: 'driver',

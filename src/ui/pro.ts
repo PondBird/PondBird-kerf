@@ -46,7 +46,7 @@ export function proFeatures(daily = 2, monthly = 15): HTMLElement {
     item('sparkle', 'The design assistant',
       `Describe a part and Claude builds it, checks it and runs the stress test. ${limit}. Haiku 5.5 gives about 20 times as many, for small edits and questions; Opus 5.5 about half as many.`),
     item('motor', 'Every component',
-      'Gear motors, servos and steppers, Arduino and Raspberry Pi boards, sensors, couplings, T-slot frame and the conveyor belt. Free accounts have the basics: a small motor, bearings, screws, nuts, washers, standoffs, a battery, an LED and a button.'),
+      'Gear motors, servos and steppers, Arduino and Raspberry Pi boards, sensors, couplings, T-slot frame and the conveyor belt. Free accounts have the basics: a small motor, bearings, screws, springs, nuts, washers, standoffs, a battery, an LED and a button.'),
     item('designs', 'The designs gallery',
       'Publish your designs, open and download other people\'s, and give the ones you like a thumbs up.'));
 }

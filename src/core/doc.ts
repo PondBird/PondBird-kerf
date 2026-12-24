@@ -6,6 +6,7 @@ import { PATH_CORNERS, PIPE_ENDS, SCULPT_KINDS, SECTION_KINDS, SHAPE_TYPES, isGr
 import { cleanPath, pathLength, signedArea2 } from './curves';
 import { DEFAULT_MATERIAL, isMaterialId } from './materials';
 import { CHAINS, CHAIN_SIZES } from './chain';
+import { coilProblem } from './helix';
 import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
 import { missingGlyphs } from './font';
 
@@ -18,6 +19,7 @@ export const SHAPE_LABEL: Record<ShapeType, string> = {
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
   wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
   pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep', sculpt: 'Sculpt',
+  thread: 'Screw thread', spring: 'Spring',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -44,6 +46,8 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'star': return { sides: 5, outer_diameter: 40, inner_diameter: 18, height: 5 };
     case 'text': return { text: 'KERF', letter_height: 10, height: 2 };
     case 'section': return { section: 'angle', width: 20, height: 20, thickness: 3, length: 100, corner_radius: 0 };
+    case 'thread': return { diameter: 6, pitch: 1, length: 20 };
+    case 'spring': return { outer_diameter: 15, wire_diameter: 1.5, length: 40, turns: 8 };
     case 'belt': return { pulleys: [[0, 0, 15], [100, 0, 15]], width: 40, thickness: 2 };
     case 'pipe': return { path: [[0, 0, 0], [50, 0, 0], [80, 30, 20], [80, 70, 20]], diameter: 10, wall: 1.5, ends: 'open', corners: 'smooth', bend_radius: 15 };
     case 'loft': return {
@@ -98,6 +102,8 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   loft: ['profiles', 'smooth', 'wall', 'open_top'],
   profile_sweep: ['points', 'holes', 'corners', 'bend_radius', 'path'],
   sculpt: ['items', 'blend', 'detail'],
+  thread: ['diameter', 'pitch', 'length'],
+  spring: ['outer_diameter', 'wire_diameter', 'length', 'turns'],
 };
 
 function pos(name: string, v: unknown): number {
@@ -390,6 +396,24 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       if (out.detail > 0 && out.detail < 0.05) throw new Error('detail must be at least 0.05 mm (or 0 to choose it by the size)');
       break;
     }
+    case 'thread': {
+      out.diameter = pos('diameter', p.diameter);
+      out.pitch = pos('pitch', p.pitch);
+      out.length = pos('length', p.length);
+      if (out.pitch > out.diameter / 2) throw new Error(`pitch must be at most half the diameter (${fmtMm(out.diameter / 2)} mm)`);
+      if (out.length / out.pitch > 400) throw new Error('That thread goes round more than 400 times: make it coarser or shorter');
+      break;
+    }
+    case 'spring': {
+      out.outer_diameter = pos('outer_diameter', p.outer_diameter);
+      out.wire_diameter = pos('wire_diameter', p.wire_diameter);
+      out.length = pos('length', p.length);
+      out.turns = pos('turns', p.turns);
+      if (out.turns > 100) throw new Error('turns must be at most 100');
+      const wrong = coilProblem({ outer: out.outer_diameter, wire: out.wire_diameter, length: out.length, turns: out.turns });
+      if (wrong) throw new Error(wrong[0].toUpperCase() + wrong.slice(1));
+      break;
+    }
     case 'belt': {
       out.width = pos('width', p.width);
       out.thickness = pos('thickness', p.thickness);
@@ -517,7 +541,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
   gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
-  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu',
+  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu', thread: 'thr', spring: 'spr',
 };
 
 export function newId(doc: Doc, kind: string): string {
@@ -817,8 +841,8 @@ export function normalizePattern(p: PatternSpec): PatternSpec {
   }
 }
 
-/** origin is the world point the pattern's axis or mirror plane passes through. */
-export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, origin?: Vec3, name?: string): string {
+/** origin is the world point the pattern's axis or mirror plane passes through; rotation turns that axis or plane, in the parent's frame. */
+export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, origin?: Vec3, name?: string, rotation: Vec3 = [0, 0, 0]): string {
   const ids = [...new Set(sourceIds)];
   if (ids.length === 0) throw new Error('Pick at least one body to pattern');
   const parent = checkSameParent(doc, ids);
@@ -837,7 +861,7 @@ export function createPattern(doc: Doc, sourceIds: string[], spec: PatternSpec, 
   const group: PatternNode = {
     id, kind: 'pattern', pattern, children: [],
     name: uniqueName(doc, name?.trim() || `${label} of ${first.name}`),
-    parent, position: localOrigin, rotation: [0, 0, 0], visible: true,
+    parent, position: localOrigin, rotation: [...rotation], visible: true,
     material: first.material, color: first.color ?? null,
   };
   adoptChildren(doc, group, ids, parent);
@@ -930,8 +954,24 @@ export function ungroup(doc: Doc, id: string): string[] {
       released.push(c);
     }
   } else {
+    if (g.pattern.type === 'mirror' && g.pattern.alone) throw new Error('This is one part already: the mirror image of another. Delete it if you do not want it.');
     if (g.pattern.type === 'mirror') {
-      throw new Error('A mirror cannot be split into separate parts, because a mirrored copy is not a moved copy. Delete the mirror to keep only the original.');
+      // the other half stays a mirror image, as a body of its own
+      const other = duplicate(doc, id);
+      const twin = getNode(doc, other) as PatternNode;
+      twin.pattern = { ...g.pattern, alone: true };
+      if (g.kg !== undefined) twin.kg = g.kg / 2;
+      for (const c of g.children) {
+        const child = getNode(doc, c), t = decompose(gm.clone().multiply(localMatrix(child)));
+        child.position = t.position; child.rotation = t.rotation; child.parent = g.parent;
+        released.push(c);
+      }
+      if (g.kg !== undefined && g.children.length === 1) getNode(doc, g.children[0]).kg = g.kg / 2;
+      siblings.splice(siblings.indexOf(id), 1, ...released);
+      released.push(other);
+      delete doc.nodes[id];
+      pruneSim(doc);
+      return released;
     }
     if (g.pattern.type === 'places' && g.pattern.places.some((q) => q.slice(6, 9).some((v) => v !== 1) || q[11] || q[12])) {
       throw new Error('These copies are sized and curved to fit the surface one by one, so they cannot be split into separate parts.');

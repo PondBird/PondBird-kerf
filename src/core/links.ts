@@ -213,7 +213,13 @@ export function letLinksDrive(doc: Doc, engine: GeometryEngine, guessed: Set<str
   if (!guessed.size) return;
   const shaftOf = shaftFinder(doc, engine);
   const linked = new Set((doc.links ?? []).flatMap((l) => l.parts.map((p) => shaftOf(p)?.joint?.id)));
-  for (const j of doc.joints ?? []) if (guessed.has(j.id) && (linked.has(j.id) || j.parts.some((p) => turning.has(p)))) delete j.drive;
+  // on a motor's shaft, or geared to one: seen without the drives they were only given in case
+  let driven = new Set<string>();
+  if (Object.values(doc.nodes).some((n) => n.component)) {
+    const mech = analyzeMechanism({ ...doc, joints: (doc.joints ?? []).map((j) => (guessed.has(j.id) ? { ...j, drive: undefined } : j)) }, engine);
+    driven = new Set(mech.groups.filter((g) => mech.trains[g.train]?.drivers.length).flatMap((g) => g.bodies));
+  }
+  for (const j of doc.joints ?? []) if (guessed.has(j.id) && (linked.has(j.id) || j.parts.some((p) => turning.has(p) || driven.has(p)))) delete j.drive;
 }
 
 const WORDS: Record<JointLink['kind'], string> = { gears: 'meshes with', chain: 'drives', belt: 'drives', differential: 'shares its turning between', rack: 'pushes', screw: 'moves' };

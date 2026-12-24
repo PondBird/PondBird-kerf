@@ -5,8 +5,8 @@
  * Parts list (a longer shaft, a different extrusion length...).
  *
  * Every component is built in its own frame (see `origin`) and then placed.
- * Internal details (windings, threads, chips) are left out: the outside shape is
- * what matters for mounts, clearances and enclosures.
+ * Internal details (windings, chips) are left out: the outside shape is what
+ * matters for mounts, clearances and enclosures.
  */
 import { Matrix4, Vector3 } from 'three';
 import type { Doc, Vec2, Vec3 } from './types';
@@ -14,6 +14,7 @@ import { combine, composeMatrix, createDoc, createPattern, decompose, descendant
 import { pitchRadius } from './chain';
 import { holeSpec } from './holes';
 import { DRIVE_COMPONENTS } from './drive-components';
+import { SCREW, SPRING } from './screw-spring';
 import { STEEL, block, body, cut, cyl, finish, hexagon, join, part, rotor, round } from './component-kit';
 
 export type ComponentCategory = 'Motors' | 'Drivetrain' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
@@ -26,6 +27,8 @@ export interface ComponentOption {
   default: string;
   /** Sold cut to length: any number from one to the other will do, and `values` are the usual ones. */
   range?: [number, number];
+  /** What the number counts, where that is not millimetres: '' for a plain number. */
+  unit?: string;
 }
 
 /** What pushes, for a motor or engine: its hardest pull (N·m), its speed with nothing to turn, its power. */
@@ -205,6 +208,8 @@ export interface ComponentDef {
   mass?(o: Record<string, string>): number;
   power?(o: Record<string, string>): PowerSpec;
   /** The teeth it has for a roller chain, about its own Z at its origin. */
+  /** What it does at these sizes, in a sentence, for the person choosing them. */
+  words?(o: Record<string, string>): string;
   sprocket?(o: Record<string, string>): { chain: string; teeth: number };
   fit?(o: Record<string, string>): FitSpec;
   bolts?(o: Record<string, string>): BoltSpec;
@@ -461,7 +466,7 @@ function circle(d: number, n = 32): Vec2[] {
  * Kerf Pro (see src/ui/pro.ts, which lists these in words).
  */
 export const FREE_COMPONENTS: ReadonlySet<string> = new Set([
-  'dc-motor-130', 'ball-bearing', 'socket-head-screw', 'hex-nut', 'washer', 'standoff', 'battery', 'led-5mm', 'push-button',
+  'dc-motor-130', 'ball-bearing', 'screw', 'socket-head-screw', 'hex-nut', 'washer', 'spring', 'standoff', 'battery', 'led-5mm', 'push-button',
 ]);
 
 export const COMPONENTS: ComponentDef[] = [
@@ -597,6 +602,7 @@ export const COMPONENTS: ComponentDef[] = [
       return { face: B / 2, into: -1, pocket: { d: D, depth: B, through: round(d + 0.35 * (D - d)) } };
     },
   },
+  SCREW,
   {
     id: 'socket-head-screw',
     name: 'Socket head cap screw',
@@ -646,6 +652,7 @@ export const COMPONENTS: ComponentDef[] = [
       return body(doc, `${o.size} washer`, [w], STEEL);
     },
   },
+  SPRING,
   {
     id: 'shaft-coupling',
     name: 'Shaft coupling',

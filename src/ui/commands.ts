@@ -92,7 +92,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'create.shapes', label: 'More shapes…', icon: 'plus', group: 'Create', hint: 'Wedges, polygons, text and more', also: 'gallery primitives', enabled: design, run: () => openShapes(app) },
     { id: 'create.pattern', label: 'Pattern in a row', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts', also: 'array copy linear', enabled: selected, run: () => app.patternSelected('linear') },
     { id: 'create.circular', label: 'Pattern around', icon: 'pattern', group: 'Create', hint: 'Repeat the selected parts in a circle', also: 'array circular polar', enabled: selected, run: () => app.patternSelected('circular') },
-    { id: 'create.mirror', label: 'Mirror', icon: 'pattern', group: 'Create', hint: 'Mirror the selected parts', also: 'symmetry', enabled: selected, run: () => app.patternSelected('mirror') },
+    { id: 'create.mirror', label: 'Mirror', key: 'Shift+M', icon: 'mirror', group: 'Create', hint: 'Make the other half of a part across any flat face: half a cylinder becomes a full one', also: 'symmetry reflect flip half other side copy', enabled: design, run: () => app.startTool('mirror') },
     // modify
     { id: 'modify.presspull', label: 'Press Pull', key: 'Q', icon: 'pushpull', group: 'Modify', hint: 'Drag a face to make a part longer, shorter or wider, or a hole bigger', also: 'push pull offset face diameter hole wall', enabled: design, run: pushPull },
     { id: 'modify.fillet', label: 'Fillet', key: 'F', icon: 'fillet', group: 'Modify', hint: 'Round edges, straight or curved', also: 'round edge radius', enabled: design, run: () => app.startTool('edges', { startKind: 'round' }) },
@@ -121,6 +121,7 @@ export function createCommands(app: App, more: { openToolbox: () => void }): Com
     { id: 'view.ortho', label: 'Orthographic / perspective', icon: 'ortho', group: 'View', hint: 'Switch the camera projection', also: 'parallel projection', run: () => { app.viewport.setProjection(!app.viewport.isOrtho); app.emit(); } },
     style('shaded', 'Shaded'), style('edges', 'Shaded with visible edges'), style('wireframe', 'Wireframe'),
     { id: 'display.seethrough', label: 'See-through', key: 'X', icon: 'seethrough', group: 'View', hint: 'Make every body see-through to look inside it, with its edges still drawn', also: 'transparent x-ray xray ghost inside hidden lines', run: () => toggleSeeThrough(app) },
+    { id: 'view.explode', label: 'Explode', key: 'Shift+X', icon: 'explode', group: 'View', hint: 'Spread the parts out to see how they fit together; the design stays as it is', also: 'exploded view apart assembly spread separate zoom parts out', run: () => app.toggleExplode?.() },
     { id: 'view.grid', label: 'Ground grid on or off', icon: 'grid', group: 'View', hint: 'The grid on the ground', run: () => { app.viewport.setGroundGrid(!app.viewport.groundGridVisible); app.emit(); } },
     // edit
     { id: 'edit.undo', label: 'Undo', key: 'Ctrl+Z', icon: 'undo', group: 'Edit', hint: 'Undo the last change', enabled: () => app.store.canUndo, run: () => app.store.undo() },

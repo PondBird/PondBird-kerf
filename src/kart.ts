@@ -45,12 +45,19 @@ export const KART = {
     { ref: 'steering_wheel', name: 'Steering wheel', component: 'steering-wheel', at: up(420), turn: [-48.93, 0, 0] },
     // the driver
     { ref: 'seat', name: 'Seat', component: 'kart-seat', at: [0, -80, 106] },
-    { ref: 'pedals', name: 'Pedal', shape: 'box', size: [60, 5, 150], at: [120, -710, 176], turn: [8, 0, 0], corner_radius: 2, mirror: 'x', color: STEEL, material: 'steel' },
+    // the pedals: each on a sleeve that turns on the pedal tube, held in place by a collar either side; the right foot has the throttle
+    { ref: 'throttle_pedal', name: 'Throttle pedal', shape: 'tube', outer_diameter: 31, inner_diameter: 25.6, from: [-136, -700, 'rail_z'], to: [-104, -700, 'rail_z'], add: [{ shape: 'extrude', plane: 'right', points: [[-704.1, 'rail_z+14.2'], [-692.2, 'rail_z+12.5'], [-670.1, 'rail_z+169.5'], [-682.0, 'rail_z+171.2']], span: [-126, -114] }, { shape: 'box', size: [64, 5, 83], at: [-120, -672.6, 'rail_z+134'], turn: [-8, 0, 0] }], color: STEEL, material: 'steel' },
+    { ref: 'brake_pedal', name: 'Brake pedal', shape: 'tube', outer_diameter: 31, inner_diameter: 25.6, from: [104, -700, 'rail_z'], to: [136, -700, 'rail_z'], add: [{ shape: 'extrude', plane: 'right', points: [[-704.1, 'rail_z+14.2'], [-692.2, 'rail_z+12.5'], [-670.1, 'rail_z+169.5'], [-682.0, 'rail_z+171.2']], span: [114, 126] }, { shape: 'box', size: [64, 5, 83], at: [120, -672.6, 'rail_z+134'], turn: [-8, 0, 0] }], color: STEEL, material: 'steel' },
+    { ref: 'pedal_collars', name: 'Pedal collar', shape: 'tube', outer_diameter: 31, inner_diameter: 25, from: ['x-4', -700, 'rail_z'], to: ['x+4', -700, 'rail_z'], repeat: { x: [-141, -99, 99, 141] }, color: DARK, material: 'steel' },
+    { ref: 'throttle_cable', name: 'Throttle cable', shape: 'pipe', path: [[-120, -660, 140.5], [-120, -618, 140.5], [-120, -588, 110], [-120, -545, 92], [-150, -430, 92], [-225, -240, 109], [-225, 130, 109], [-196, 206, 150], [-150, 236, 267], [-106, 236, 267]], diameter: 5, corners: 'bend', bend_radius: 25, color: DARK, material: 'nylon' },
+    { ref: 'brake_cable', name: 'Brake cable', shape: 'pipe', path: [[120, -660, 140.5], [120, -618, 140.5], [120, -588, 110], [110, -540, 80], [60, -400, 80], [-190, -330, 80], [-236, -235, 109], [-236, 470, 109], [-200, 560, 112], [-168, 656, 130]], diameter: 5, corners: 'bend', bend_radius: 25, color: DARK, material: 'nylon' },
     { ref: 'bumper', name: 'Front bumper', shape: 'pipe', path: [[-120, -774, 90], [-120, -850, 105], [120, -850, 105], [120, -774, 90]], diameter: 25, wall: 2, corners: 'bend', bend_radius: 45, color: RED, material: 'steel' },
     { ref: 'side_bars', name: 'Side bar', shape: 'pipe', path: [['rail+15', 380, 'rail_z'], [400, 330, 110], [400, -190, 110], ['rail+15', -220, 'rail_z']], diameter: 25, wall: 2, corners: 'bend', bend_radius: 60, mirror: 'x', color: RED, material: 'steel' },
     // the brake: a disc on the axle and a caliper on the frame
     { ref: 'brake_disc', name: 'Brake disc', shape: 'cylinder', diameter: 180, from: [-152, 'rear_y', 'RR'], to: [-148, 'rear_y', 'RR'], add: [{ shape: 'cylinder', diameter: 50, from: [-149, 'rear_y', 'RR'], to: [-120, 'rear_y', 'RR'] }], cut: [{ shape: 'cylinder', diameter: 25.5, from: [-160, 'rear_y', 'RR'], to: [-110, 'rear_y', 'RR'] }, { shape: 'cylinder', diameter: 24, from: [-160, 'rear_y+50*cos(i*60)', 'RR+50*sin(i*60)'], to: [-140, 'rear_y+50*cos(i*60)', 'RR+50*sin(i*60)'], repeat: 6 }], color: '#aab1b6', material: 'steel' },
-    { ref: 'caliper', name: 'Brake caliper', shape: 'box', from: [-176, 655, 118], to: [-124, 707, 178], edge_radius: 3, cut: [{ shape: 'box', from: [-154, 640, 100], to: [-146, 697, 200] }], color: '#c9a24a', material: 'aluminium' },
+    // in two halves, as real ones are: the slot between them could not be milled in one piece
+    { ref: 'caliper', name: 'Brake caliper, inner half', shape: 'box', from: [-176, 655, 118], to: [-150, 707, 178], cut: [{ shape: 'box', from: [-154, 640, 100], to: [-140, 697, 200] }], color: '#c9a24a', material: 'aluminium' },
+    { ref: 'caliper_outer', name: 'Brake caliper, outer half', shape: 'box', from: [-150, 655, 118], to: [-124, 707, 178], cut: [{ shape: 'box', from: [-160, 640, 100], to: [-146, 697, 200] }], color: '#c9a24a', material: 'aluminium' },
     { ref: 'caliper_bracket', name: 'Caliper bracket', shape: 'box', from: [-182, 655, 104], to: [-176, 728, 178], color: RED, material: 'steel' },
   ],
   joints: [
@@ -61,6 +68,8 @@ export const KART = {
     { part: ['front_wheels', 'front_tyres'], turns_on: 'knuckles' },
     { part: 'tie_rod', slides_on: 'frame', axis: 'x', range: [-36, 36] },
     { ref: 'steering', part: ['column', 'steering_wheel'], turns_on: 'frame', axis: [0, 0.754, 0.657], at: up(100) },
+    { ref: 'throttle', part: 'throttle_pedal', turns_on: 'pedal_tube', axis: 'x', at: [-120, -700, 'rail_z'], range: [0, 20], pedal: 'throttle' },
+    { ref: 'brake', part: 'brake_pedal', turns_on: 'pedal_tube', axis: 'x', at: [120, -700, 'rail_z'], range: [0, 20], pedal: 'brake', brakes: 'axle', torque: 200 },
     { rack: ['knuckles', 'tie_rod'], lead: 471.2 },
     { rack: ['column', 'tie_rod'], lead: 412 },
   ],

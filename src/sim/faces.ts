@@ -18,15 +18,14 @@ const OFFSET_TOL = 0.02;
 export function planarFaces(solid: Manifold): PlanarFace[] {
   const mesh = solid.getMesh();
   const P = mesh.vertProperties, n = mesh.numProp, T = mesh.triVerts;
-  // faceID is only unique within one source mesh, so key by (original mesh, faceID).
+  // faceID is only unique within one run: the copies in a pattern or a mirror share their source mesh's ids
   const byId = new Map<string, number[]>();
   const ids = mesh.faceID;
-  const runIndex = mesh.runIndex, runOriginal = mesh.runOriginalID;
+  const runIndex = mesh.runIndex;
   let run = 0;
   for (let t = 0; t < T.length / 3; t++) {
     while (runIndex && run + 1 < runIndex.length && t * 3 >= runIndex[run + 1]) run++;
-    const source = runOriginal && runOriginal.length ? runOriginal[Math.min(run, runOriginal.length - 1)] : 0;
-    const key = `${source}:${ids && ids.length ? Number(ids[t]) : t}`;
+    const key = `${run}:${ids && ids.length ? Number(ids[t]) : t}`;
     let list = byId.get(key);
     if (!list) byId.set(key, (list = []));
     list.push(t);

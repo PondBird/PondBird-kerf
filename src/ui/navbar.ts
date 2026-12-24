@@ -31,6 +31,7 @@ export function createNavBar(app: App) {
   const fit = btn('fit', 'Fit (Shift+F): everything, or the selection', () => (app.store.selection.length ? vp().fitSelection() : vp().fitAll()));
   const home = btn('home', 'Home view (Home)', () => goHome(app));
   const seeThrough = btn('seethrough', 'See-through (X): look inside the design, with every edge still drawn', () => toggleSeeThrough(app));
+  const explode = btn('explode', 'Explode (Shift+X): spread the parts out to see how they fit together', () => app.toggleExplode?.());
   const display = btn('display', 'Display settings', (e) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const s = vp().visualStyle;
@@ -67,7 +68,7 @@ export function createNavBar(app: App) {
     menu.style.top = `${Math.max(4, r.top - menu.offsetHeight - 6)}px`;
   });
   const el = h('div', { class: 'nav-bar', role: 'toolbar', 'aria-label': 'Navigation' },
-    orbit, pan, zoom, lookAt, h('span', { class: 'nav-sep' }), fit, home, h('span', { class: 'nav-sep' }), seeThrough, display, snaps);
+    orbit, pan, zoom, lookAt, h('span', { class: 'nav-sep' }), fit, home, h('span', { class: 'nav-sep' }), seeThrough, explode, display, snaps);
 
   function render() {
     const m = vp().navMode;
@@ -76,6 +77,7 @@ export function createNavBar(app: App) {
     zoom.setAttribute('aria-pressed', String(m === 'zoom'));
     lookAt.setAttribute('aria-pressed', String(looking));
     seeThrough.setAttribute('aria-pressed', String(vp().seeThrough));
+    explode.setAttribute('aria-pressed', String(vp().exploded));
   }
 
   /** A click in the view while Look at is on: true when it was used. */

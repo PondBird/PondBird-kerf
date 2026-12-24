@@ -32,7 +32,7 @@ export function createToolbar(app: App) {
   menuButton(pattern, () => [
     { label: 'Linear pattern', hint: 'rows and grids', action: () => app.patternSelected('linear') },
     { label: 'Circular pattern', hint: 'bolt circles', action: () => app.patternSelected('circular') },
-    { label: 'Mirror', hint: 'across YZ', action: () => app.patternSelected('mirror') },
+    { label: 'Mirror', hint: 'the other half', action: () => app.startTool('mirror') },
   ]);
   const pushPull = tool('pushpull', 'Push/pull', 'Drag a face to make a part longer, shorter, wider or narrower (the inside of a hole too), or to extrude it (Q, or E to extrude)', () => {
     app.viewport.setPushPull(!app.viewport.pushPull);
@@ -43,6 +43,7 @@ export function createToolbar(app: App) {
     pipe: tool('pipe', 'Pipe', 'Draw a pipe or rod along a route: click points on the ground or a face, raise them for 3D, and set the diameter, wall, ends and corners (P)', () => app.startTool('pipe')),
     drill: tool('drill', 'Drill', 'Click a face to drill a hole there: for a screw, or any size (H)', () => app.startTool('drill')),
     edges: tool('fillet', 'Round', 'Round or bevel edges: click them one by one, or all at once (F)', () => app.startTool('edges')),
+    mirror: tool('mirror', 'Mirror', 'Make the other half of anything: click a flat face and the part is mirrored across it, so half a cylinder becomes a full one (Shift+M)', () => app.startTool('mirror')),
     connect: tool('connect', 'Connect', 'Put a gear on a motor shaft, a pin in a hole or a slot, a pin through the end of a bar, or mesh two gears (J)', () => app.startTool('connect')),
   };
   const attach = tool('attach', 'Attach', 'Attach parts that are roughly in place, all at once: pins into holes and slots, pins through bar ends, gears onto shafts and into mesh. Works on the selected parts, or everything (Shift+J)', () => app.attachParts());
@@ -103,7 +104,7 @@ export function createToolbar(app: App) {
       toolBtns.pipe,
       tool('motor', 'Components', 'Motors, bearings, screws, boards and more at their real sizes', () => openLibrary(app))),
     group('Shape', pushPull, toolBtns.drill, toolBtns.edges),
-    group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, pattern),
+    group('Combine', combineBtns.union, combineBtns.subtract, combineBtns.intersect, toolBtns.mirror, pattern),
     group('Arrange', move, rotate, align, toolBtns.connect, attach, belt, routeBtns[0]),
     group('Edit', editBtns.duplicate, editBtns.ungroup, editBtns.del),
     group('Inspect', measure, tool('fitcheck', 'Check fit', 'Find overlaps between bodies', () => app.checkFit())),

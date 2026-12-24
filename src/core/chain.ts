@@ -138,3 +138,45 @@ export function chainCentres(chain: string, t1: number, t2: number, centres: num
 /** The pulleys of a chain as a belt has them: where each sprocket is, and the radius its band's inside runs at. */
 export const chainPulleys = (chain: string, wheels: ChainWheel[]): Vec3[] =>
   wheels.map((w) => [r4(w.x), r4(w.y), r4(pitchRadius(chain, w.teeth) - CHAINS[chain].plate / 2)]);
+
+/**
+ * Which link of a laid chain a point near it belongs to, in the chain's own
+ * frame. Link k runs from roller k to the next: even ones are inner links and
+ * carry the rollers, odd ones outer links and carry the pins.
+ */
+export function linkOver(chain: string, rollers: Vec2[]): (x: number, y: number, z: number) => number {
+  const c = CHAINS[chain], n = rollers.length, w = c.inner / 2;
+  return (x, y, z) => {
+    const h = Math.abs(z), outer = h > w + c.gauge + 0.05 ? 1 : 0;
+    let best = outer, least = Infinity;
+    for (let k = outer; k < n; k += 2) {
+      const [ax, ay] = rollers[k], [bx, by] = rollers[(k + 1) % n], ux = bx - ax, uy = by - ay;
+      const f = Math.max(0, Math.min(1, ((x - ax) * ux + (y - ay) * uy) / (ux * ux + uy * uy || 1)));
+      const d = (x - ax - f * ux) ** 2 + (y - ay - f * uy) ** 2;
+      if (d < least) { least = d; best = k; }
+    }
+    return best;
+  };
+}
+
+/**
+ * How each link has moved from where it was laid, after the chain has gone
+ * `gone` links round: the cosine and sine of its turn, then its shift.
+ */
+export function linksAt(rollers: Vec2[], gone: number): [number, number, number, number][] {
+  const n = rollers.length, at = (i: number) => rollers[((i % n) + n) % n];
+  const whole = Math.floor(gone), f = gone - whole;
+  // between two places of a roller, a smooth curve through its neighbours: round on a sprocket, straight between them
+  const place = (i: number): Vec2 => {
+    const [p0, p1, p2, p3] = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+    const g = (k: 0 | 1) => 0.5 * (2 * p1[k] + (p2[k] - p0[k]) * f + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * f * f + (3 * p1[k] - p0[k] - 3 * p2[k] + p3[k]) * f * f * f);
+    return [g(0), g(1)];
+  };
+  const now = rollers.map((_, i) => place(i + whole));
+  return rollers.map(([ax, ay], k) => {
+    const [bx, by] = at(k + 1), [cx, cy] = now[k], [dx, dy] = now[(k + 1) % n];
+    const a = Math.atan2(dy - cy, dx - cx) - Math.atan2(by - ay, bx - ax), c = Math.cos(a), s = Math.sin(a);
+    const mx = (ax + bx) / 2, my = (ay + by) / 2;
+    return [c, s, (cx + dx) / 2 - (c * mx - s * my), (cy + dy) / 2 - (s * mx + c * my)];
+  });
+}

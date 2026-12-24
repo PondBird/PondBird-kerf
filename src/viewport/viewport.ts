@@ -25,6 +25,7 @@ import { GroundGrid } from './groundgrid';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
 import { PhysicsView } from './physicsview';
+import { ExplodeView } from './explodeview';
 import type { PhysicsModel } from '../physics/model';
 import type { PhysicsWorld } from '../physics/world';
 import type { WorkPlane } from '../core/workplane';
@@ -376,6 +377,7 @@ export class Viewport {
         this.geoCache.delete(k);
       }
     }
+    this.explodeView?.afterSync();
     this.updateGround();
     this.runView?.afterSync();
     this.physicsView?.afterSync();
@@ -410,13 +412,13 @@ export class Viewport {
     this.invalidate();
   }
 
-  /** Bounds of all visible bodies. */
+  /** Bounds of all visible bodies, where they are drawn. */
   sceneBounds(ids?: string[]): Box3 {
     const box = new Box3();
     for (const [id, b] of this.bodies) {
       // a motor body is hidden in Run mode while its moving and still parts are drawn instead
       if (!this.store.doc.nodes[id]?.visible || (ids && !ids.includes(id))) continue;
-      box.expandByObject(b.mesh, true);
+      for (const m of this.explodeView?.meshesOf(id) ?? [b.mesh]) box.expandByObject(m, true);
     }
     return box;
   }
@@ -493,7 +495,7 @@ export class Viewport {
     const doc = this.store.doc;
     const sel = this.store.selection;
     const id = sel.length === 1 && doc.nodes[sel[0]] ? sel[0] : null;
-    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.physicsMode || this.mountPick || this.routePick || this.tool) {
+    if (!id || !this.gizmoMode || this.measuring || this.pushPull || this.simMode || this.runMode || this.physicsMode || this.mountPick || this.routePick || this.tool || this.explodeView?.active) {
       this.gizmo.detach();
       this.gizmoTarget = null;
       return;
@@ -543,6 +545,7 @@ export class Viewport {
   }
 
   setGizmoMode(mode: GizmoMode) {
+    if (mode) this.endExplode();
     this.gizmoMode = mode;
     this.attachGizmo();
     this.invalidate();
@@ -568,7 +571,7 @@ export class Viewport {
   private updateDimensions() {
     this.clearGroup(this.dims);
     const sel = this.store.selection;
-    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode || this.runMode || this.physicsMode) return;
+    if (sel.length !== 1 || this.measuring || this.ppDrag || this.simMode || this.runMode || this.physicsMode || this.explodeView?.active) return;
     let box = new Box3();
     const b = this.bodies.get(sel[0]);
     if (b && b.group.visible) box.expandByObject(b.mesh, true);
@@ -620,7 +623,7 @@ export class Viewport {
   // ---------------------------------------------------------------- measure
 
   setMeasuring(on: boolean) {
-    if (on) this.endTool();
+    if (on) { this.endExplode(); this.endTool(); }
     if (on && this.pushPull) this.setPushPull(false);
     this.measuring = on;
     this.measurePts = [];
@@ -709,7 +712,7 @@ export class Viewport {
     this.raycaster.setFromCamera(this.ndc(e), this.camera);
     const meshes = [...this.bodies.entries()]
       .filter(([id, b]) => b.group.visible && (!this.facePick || id === this.simBody))
-      .map(([id, b]) => (this.result?.id === id ? this.result.mesh : b.mesh));
+      .flatMap(([id, b]) => (this.result?.id === id ? [this.result.mesh] : this.explodeView?.meshesOf(id) ?? [b.mesh]));
     if (this.runView?.active) meshes.push(...this.runView.pickMeshes());
     if (this.physicsView?.active) meshes.push(...this.physicsView.pickMeshes());
     return this.raycaster.intersectObjects(meshes, false);
@@ -828,7 +831,7 @@ export class Viewport {
 
   /** Push/pull mode: drag a flat face to resize the part it belongs to, or extrude it. */
   setPushPull(on: boolean) {
-    if (on) this.endTool();
+    if (on) { this.endExplode(); this.endTool(); }
     if (on && this.measuring) this.setMeasuring(false);
     this.cancelPushPull();
     this.pushPull = on;
@@ -1044,6 +1047,7 @@ export class Viewport {
     this.tool = null;
     this.clearGroup(this.toolLayer);
     if (tool) {
+      this.endExplode();
       if (this.pushPull) this.setPushPull(false);
       if (this.measuring) this.setMeasuring(false);
       this.setHover(null);
@@ -1141,6 +1145,7 @@ export class Viewport {
     this.setRouteMarker(null);
     this.routePick = null;
     if (onPick) {
+      this.endExplode();
       if (this.pushPull) this.setPushPull(false);
       if (this.measuring) this.setMeasuring(false);
       this.routePick = { onPick, marker: null };
@@ -1193,6 +1198,7 @@ export class Viewport {
    * component in its own frame. Pass null to stop.
    */
   setMountPick(opts: { spec: MountSpec; geometry: BufferGeometry; exclude: string[]; onPick: (t: MountTarget) => void } | null) {
+    if (opts) this.endExplode();
     const old = this.mountPick;
     if (old) {
       old.ghost.removeFromParent();
@@ -1321,6 +1327,7 @@ export class Viewport {
   setRunMode(on: boolean) {
     if (on === this.runMode) return;
     if (on) {
+      this.endExplode();
       if (this.pushPull) this.setPushPull(false);
       if (this.measuring) this.setMeasuring(false);
     }
@@ -1352,7 +1359,7 @@ export class Viewport {
 
   physicsMode = false;
   private physicsView: PhysicsView | null = null;
-  private grabDrag: { pointerId: number; plane: Plane } | null = null;
+  private grabDrag: { pointerId: number; plane: Plane; /** A part held down instead of dragged. */ pressed?: number } | null = null;
   /** Called after the physics advanced, for readouts. */
   onPhysicsStep?: () => void;
 
@@ -1360,6 +1367,7 @@ export class Viewport {
   setPhysicsMode(on: boolean) {
     if (on === this.physicsMode) return;
     if (on) {
+      this.endExplode();
       if (this.pushPull) this.setPushPull(false);
       if (this.measuring) this.setMeasuring(false);
     }
@@ -1402,6 +1410,9 @@ export class Viewport {
     this.invalidate();
   }
 
+  /** The pointer goes down on a part in Simulate, or lets it go: true for one that is pressed, like a pedal, not dragged. */
+  onPress?: (body: number, down: boolean) => boolean;
+
   private onGrabDown(e: PointerEvent) {
     const view = this.physicsView;
     if (!this.physicsMode || !view?.active || !view.world || !view.playing || e.button !== 0 || e.target !== this.renderer.domElement) return;
@@ -1409,6 +1420,14 @@ export class Viewport {
     const hit = this.raycaster.intersectObjects(view.pickMeshes(), false)[0];
     const body = hit?.object.userData.physBody as number | undefined;
     if (!hit || body === undefined) return;
+    if (this.onPress?.(body, true)) {
+      e.stopPropagation();
+      this.controls.enabled = false;
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+      this.grabDrag = { pointerId: e.pointerId, plane: new Plane(), pressed: body };
+      this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() };
+      return;
+    }
     const g = view.world.grabAt(body, hit.point);
     if (!g) return; // held in place: orbit as usual
     e.stopPropagation();
@@ -1435,6 +1454,7 @@ export class Viewport {
     const d = this.grabDrag;
     if (!d || e.pointerId !== d.pointerId) return;
     this.grabDrag = null;
+    if (d.pressed !== undefined) this.onPress?.(d.pressed, false);
     if (this.physicsView) this.physicsView.grab = null;
     if (this.renderer.domElement.hasPointerCapture(d.pointerId)) this.renderer.domElement.releasePointerCapture(d.pointerId);
     this.controls.enabled = true;
@@ -1470,6 +1490,7 @@ export class Viewport {
 
   /** Simulation workspace: hides dimensions and the move gizmo and fades other bodies. */
   setSimMode(on: boolean, body: string | null) {
+    if (on) this.endExplode();
     if (on && this.pushPull) this.setPushPull(false);
     this.simMode = on;
     this.simBody = on ? body : null;
@@ -1746,6 +1767,66 @@ export class Viewport {
     this.invalidate();
   }
 
+  // ---------------------------------------------------------------- exploded view
+  private explodeView: ExplodeView | null = null;
+  /** Called when the exploded view ended, whoever ended it. */
+  onExplodeEnd?: () => void;
+
+  get exploded(): boolean { return !!this.explodeView?.active; }
+
+  /** Takes the design apart to a share (0 to 1) of full spread. `joined` also takes bodies back to the parts they were made of. */
+  explode(t: number, opts: { joined?: boolean; glide?: boolean } = {}) {
+    if (!this.explodeView) {
+      this.explodeView = new ExplodeView({ doc: () => this.store.doc, engine: this.engine, body: (id) => this.bodies.get(id), invalidate: () => this.invalidate() });
+      this.explodeView.onTogether = () => this.updateGround();
+    }
+    const v = this.explodeView;
+    if (!v.active) {
+      this.endTool();
+      if (this.pushPull) this.setPushPull(false);
+      if (this.measuring) this.setMeasuring(false);
+      v.open(!!opts.joined);
+      this.refreshSelection();
+    } else if (opts.joined !== undefined) v.setJoined(opts.joined);
+    v.set(t, opts.glide);
+    // the ground and its shadows reach as far as the pieces will
+    const back = v.forPicture(t);
+    this.updateGround();
+    back();
+  }
+
+  /** How many pieces it came apart into. */
+  get explodedPieces(): number { return this.explodeView?.pieces ?? 0; }
+
+  /** Brings the pieces into view when they are, or will be, off the screen. */
+  fitExploded(t: number) {
+    const v = this.explodeView;
+    if (!v?.active) return;
+    const back = v.forPicture(t), box = this.sceneBounds();
+    back();
+    if (box.isEmpty()) return;
+    const at = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => new Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+    const corners = at.map((c) => c.clone().project(this.camera));
+    const out = corners.some((c) => Math.abs(c.x) > 1 || Math.abs(c.y) > 0.92), small = corners.every((c) => Math.abs(c.x) < 0.45 && Math.abs(c.y) < 0.45);
+    if (!out && !small) return;
+    // as near as shows it all, with room for the bars at the top and bottom
+    const back2 = this.camera.position.clone().sub(this.controls.target).normalize(), f = this.framing(back2, box);
+    const right = this.camera.up.clone().cross(back2).normalize(), up = back2.clone().cross(right);
+    const v2 = Math.tan(MathUtils.degToRad(this.persp.fov / 2)), w = v2 * (this.renderer.domElement.clientWidth / Math.max(1, this.renderer.domElement.clientHeight));
+    const dist = Math.max(...at.map((c) => { const r = c.clone().sub(f.target); return r.dot(back2) + Math.max(Math.abs(r.dot(right)) / (0.92 * w), Math.abs(r.dot(up)) / (0.8 * v2)); }));
+    this.moveCamera(f.target.clone().addScaledVector(back2, Math.min(dist, f.dist)), f.target, this.camera.up.clone(), true, f.radius);
+  }
+
+  /** Puts everything together again, because it was closed or something else started. */
+  endExplode() {
+    if (!this.explodeView?.active) return;
+    this.explodeView.close();
+    for (const [id, b] of this.bodies) this.styleBody(id, b);
+    this.updateGround();
+    this.refreshSelection();
+    this.onExplodeEnd?.();
+  }
+
   // ---------------------------------------------------------------- drawing grid
 
   private gridGroup = new Group();
@@ -1846,7 +1927,12 @@ export class Viewport {
   // ---------------------------------------------------------------- capture for the assistant
 
   /** Renders a view to a JPEG data URL without disturbing the user's camera. */
-  capture(opts: { view?: ViewName | 'current' | [number, number, number]; ids?: string[]; width?: number } = {}): string {
+  capture(opts: { view?: ViewName | 'current' | [number, number, number]; ids?: string[]; width?: number; explode?: { share: number; joined: boolean } } = {}): string {
+    if (opts.explode && opts.explode.share > 0) {
+      const open = this.exploded;
+      if (!open) this.explode(opts.explode.share, { joined: opts.explode.joined });
+      try { return this.capture({ ...opts, explode: { share: 0, joined: false }, view: opts.view ?? 'current' }); } finally { if (!open) this.endExplode(); }
+    }
     const width = opts.width ?? 1024;
     const el = this.renderer.domElement;
     const aspect = el.width / Math.max(1, el.height);
@@ -1856,7 +1942,7 @@ export class Viewport {
     this.gizmo.getHelper().visible = false;
     const marksVisible = this.dfmGroup.visible;
     this.dfmGroup.visible = false;
-    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn();
+    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn(), together = opts.explode ? undefined : this.explodeView?.forPicture();
     let looksAt = saved.target;
     try {
       if (opts.view && opts.view !== 'current') {
@@ -1889,6 +1975,7 @@ export class Viewport {
     } finally {
       tint();
       drawn?.();
+      together?.();
       this.gizmo.getHelper().visible = gizmoVisible;
       this.dfmGroup.visible = marksVisible;
       this.camera.position.copy(saved.pos);
@@ -2208,6 +2295,7 @@ export class Viewport {
     this.lastFrame = now;
     if (this.runMode && this.runView?.tick(dt)) this.needsRender = true;
     if (this.physicsMode && this.physicsView?.tick(dt)) this.needsRender = true;
+    if (this.explodeView?.tick()) this.needsRender = true;
     if (this.tween) {
       const k = Math.min(1, (performance.now() - this.tween.t0) / this.tween.ms);
       const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;

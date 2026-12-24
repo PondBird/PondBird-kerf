@@ -10,6 +10,8 @@
  *   shape spins (a rim-heavy wheel keeps going longer).
  * - Rubber, silicone, TPU and foam parts that are long and thin bend: they are
  *   split into short pieces joined by springs as stiff as the material.
+ * - A coil spring squashes between what its two ends touch, and pushes back as
+ *   hard as its wire and coils say.
  * - A belt is held with what holds its rollers, keeps its rollers turning
  *   together (like gears in mesh) and carries what sits on it at its rollers' speed.
  *
@@ -25,7 +27,9 @@ import { componentOf, CONVEYOR_TOP, knownKg } from '../core/components';
 import { topLevelOf, worldMatrix } from '../core/doc';
 import { analyzeMechanism, dcModel, solveMechanism, stepperTorque, withoutRotors, TOUCH, type DcModel, type Mechanism } from '../core/mechanism';
 import { pinPairs } from '../core/linkage';
+import { pressed } from '../core/jointmotion';
 import { rigidSets } from '../core/joints';
+import { springFacts, type CoilSpec } from '../core/helix';
 import { aboutAxis, addDisc, addIntegrals, centreOf, massFrom, meshIntegrals, principal, type M3, type MassProps, type V3 } from './mass';
 
 export const DEFAULT_PHYSICS: PhysicsSettings = { gravity: 9.81, floor: true, bodies: {}, speed: 1 };
@@ -60,8 +64,24 @@ export interface PhysPiece {
   ghost?: boolean;
 }
 
+/** A coil spring: it squashes between its two ends, each held by the body it touches. */
+export interface CoilRun {
+  spec: CoilSpec;
+  /** From its own frame (axis Z, middle at the origin) to the design's. */
+  frame: Matrix4;
+  /** N/mm along it, and how far it squashes before its coils touch, mm. */
+  rate: number;
+  travel: number;
+  /** N·mm for each radian it is bent and twisted. */
+  bend: number;
+  twist: number;
+  /** The body each end is held by, -Z end first; -1 where it is free. */
+  ends: [number, number];
+}
+
 /** A long soft part, split into pieces along its length that bend at springy joints. */
 export interface SoftSpec {
+  coil?: CoilRun;
   /** Unit, along its length. */
   axis: V3;
   /** On the centre line. */
@@ -136,12 +156,17 @@ export interface PhysJoint {
   knuckle?: number;
   /** A wheel on the ground: which way it turns about its axis when its machine goes forward. */
   way?: 1 | -1;
+  /** A pedal: what it does, how far it goes when pressed right down (rad, signed), and for a brake how hard it holds in all (N·m) and what (joints by id; none named: every wheel on the ground). */
+  pedal?: { does: 'throttle' | 'brake'; to: number; torque: number; on?: string[] };
 }
+
+/** What a brake holds with when nothing says, N·m: a kart's disc on its axle. */
+export const BRAKE_TORQUE = 200;
 
 export interface PhysMotor {
   driver: string;
   name: string;
-  kind: 'dc' | 'stepper' | 'servo' | 'fan';
+  kind: 'dc' | 'stepper' | 'servo' | 'fan' | 'engine';
   rotor: number;
   housing: number;
   /** World, at the start; it turns with the housing. */
@@ -149,7 +174,9 @@ export interface PhysMotor {
   at: V3;
   /** Volts at its terminals, signed for direction (DC motors and fans). 0: unpowered. */
   volts: number;
-  dc?: DcModel;
+  dc?: DcModel & { /** A fan's blades push air: N·m per (rad/s)². */ air?: number };
+  /** Engines, and motors that bring their own power: what they pull with, and how fast (rad/s, signed). */
+  engine?: PhysDrive;
   /** Steppers: speed asked for (rad/s, signed) and the torque it has there (N·m). */
   stepper?: { omega: number; torque: number };
   /** Servos: angle to head for from the start (rad), whether it sweeps 0 to 180°, and its torque (N·m). */
@@ -330,6 +357,12 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       boxes.set(id, { min: [b.min[0], b.min[1], b.min[2]], max: [b.max[0], b.max[1], b.max[2]] });
     }
     const present = tops.filter((id) => solids.has(id));
+    // coil springs: held by what their ends touch, never one piece with it
+    const coils = new Map<string, CoilRun>();
+    for (const id of present) {
+      const run = set(id).hold === 'fixed' ? null : coilRun(doc, id);
+      if (run) coils.set(id, run);
+    }
     const touching = (a: string, b: string, within = TOUCH) => {
       const A = boxes.get(a), B = boxes.get(b);
       const sa = solids.get(a), sb = solids.get(b);
@@ -355,12 +388,12 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const own = [...new Set(bodies.map((b) => sets.of.get(b)).filter((s) => s !== undefined))];
       const geared = g.gears.map((x) => sets.of.get(x.body));
       const main = own.find((s) => sets.moving.has(s) && geared.includes(s)) ?? own.find((s) => sets.moving.has(s)) ?? own.find((s) => !sets.ground.has(s) && !mech.drivers.some((d) => sets.of.get(d.id) === s));
-      for (const b of bodies) { const s = sets.of.get(b); if (s === undefined || s === main) unitOf.set(b, u); }
+      for (const b of bodies) { if (coils.has(b)) continue; const s = sets.of.get(b); if (s === undefined || s === main) unitOf.set(b, u); }
     }
     for (const id of present) if (!unitOf.has(id)) unitOf.set(id, uf.add());
     const isGroup = (u: number) => unitGroup.has(u);
     // joints say outright what is one piece: that comes before anything guessed from the shapes
-    const setOf = (id: string) => sets.of.get(id);
+    const setOf = (id: string) => (coils.has(id) ? undefined : sets.of.get(id));
     const firstOf = new Map<number, number>();
     for (const id of present) {
       const s = setOf(id);
@@ -391,6 +424,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
         kind: turn ? 'hinge' : 'slide', ua, ub, at: v3(j.at), axis: v3(j.axis), id: j.joint.id, name: j.joint.name,
         ...(j.joint.range ? { limits: [j.joint.range[0] * unit, j.joint.range[1] * unit] as [number, number] } : {}),
         ...(j.joint.steer ? { [Math.abs(j.axis.z) > 0.7 ? 'knuckle' : 'steer']: (j.joint.steer * Math.PI) / 180 } : {}),
+        ...(j.joint.pedal ? { pedal: { does: j.joint.pedal.does, to: pressed(j.joint) * (Math.PI / 180), torque: j.joint.pedal.torque ?? BRAKE_TORQUE, on: j.joint.pedal.on } } : {}),
         // the force is in N·m or N; 0 until it is worked out from the machine's weight
         ...(j.joint.way || d?.rolls ? { way: j.joint.way ?? (Math.sign(d!.speed) as 1 | -1) } : {}),
         ...(d ? { drive: { mode: d.mode, speed: d.speed * (turn ? RPM : 1), to: (d.to ?? 0) * unit, force: (d.motor?.torque ?? d.force ?? 0) * (turn ? 1e6 : 1e3), rolls: !!d.rolls, keys: d.keys, ...(d.motor ? { motor: d.motor } : {}) } } : {}),
@@ -449,6 +483,8 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     for (const id of present) {
       const n = doc.nodes[id];
       const m = getMaterial(n.material);
+      const coil = coils.get(id);
+      if (coil) { softOf.set(id, coilSpec(coil, meshOf(solids.get(id)!), m.density * 1e-6)); continue; }
       if (m.E >= SOFT_E || n.component || isBeltPart(id) || set(id).hold === 'fixed' || setOf(id) !== undefined || isGroup(unitOf.get(id)!)) continue;
       if (raw.some((j) => j.kind !== 'weld' && (j.ua === unitOf.get(id) || j.ub === unitOf.get(id)))) continue;
       const solid = solids.get(id)!;
@@ -512,6 +548,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     for (const pass of sets.moving.size ? [1, 2] : [2]) for (let i = 0; i < present.length; i++) {
       for (let j = i + 1; j < present.length; j++) {
         const a = present[i], b = present[j];
+        if (coils.has(a) || coils.has(b)) continue;
         if (setOf(a) !== undefined && setOf(b) !== undefined) continue;
         const ua = unitOf.get(a)!, ub = unitOf.get(b)!;
         const ra = uf.find(ua), rb = uf.find(ub);
@@ -577,10 +614,11 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
         const n = doc.nodes[id];
         const driver = mech.drivers.find((d) => d.id === id);
         if (driver?.rotors.length) {
-          const still = engine.worldSolid(withoutRotors(doc, id), id);
+          const still = engine.worldSolid(withoutRotors(doc, id, driver.rotors), id);
           if (still) {
             disposables.push(still);
-            addPiece({ id, role: 'still', node: id, mesh: meshOf(still), convex: isConvex(still) }, densityOf(doc, id, n), n.material);
+            const kg = driver.spec.kind === 'engine' ? set(id).mass ?? knownKg(doc, id) : null;
+            addPiece({ id, role: 'still', node: id, mesh: meshOf(still), convex: isConvex(still) }, kg ? (kg / Math.max(1e-9, still.volume())) * 1e6 : densityOf(doc, id, n), n.material);
             continue;
           }
         }
@@ -645,6 +683,31 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       rootIndex.set(root, index);
     }
 
+    // ---------------------------------------------------------------- what each spring's ends are held by
+    for (const [id, coil] of coils) {
+      if (loose(id)) continue;
+      const solid = solids.get(id)!, z = new Vector3(0, 0, 1).transformDirection(coil.frame), reach = coil.spec.wire * 0.9;
+      const at = [-1, 1].map((k) => new Vector3(0, 0, (k * coil.spec.length) / 2).applyMatrix4(coil.frame));
+      const found = [-1, 1].map((k, e) => {
+        const inward = z.clone().multiplyScalar(-k);
+        // only the end coil: a rod up the middle or a wall beside it holds nothing
+        const rest = solid.trimByPlane(v3(inward.clone().negate()), -at[e].dot(inward) - reach);
+        try {
+          const b = rest.boundingBox(), on: { body: number; size: number }[] = [];
+          for (const o of present) {
+            if (coils.has(o) || loose(o) || rest.isEmpty()) continue;
+            const B = boxes.get(o)!, body = rootIndex.get(unitOf.get(o)!);
+            if (body === undefined || [0, 1, 2].some((c) => b.min[c] - TOUCH > B.max[c] || B.min[c] - TOUCH > b.max[c])) continue;
+            const seat = solids.get(o)!;
+            if (rest.minGap(seat, TOUCH + 0.01) <= TOUCH && !on.some((x) => x.body === body)) on.push({ body, size: seat.volume() });
+          }
+          return on.sort((p, q) => q.size - p.size).map((x) => x.body);
+        } finally { rest.delete(); }
+      });
+      const a = found[0].find((x) => found[1].some((y) => y !== x)) ?? found[0][0] ?? -1;
+      coil.ends = [a, found[1].find((x) => x !== a) ?? found[1][0] ?? -1];
+    }
+
     // ---------------------------------------------------------------- joints between bodies
     const joints: PhysJoint[] = [];
     const jointKey = new Set<string>();
@@ -686,13 +749,22 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const volts = powered ? st.volts * (drive.reverse ? -1 : 1) : 0;
       const m: PhysMotor = { driver: d.id, name: d.name, kind: d.spec.kind, rotor, housing, axis: v3(d.axis.dir), at: v3(d.axis.origin), volts };
       const spec = d.spec;
-      if (spec.kind === 'dc') {
+      if (spec.kind === 'engine') {
+        if (!powered) notes.push(`${d.name} is switched off in Run, so it turns nothing.`);
+        // a joint on its shaft has what it gives already
+        const told = joints.filter((j) => j.a === rotor && j.drive?.motor);
+        for (const j of told) if (!powered) j.drive = { ...j.drive!, motor: { ...j.drive!.motor!, torque: 0 } };
+        if (told.length) continue;
+        m.volts = powered ? 1 : 0;
+        m.engine = { mode: 'run', speed: spec.rpm * RPM * (drive.reverse && !spec.petrol ? -1 : 1), to: 0, force: spec.torque * 1e6, rolls: false, motor: { torque: spec.torque, ...(spec.watts ? { power: spec.watts } : {}), ...(spec.droop ? { droop: spec.droop } : {}) } };
+        upTo(m, spec.rpm * RPM);
+      } else if (spec.kind === 'dc') {
         m.dc = dcModel(spec);
         upTo(m, spec.rpm * RPM * Math.abs(volts) / spec.volts);
       } else if (spec.kind === 'fan') {
         // a fan's speed follows the supply: a stiff motor with the fan's rated speed and current
-        const w0 = spec.rpm * RPM;
-        m.dc = { R: spec.volts / (spec.amps * 4), ke: (spec.volts * 0.75) / w0, kt: (spec.volts * 0.75) / w0, friction: 0 };
+        const w0 = spec.rpm * RPM, k = (spec.volts * 0.75) / w0;
+        m.dc = { R: spec.volts / (spec.amps * 4), ke: k, kt: k, friction: 0, air: (k * spec.amps) / w0 ** 2 };
         upTo(m, w0);
       } else if (spec.kind === 'stepper') {
         const rpm = powered ? drive.rpm ?? 60 : 0;
@@ -803,13 +875,13 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
       const g = mech.groups[d.group];
       const t = g && mech.trains[g.train];
       if (!t) continue;
-      const w = m.dc ? Math.abs(m.volts) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
+      const w = m.engine ? Math.abs(m.engine.speed) : m.dc ? Math.abs(m.volts) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
       for (const gi of t.groups) upTo(m, w * Math.abs(mech.groups[gi].ratio / (g.ratio || 1)));
     }
     for (const b of bodies) if (b.spin) maxOmega = Math.max(maxOmega, Math.abs(b.spin.omega));
     // round parts are smooth discs, and teeth in mesh do not touch in the engine, so what drives along needs no finer steps than this
     const machines = finishJoints(bodies, joints, physicsSettings(doc).gravity, motors, [...links, ...gears.map(gearLink)]);
-    for (const [m, w] of fast) maxOmega = Math.max(maxOmega, m.way ? Math.max(Math.min(40, w) / 4, w * WHIRL) : w);
+    for (const [m, w] of fast) maxOmega = Math.max(maxOmega, m.way || m.engine ? Math.max(Math.min(40, w) / 4, w * WHIRL) : w);
     for (const j of joints) if (j.kind === 'hinge' && j.drive) maxOmega = Math.max(maxOmega, Math.min(40, Math.abs(j.drive.speed)) / (bodies[j.a].round || j.drive.motor ? 4 : 1));
     // the engine turns nothing by more than an eighth of a turn a step
     const every = [...links, ...gears.map(gearLink)];
@@ -860,7 +932,7 @@ export function buildPhysicsModel(doc: Doc, engine: GeometryEngine, mech: Mechan
     for (const m of motors) {
       const body = bodies[m.rotor];
       const tau = m.dc ? Math.abs(m.dc.kt * m.dc.ke / m.dc.R) : 0;
-      const J = Math.max(tau * 0.02 * 1e6, 1e-3 * body.mass.mass * 25);
+      const J = m.engine ? (SPIN_UP * m.engine.motor!.torque * 1e6) / Math.max(Math.abs(m.engine.speed), 1) : Math.max(tau * 0.02 * 1e6, 1e-3 * body.mass.mass * 25);
       body.mass = { ...body.mass, inertia: addDisc(body.mass.inertia, m.axis, J) };
     }
     for (const j of joints) {
@@ -945,6 +1017,7 @@ function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number, 
   const link = bodies.map((_, i) => i);
   const top = (i: number): number => (link[i] === i ? i : (link[i] = top(link[i])));
   for (const j of joints) if (!bodies[j.a].fixed && !bodies[j.b].fixed) link[top(j.a)] = top(j.b);
+  for (const b of bodies) for (const e of b.soft?.coil?.ends ?? []) if (e >= 0 && !bodies[e].fixed) link[top(e)] = top(b.index);
   for (const l of links) for (const t of l.terms) if (!bodies[t.body].fixed && !bodies[l.terms[0].body].fixed) link[top(t.body)] = top(l.terms[0].body);
   const members = new Map<number, number[]>();
   bodies.forEach((_, i) => members.set(top(i), [...(members.get(top(i)) ?? []), i]));
@@ -967,7 +1040,7 @@ function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number, 
   const trainOf = (j: PhysJoint) => { if (!trains.has(j.a)) trains.set(j.a, trainSpeeds(links, j.a, j.axis)); return trains.get(j.a)!; };
   const turnedBy = (j: PhysJoint) => {
     const t = trainOf(j);
-    return joints.some((k) => k.kind === 'hinge' && k.drive?.motor && !k.drive.keys && t.has(k.a)) || motors.some((m) => (m.dc || m.stepper) && m.kind !== 'fan' && t.has(m.rotor));
+    return joints.some((k) => k.kind === 'hinge' && k.drive?.motor && !k.drive.keys && t.has(k.a)) || motors.some((m) => (m.dc || m.stepper || m.engine) && m.kind !== 'fan' && t.has(m.rotor));
   };
   // a wheel nobody gave a direction: one a motor turns, standing on the ground with its axle level, goes toward the front
   for (const j of joints) {
@@ -987,7 +1060,7 @@ function finishJoints(bodies: PhysBody[], joints: PhysJoint[], gravity: number, 
       if (k.kind !== 'hinge' || !t.has(k.a) || !k.drive || k.drive.mode !== 'run' || k.drive.rolls) continue;
       k.drive = { ...k.drive, rolls: true, speed: Math.abs(k.drive.speed) * forward(k.a, k.axis) * Math.sign(k.drive.speed) };
     }
-    for (const m of motors) if (!m.way && (m.dc || m.stepper) && m.kind !== 'fan' && t.has(m.rotor)) m.way = forward(m.rotor, m.axis);
+    for (const m of motors) if (!m.way && (m.dc || m.stepper || m.engine) && m.kind !== 'fan' && t.has(m.rotor)) m.way = forward(m.rotor, m.axis);
   }
   for (const j of joints) {
     const d = j.drive;
@@ -1142,6 +1215,32 @@ export function softSpec(mesh: MeshData, E: number, nu: number, density: number)
   if (L < 2.5 * W || L < 10) return null;
   const segments = Math.max(3, Math.min(10, Math.round(L / (1.5 * W))));
   return { axis, origin: mp.com, t0, t1, segments, E, G: E / (2 * (1 + nu)), density, pieces: [] };
+}
+
+/** The spring a top-level body is, and how stiff its wire and coils make it. */
+function coilRun(doc: Doc, id: string): CoilRun | null {
+  const n = doc.nodes[id];
+  if (n?.kind !== 'part' || n.shape !== 'spring') return null;
+  const p = n.params, m = getMaterial(n.material), E = m.E * 1000, G = E / (2 * (1 + m.nu));
+  const spec: CoilSpec = { outer: p.outer_diameter!, wire: p.wire_diameter!, length: p.length!, turns: p.turns! };
+  const f = springFacts(spec, G), I = (Math.PI * spec.wire ** 4) / 64, wound = Math.PI * (spec.outer - spec.wire) * (spec.turns - 2);
+  // bent, its wire both bends and twists; twisted, it only bends
+  return { spec, frame: worldMatrix(doc, id), rate: f.rate, travel: f.travel, bend: 2 / (wound * (1 / (E * I) + 1 / (2 * G * I))), twist: (E * I) / wound, ends: [-1, -1] };
+}
+
+/** A spring as a soft part of two pieces: the closed coil at each end, half its weight on each. */
+function coilSpec(coil: CoilRun, mesh: MeshData, density: number): SoftSpec {
+  const { outer, wire, length } = coil.spec;
+  const origin = new Vector3().applyMatrix4(coil.frame), axis = new Vector3(0, 0, 1).transformDirection(coil.frame);
+  const whole = massFrom(meshIntegrals(mesh.positions, mesh.indices, density, v3(origin)), v3(origin));
+  const m = whole.mass / 2, r = (outer - wire) / 2;
+  const pieces = [-1, 1].map((k) => {
+    // a ring: m r² about its axis, half that across it
+    const a = v3(axis), across = (m * r * r) / 2 + (m * wire * wire) / 12, more = m * r * r - across;
+    const inertia = [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => (i === j ? across : 0) + more * a[i] * a[j])) as M3;
+    return { mesh, mass: { mass: m, com: v3(origin.clone().addScaledVector(axis, k * (length / 2 - wire))), inertia } };
+  });
+  return { coil, axis: v3(axis), origin: v3(origin), t0: -length / 2, t1: length / 2, segments: 2, E: 0, G: 0, density, pieces };
 }
 
 /** Cuts a soft part into its pieces, square to its length. */

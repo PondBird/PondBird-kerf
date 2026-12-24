@@ -3,6 +3,7 @@ import Module from 'manifold-3d';
 import { Matrix4 } from 'three';
 import type { Doc, DocNode, EdgeCuts, LoftProfile, PartNode, ShapeParams, Vec2, Vec3 } from './types';
 import { getNode, localMatrix, patternInstances, placeOf, worldMatrix } from './doc';
+import { THREAD_DEPTH, coilPath, threadMesh } from './helix';
 import { CHAINS } from './chain';
 import { holeGeometry } from './holes';
 import { textStrokes } from './font';
@@ -495,6 +496,21 @@ export function buildPart(node: PartNode): Manifold {
         return loftSolid(p, keep);
       case 'sculpt':
         return sculptSolid(kernel(), p.items!, p.blend ?? 0, p.detail ?? 0);
+      case 'thread': {
+        // wound longer than it is, then turned down to its length, its far end tapered so it finds the hole
+        const d = p.diameter!, L = p.length!, taper = Math.min(THREAD_DEPTH * p.pitch! * 1.15, d / 4, L / 3);
+        const w = threadMesh(d, p.pitch!, -L / 2, L / 2, (o) => kernel().triangulate([o as MVec2[]]) as [number, number, number][]);
+        const wound = keep(new M(new (kernel().Mesh)({ numProp: 3, vertProperties: w.verts, triVerts: w.tris })));
+        if (wound.status() !== 'NoError') throw new Error(`The thread could not be made (${wound.status()})`);
+        const bar = keep(keep(new CS([[[0, -L / 2], [d / 2 - taper, -L / 2], [d, -L / 2 + taper + d / 2], [d, L / 2], [0, L / 2]] as MVec2[]])).revolve(24));
+        return wound.intersect(bar);
+      }
+      case 'spring': {
+        const c = { outer: p.outer_diameter!, wire: p.wire_diameter!, length: p.length!, turns: p.turns! };
+        const wound = keep(sweepSolid(coilPath(c), c.wire / 2, 18));
+        // both ends ground flat, so it stands on them
+        return keep(wound.trimByPlane([0, 0, 1], -c.length / 2)).trimByPlane([0, 0, -1], -c.length / 2);
+      }
       case 'belt': {
         if (p.chain && p.rollers) return chainSolid(p.chain, p.rollers, keep);
         // a band round the pulleys: its inside is the hull of their circles, its outside that grown by the thickness
@@ -820,7 +836,7 @@ function area(pts: Vec2[]): number {
  * A round section of radius r swept along a path, with flat ends. The rings
  * follow a rotation-minimising frame so the surface does not twist.
  */
-export function sweepSolid(path: Vec3[], r: number): Manifold {
+export function sweepSolid(path: Vec3[], r: number, sides = r < 1.5 ? 10 : r < 5 ? 14 : 20): Manifold {
   const { Manifold: M, Mesh } = kernel();
   // drop repeated points
   const P: Vec3[] = [];
@@ -829,7 +845,6 @@ export function sweepSolid(path: Vec3[], r: number): Manifold {
     if (!last || Math.hypot(q[0] - last[0], q[1] - last[1], q[2] - last[2]) > 1e-6) P.push(q);
   }
   if (P.length < 2) throw new Error('A sweep needs a path at least two different points long.');
-  const sides = r < 1.5 ? 10 : r < 5 ? 14 : 20;
   const n = P.length;
   const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
   const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -939,6 +954,13 @@ function mainPieces(m: Manifold, keep: <U extends { delete(): void }>(o: U) => U
   const kept = size.filter((x) => x.v >= 0.004 * big.v && x.thick >= 0.25 * big.thick).map((x) => x.q);
   return kernel().Manifold.compose(kept);
 }
+
+/** Puts corners within a few thousandths of a millimetre of a plane through the origin on it: what turning and rounding leave. */
+function ontoPlane(s: Manifold, k: 0 | 1 | 2, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
+  const b = s.boundingBox(), near = (v: number) => v !== 0 && Math.abs(v) < ON_PLANE;
+  return near(b.min[k]) || near(b.max[k]) ? keep(s.warp((v) => { if (Math.abs(v[k]) < ON_PLANE) v[k] = 0; })) : s;
+}
+const ON_PLANE = 0.005;
 
 /** The copies of a surface pattern: each sized, leaned, bent round the surface it lies on and put in its place. */
 function laidCopies(base: Manifold, places: number[][], loose: boolean, keep: <U extends { delete(): void }>(o: U) => U): Manifold {
@@ -1059,7 +1081,9 @@ export class GeometryEngine {
       }
       const solids = placed.filter((p): p is Manifold => !!p);
       if (solids.length === 0) throw new Error('Nothing to pattern.');
-      const base = solids.length === 1 ? solids[0] : keep(M.union(solids));
+      let base = solids.length === 1 ? solids[0] : keep(M.union(solids));
+      // a face meant to lie in the mirror's plane lies in it exactly, so the halves become one with no gap or film between
+      if (n.pattern.type === 'mirror') base = ontoPlane(base, n.pattern.plane === 'yz' ? 0 : n.pattern.plane === 'xz' ? 1 : 2, keep);
       if (n.pattern.type === 'places') return laidCopies(base, n.pattern.places, !!n.pattern.loose, keep);
       const copies = patternInstances(n.pattern).map((m) => keep(base.transform(toMat4(m))));
       return M.union(copies);
@@ -1102,6 +1126,13 @@ export class GeometryEngine {
     const m = this.localSolid(doc, id);
     if (!m) return null;
     return m.transform(toMat4(worldMatrix(doc, id)));
+  }
+
+  /** A plain round bar about its own Z, its middle at the origin of `at`. Caller must delete. */
+  cylinder(radius: number, long: number, at: Matrix4): Manifold {
+    const c = kernel().Manifold.cylinder(long, radius, radius, 48, true), out = c.transform(toMat4(at));
+    c.delete();
+    return out;
   }
 
   /**

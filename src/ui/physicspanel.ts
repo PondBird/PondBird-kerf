@@ -5,9 +5,17 @@ import { sayLink } from '../core/links';
 import { getMaterial, SOFT_E } from '../core/materials';
 import { componentOf, knownKg } from '../core/components';
 import { topLevelOf } from '../core/doc';
-import { CONVEYOR_ID, DEFAULT_BELT_SPEED, EARTH_G, physicsSettings } from '../physics/model';
+import { BRAKE_TORQUE, CONVEYOR_ID, DEFAULT_BELT_SPEED, EARTH_G, physicsSettings, type CoilRun, type PhysicsModel } from '../physics/model';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
+
+/** What a spring is held by, and how stiff it is. */
+function springHow(c: CoilRun, model: PhysicsModel): string {
+  const [a, b] = c.ends.map((e) => (e >= 0 ? model.bodies[e].name : ''));
+  const how = `It pushes back ${Number(c.rate.toPrecision(2))} N for each mm.`;
+  if (a && b) return a === b ? `Both ends are on ${a}, so nothing squashes it.` : `Between ${a} and ${b}. ${how}`;
+  return a || b ? `Held by ${a || b} at one end, free at the other. ${how}` : `Held by nothing: put it between two parts, touching both. ${how}`;
+}
 
 /** Gravity presets, m/s². */
 const PLACES: [string, number][] = [['Off', 0], ['Moon', 1.62], ['Mars', 3.71], ['Earth', EARTH_G]];
@@ -31,10 +39,10 @@ export function createPhysicsPanel(app: App) {
     h('header', { class: 'panel-head' }, h('h2', {}, 'Simulate'), clock),
     body);
   /** Live figures for the selected part, filled in as the physics runs. */
-  let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; belt?: { index: number; el: HTMLElement } } | null = null;
+  let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; coil?: { squash: HTMLElement; push: HTMLElement }; belt?: { index: number; el: HTMLElement } } | null = null;
   let behind: HTMLElement | null = null;
   /** What each joint is doing, filled in as the physics runs. */
-  let liveJoints: { id: string; turn: boolean; driven: boolean; el: HTMLElement; motor?: { most: number; el: HTMLElement } }[] = [];
+  let liveJoints: { id: string; turn: boolean; driven: boolean; pedal?: 'throttle' | 'brake'; el: HTMLElement; motor?: { most: number; el: HTMLElement } }[] = [];
   /** The "connect two turning parts" form being filled in. */
   let linking: { how: 'gears' | 'chain' | 'belt'; from: string; to: string } | null = null;
   /** The "make it move" form being filled in, for one part. */
@@ -141,7 +149,7 @@ export function createPhysicsPanel(app: App) {
     const name = group.length > 1 ? `${j.name.replace(/ \d+$/, '')} (${group.length})` : j.name;
     const now = h('span', { class: 'rn-speed' }, '–');
     const pull = h('span', {}, '–');
-    liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, el: now, ...(d?.motor ? { motor: { most: d.motor.torque, el: pull } } : {}) });
+    liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, ...(j.pedal ? { pedal: j.pedal.does } : {}), el: now, ...(d?.motor ? { motor: { most: d.motor.torque, el: pull } } : {}) });
     // turned by another part, through gears, a chain or a belt
     const pm = app.physics.model, at = pm?.joints.find((x) => x.id === j.id)?.a;
     const geared = !d && at !== undefined && !!pm!.links.some((l) => l.terms.some((t) => t.body === at));
@@ -164,13 +172,26 @@ export function createPhysicsPanel(app: App) {
     },
     ([['free', geared ? 'What it is connected to' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
       .map(([v, label]) => h('option', { value: v, selected: (d?.motor ? 'motor' : d?.mode ?? 'free') === v }, label)));
+    const pedal = h('select', {
+      id: `ph-pedal-${i}`,
+      onchange: () => app.setJoints(ids, `Change what ${j.name} does`, (x) => {
+        if (pedal.value === 'none') { delete x.pedal; return; }
+        x.pedal = { ...x.pedal, does: pedal.value as 'throttle' };
+        delete x.drive;
+        x.range ??= [0, 20];
+      }),
+    }, ([['none', 'Not a pedal'], ['throttle', 'The throttle: Up arrow'], ['brake', 'The brake: Down arrow']] as [string, string][])
+      .map(([v, label]) => h('option', { value: v, selected: (j.pedal?.does ?? 'none') === v }, label)));
     const ranged = d?.mode === 'swing' || !!j.range;
     const range = j.range ?? span;
     return h('article', { class: 'rn-card ph-joint', 'aria-current': String(group.some((x) => x.parts.some((p) => app.store.selection.includes(p)))) },
       h('div', { class: 'rn-card-head' },
         h('button', { class: 'rn-name', type: 'button', title: 'Select it', onclick: () => app.store.select(group.flatMap((x) => x.parts)) }, name), now),
       h('p', { class: 'rn-kind' }, `${sayJoint(doc, j).replace(/^./, (c) => c.toUpperCase())}.`),
-      h('div', { class: 'field' }, h('label', { for: `ph-drive-${i}` }, 'Driven by'), mode),
+      j.pedal ? h('p', { class: 'rn-kind' }, j.pedal.does === 'throttle' ? 'Hold it with the mouse, or hold the Up arrow: the engine pulls as hard as it is pressed.' : 'Hold it with the mouse, or hold the Down arrow: it stops the wheels.')
+        : h('div', { class: 'field' }, h('label', { for: `ph-drive-${i}` }, 'Driven by'), mode),
+      j.pedal || (turn && !d && !j.way && !j.steer && !geared && group.length === 1) ? h('div', { class: 'field' }, h('label', { for: `ph-pedal-${i}` }, 'Pedal'), pedal) : null,
+      j.pedal?.does === 'brake' ? numberField(`ph-brake-${i}`, 'Holds with (N·m)', j.pedal.torque ?? BRAKE_TORQUE, 20, 1e6, (v) => app.setJoints(ids, `Change how hard ${j.name} holds`, (x) => { if (x.pedal && v) x.pedal.torque = Math.abs(v); })) : null,
       d ? h('div', { class: 'ph-pair' },
         numberField(`ph-jspeed-${i}`, d.motor ? 'Top speed (rpm)' : `Speed (${unit})`, Number(Math.abs(d.speed).toFixed(2)), turn ? 10 : 5, 100000, (v) => {
           if (v) app.setJoints(ids, `Change the speed of ${j.name}`, (x) => { if (x.drive) x.drive.speed = Math.sign(x.drive.speed || 1) * v; });
@@ -317,18 +338,19 @@ export function createPhysicsPanel(app: App) {
     const jointed = !!model && (doc.joints ?? []).some((j) => j.kind !== 'fixed' && (j.parts[0] === id || j.parts.includes(id)));
     const m = getMaterial(n.material);
     const speed = h('span', {}, '–'), spin = h('span', {}, '–'), height = h('span', {}, '–');
-    const beltNow = h('span', {}, '–');
-    live = index >= 0 ? { index, speed, spin, height, belt: belt ? { index: beltIndex, el: beltNow } : undefined } : null;
+    const beltNow = h('span', {}, '–'), squash = h('span', {}, '–'), push = h('span', {}, '–');
+    live = index >= 0 ? { index, speed, spin, height, ...(mb?.soft?.coil ? { coil: { squash, push } } : {}), belt: belt ? { index: beltIndex, el: beltNow } : undefined } : null;
     const driver = belt?.drive ? model!.bodies[belt.drive.body]?.name : '';
     const others = mb ? mb.bodies.filter((b) => b !== id).map((b) => doc.nodes[b]?.name ?? b) : [];
     const how = mb?.fixed ? 'Held in place.'
+      : mb?.soft?.coil ? springHow(mb.soft.coil, model!)
       : mb?.soft ? `${m.name} is soft: it bends under load as the real material would.`
         : others.length ? `Moves as one with ${others.slice(0, 3).join(', ')}${others.length > 3 ? ` and ${others.length - 3} more` : ''}.`
           : m.E < SOFT_E ? `${m.name} is soft, but this shape is too short or held too many ways to bend here.` : '';
     return h('article', { class: 'rn-card ph-part' },
       h('div', { class: 'rn-card-head' }, h('span', { class: 'rn-name' }, n.name), h('span', { class: 'rn-kind' }, m.name)),
       mb ? h('dl', { class: 'rn-figs' },
-        belt ? fig('Belt', beltNow) : fig('Speed', speed), fig('Spin', spin), fig('Centre', height),
+        ...(mb.soft?.coil ? [fig('Squashed', squash), fig('Pushing', push)] : [belt ? fig('Belt', beltNow) : fig('Speed', speed), fig('Spin', spin), fig('Centre', height)]),
         fig('Mass', mb.mass.mass >= 1 ? `${Number(mb.mass.mass.toFixed(2))} kg` : `${Number((mb.mass.mass * 1000).toFixed(1))} g`)) : null,
       how && !beltPart ? h('p', { class: 'rn-kind' }, how) : null,
       holdField(id, set, conveyor, beltPart),
@@ -392,6 +414,7 @@ export function createPhysicsPanel(app: App) {
       const r = w.jointReadout(j.id);
       if (!r) continue;
       if (j.motor) j.motor.el.textContent = `${Number(Math.abs(r.pull ?? 0).toPrecision(2)).toLocaleString('en')} N·m`;
+      if (j.pedal) { const f = w.pedal(j.pedal) ?? 0; j.el.textContent = f < 0.02 ? 'Up' : `${Math.round(f * 100)}% pressed`; continue; }
       j.el.textContent = j.driven ? (j.turn ? `${Math.round(Math.abs(r.speed)).toLocaleString('en')} rpm` : speedText(Math.abs(r.speed))) : `${Math.round(r.place)}${j.turn ? '°' : ' mm'}`;
     }
     if (live && w) {
@@ -400,6 +423,11 @@ export function createPhysicsPanel(app: App) {
       live.spin.textContent = `${Math.round(r.rpm).toLocaleString('en')} rpm`;
       const floor = app.physics.model?.floor;
       live.height.textContent = `${Math.round(r.height - (floor ?? 0))} mm${floor !== null && floor !== undefined ? ' up' : ''}`;
+      const c = live.coil && w.coilReadout(live.index);
+      if (c) {
+        live.coil!.squash.textContent = `${c.squash.toFixed(1).replace('-0.0', '0.0')} mm`;
+        live.coil!.push.textContent = `${Math.abs(c.push) < 10 ? c.push.toFixed(1).replace('-0.0', '0.0') : Math.round(c.push)} N`;
+      }
       if (live.belt) live.belt.el.textContent = speedText(Math.abs(w.beltSpeed(live.belt.index)));
     }
   }

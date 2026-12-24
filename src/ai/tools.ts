@@ -26,6 +26,7 @@ import { clearance, findInterference, massProperties } from '../core/analysis';
 import { HOLE_SIZES } from '../core/holes';
 import { getMaterial } from '../core/materials';
 import { worldMatrix } from '../core/doc';
+import { mirrorBodies, sidePlane, SIDES, type MirrorResult } from '../core/mirror';
 import { describeFace, faceBySide, planarFaces, toFaceRef, type Side } from '../sim/faces';
 import { COMPONENTS, getComponent, insertComponent } from '../core/components';
 import {
@@ -33,6 +34,7 @@ import {
 } from '../core/mount';
 import { verdict } from '../sim/run';
 import { analyzeMechanism, beltSpeed, solveMechanism } from '../core/mechanism';
+import { saySpeed } from '../core/jointmotion';
 import { applyDfmFix, checkBody, makeOf, type DfmReport } from '../core/dfm';
 import { topLevelOf } from '../core/doc';
 import { CABLES, DEFAULT_CABLE, cableType, describeCable, rerouteCable, routeCable, routeSummary, type RouteReport } from '../core/route';
@@ -165,7 +167,10 @@ export const schemas = {
     step2: vec3('linear: offset in the second direction (mm)').optional(),
     axis: z.enum(['x', 'y', 'z']).describe('circular: axis direction').optional(),
     angle: num('circular: total sweep in degrees. 360 spaces instances evenly around a full circle').optional(),
-    plane: z.enum(['xy', 'yz', 'xz']).describe('mirror: plane to mirror across').optional(),
+    across: z.enum(SIDES).describe('mirror: across this side of the bodies themselves, so a half becomes a whole in one piece: half a cylinder whose flat face is on its left takes "left"').optional(),
+    plane: z.enum(['xy', 'yz', 'xz']).describe('mirror: plane to mirror across instead, through origin').optional(),
+    normal: vec3('mirror: for a plane at any angle, the direction it faces, through origin').optional(),
+    separate: z.boolean().describe('mirror: keep the other half as a body of its own. Otherwise the halves become one body where they meet').optional(),
     origin: vec3('circular: point the axis passes through; mirror: point the plane passes through. Default [0,0,0].').optional(),
     name: z.string().optional(),
   }),
@@ -464,10 +469,10 @@ const DESCRIPTIONS: Record<ToolName, string> = {
   refine_to_image: 'Tunes a build_model model to its pictures: tries many values for its sizes until the outline, the lines inside it and the colour areas match best, over every matched picture at once, and rebuilds the model with them. With nothing named it tunes everything the pictures show; or name sizes, and parts by ref (a group with all in it, or "group.part"). Centred and square parts stay so, and the overall height holds unless its size is named. Run it once the parts are roughly right; it cannot add parts that are missing.',
   get_design: 'Returns the full feature tree with every part\'s id, parameters, world position and rotation, material, and world bounding box. Call this when you need details that the model state in the latest message does not show, or after several changes to re-check positions.',
   create_part: 'Adds a new solid part. Use it for every new feature, including cutting tools (holes, pockets, slots) that you will subtract afterwards. Returns the new id and its world bounding box. Shapes are centred on their local origin except extrude and revolve, whose outline coordinates are used as given.',
-  add_component: 'Inserts a ready-made component (DC motor, stepper, servo, bearing, screw, nut, washer, T-slot extrusion, Arduino, Raspberry Pi, fan, battery) at its datasheet size, as one combined body whose parts stay editable. The catalogue in your instructions lists the ids, options and where each component\'s origin is. Returns the new body\'s id and world bounding box.',
+  add_component: 'Inserts a ready-made component (DC motor, stepper, servo, bearing, screw, spring, nut, washer, T-slot extrusion, Arduino, Raspberry Pi, fan, battery) at its datasheet size, as one combined body whose parts stay editable. The catalogue in your instructions lists the ids, options and where each component\'s origin is. Returns the new body\'s id and world bounding box.',
   update_part: 'Changes an existing part, combined body or pattern: rename, edit dimensions, move or rotate (world coordinates, even for parts inside a group), change material, show or hide, switch a combined body\'s operation, or edit a pattern. Use this instead of deleting and re-creating, so the user keeps a clean history.',
   combine: 'Joins, cuts or intersects bodies into one combined body. The inputs stay editable inside it. Use subtract to make holes, pockets and slots: target_id is the body being cut, tool_ids are the cutters. Bodies at different levels of the tree are combined as the whole top-level bodies they belong to. A union closes gaps under 0.5 mm along x, y or z by moving the tools to touch, and the result has a warning when the bodies do not touch (the body is then several separate pieces) or a cutter misses the target.',
-  create_pattern: 'Repeats bodies: linear (rows/grids), circular (bolt circles, spokes) or mirror (symmetric features). The result is one body that can be used as a tool in combine. Create the single source feature in its first position before patterning it.',
+  create_pattern: 'Repeats bodies: linear (rows/grids), circular (bolt circles, spokes) or mirror. Create the single source feature in its first position first. A linear or circular result is one body that can be used as a tool in combine. mirror makes the other half of any body, or of a part inside one, across a side of it (across), a main plane or a plane at any angle: draw half of a symmetric part and mirror it. Halves that meet become one body; a body clear of the plane, and any library component, gets a second one on the other side.',
   duplicate_part: 'Copies a part or group, optionally offset. Prefer create_pattern for regular arrays.',
   delete_parts: 'Deletes parts and everything inside them. Only delete what the user asked for or what you created in this conversation and no longer need.',
   ungroup: 'Dissolves a combined body (its inputs become separate bodies again) or turns a linear/circular pattern into separate copies.',
@@ -1491,7 +1496,17 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         } else if (input.type === 'circular') {
           spec = { type: 'circular', count: input.count ?? 4, axis: input.axis ?? 'z', angle: input.angle ?? 360 };
         } else {
-          spec = { type: 'mirror', plane: input.plane ?? 'yz' };
+          const k = ['yz', 'xz', 'xy'].indexOf(input.plane ?? 'yz'), normal = input.normal ?? ([0, 1, 2].map((i) => (i === k ? 1 : 0)) as Vec3);
+          const p = input.across ? sidePlane(store.doc, engine, input.source_ids, input.across) : { at: input.origin ?? ([0, 0, 0] as Vec3), normal };
+          if (!p) throw new Error('Those bodies have no shape to mirror');
+          let res!: MirrorResult;
+          store.apply(`Mirror ${names(store.doc, input.source_ids)}`, (d) => {
+            res = mirrorBodies(d, engine, input.source_ids, p, input.separate ? 'copy' : 'join');
+            if (input.name) getNode(d, res.ids[0]).name = input.name;
+            return true;
+          });
+          const [first, ...rest] = res.ids.map((x) => describeNode(store.doc, engine, x, true));
+          return ok(res.message, { ...first, ...(rest.length ? { others: rest } : {}), ...(res.warning ? { warning: res.warning } : {}) });
         }
         const id = store.apply(`Pattern ${names(store.doc, input.source_ids)}`, (d) => createPattern(d, input.source_ids, spec, input.origin, input.name));
         return ok(`Made ${store.doc.nodes[id].name}`, describeNode(store.doc, engine, id, true));
@@ -2415,7 +2430,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
             const st = s.drivers.get(d.id)!;
             return {
               id: d.id, name: d.name, kind: d.spec.kind, status: st.status, power: st.source,
-              volts_at_motor: r(st.volts, 2), current_a: r(st.amps, 3), speed_rpm: r(st.rpm, 1),
+              ...(d.spec.kind === 'engine' ? { power_w: r(st.watts ?? 0, 0) } : { volts_at_motor: r(st.volts, 2), current_a: r(st.amps, 3) }), speed_rpm: r(st.rpm, 1),
               torque_nm: nm(st.torque), max_torque_nm: nm(st.maxTorque),
               ...(st.airflow !== undefined ? { airflow_m3_per_h: r(st.airflow, 1) } : {}),
               ...(st.servo ? { servo: { target_deg: st.servo.target, sweep: st.servo.sweep, moving_rpm: r(st.servo.rpm, 1), moving_current_a: r(st.servo.moveAmps, 3), holding_current_a: r(st.servo.holdAmps, 3) } } : {}),
@@ -2423,6 +2438,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
               ...(st.warning ? { warning: st.warning } : {}),
             };
           }),
+          ...(m.joints.pieces.length ? { on_joints: m.joints.pieces.map((p, i) => ({ name: p.name, bodies: p.bodies, moves: s.joints[i].by === 'none' ? 'no: nothing drives it' : saySpeed(s.joints[i]), driven_by: s.joints[i].by })) } : {}),
           turning_bodies: m.groups.filter((g) => g.bodies.length).map((g) => ({
             bodies: g.bodies,
             speed_rpm: r(s.groups[g.index].rpm, 1),
@@ -2440,7 +2456,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           notes: [...m.notes, ...m.trains.filter((t) => t.jammed).map((t) => t.jammed!)],
         };
         const running = report.motors.filter((x) => x.status === 'running' || x.status === 'servo').length;
-        return ok(m.drivers.length ? `Ran the design: ${running} of ${m.drivers.length} motor${m.drivers.length > 1 ? 's' : ''} turning` : 'Nothing in the design can run', report);
+        return ok(m.drivers.length ? `Ran the design: ${running} of ${m.drivers.length} motor${m.drivers.length > 1 ? 's' : ''} turning` : s.joints.some((j) => j.speed) ? 'Ran the design: its joints move by their own drives' : 'Nothing in the design can run', report);
       }
 
       case 'mount_component': {

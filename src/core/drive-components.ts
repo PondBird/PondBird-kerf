@@ -8,7 +8,7 @@
  * sheet's; the shape of its casing is drawn to fill that size.
  */
 import { CHAINS, CHAIN_SIZES, hubRoom, pitchRadius, sprocketOutline, tipRadius } from './chain';
-import { STEEL, block, body, cut, cyl, finish, join, part, round, type Look } from './component-kit';
+import { STEEL, block, body, cut, cyl, finish, join, part, rotor, round, type Look } from './component-kit';
 import type { ComponentDef } from './components';
 import type { Doc, Vec2 } from './types';
 
@@ -62,7 +62,7 @@ function engine(doc: Doc, o: Record<string, string>): string[] {
     const m = ((from + to) / 2) * k, a = (25 * Math.PI) / 180;
     return part(doc, 'box', { name: n, params: { width: s(w), depth: s(to - from), height: s(t) }, at: [s(-8), round(m * Math.cos(a)), round(m * Math.sin(a))], rot: [25, 0, 0] });
   };
-  const shaft = cut(doc, bar(doc, 'Shaft', d, face - 12, face + e.shaftLong), [block(doc, 'Keyway', face + 6, face + e.shaftLong + 1, -key / 2, key / 2, d / 2 - deep, d)], 'Keyed shaft');
+  const shaft = rotor(doc, cut(doc, bar(doc, 'Shaft', d, face - 12, face + e.shaftLong), [block(doc, 'Keyway', face + 6, face + e.shaftLong + 1, -key / 2, key / 2, d / 2 - deep, d)], 'Keyed shaft'));
   const foot = block(doc, 'Base', s(-72), face, -(e.bolts[0] / 2 + 17), e.bolts[0] / 2 + 17, base, base + s(14));
   const main = join(doc, 'Engine', [
     foot, block(doc, 'Crankcase', s(-72), s(50), s(-72), s(72), base + s(14), s(58)), bar(doc, 'Side cover', s(128), s(48), face), shaft,
@@ -149,7 +149,7 @@ export const DRIVE_COMPONENTS: ComponentDef[] = [
     origin: 'on the shaft\'s centre line, over the middle of the four bolts; shaft along +X (body ends at x = 67), foot 60 mm below',
     along: 'x',
     build(doc) {
-      const shaft = bar(doc, 'Shaft', 8, 60, 97);
+      const shaft = rotor(doc, bar(doc, 'Shaft', 8, 60, 97));
       const legs = [-1, 1].map((q) => block(doc, 'Foot leg', -60, 60, q * 24 - 4, q * 24 + 4, -57, -30));
       const parts = [bar(doc, 'Can', 106, -67, 55), bar(doc, 'Front cap', 98, 55, 67), bar(doc, 'Rear cap', 60, -72, -67), shaft, ...legs, block(doc, 'Foot plate', -75, 75, -36.5, 36.5, -60, -56)];
       const holes = [[-49.5, -28.5], [49.5, -28.5], [49.5, 28.5], [-49.5, 28.5]].map(([x, y], i) => cyl(doc, `M6 hole ${i + 1}`, 5, -61, 6, x, y));

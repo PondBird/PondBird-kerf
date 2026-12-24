@@ -53,6 +53,13 @@ export function stockOf(doc: Doc, id: string): Fabricated | null {
   }
 }
 
+/** Whether a body is a cable or cord, bought by the metre: thin, solid, long and of plastic. */
+export function isCable(n: DocNode | undefined): boolean {
+  if (n?.kind !== 'part' || (n.shape !== 'pipe' && n.shape !== 'sweep') || n.route || (n.params.wall ?? 0) > 0) return false;
+  const d = n.params.diameter ?? 10;
+  return d <= 8 && getMaterial(n.material).group === 'Plastic' && pathLength(n.params.path ?? []) > 20 * d;
+}
+
 /** Whether a metal body would be cut from stock, bent and welded unless someone says otherwise: frames, tubes with bends, long rods with ends, sheets too big for a mill. */
 export function isFabricated(doc: Doc, id: string): boolean {
   const n = doc.nodes[id];

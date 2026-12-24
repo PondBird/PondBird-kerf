@@ -27,11 +27,13 @@ export type ShapeType =
   | 'pipe'
   | 'loft'
   | 'profile_sweep'
-  | 'sculpt';
+  | 'sculpt'
+  | 'thread'
+  | 'spring';
 
 /**
  * Shapes that can be added directly. A sweep (a cable) is made by Route, along the path it
- * finds; a belt by Belt, round the pulleys it wraps.
+ * finds; a belt by Belt, round the pulleys it wraps; a thread and a spring come with their components.
  */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
@@ -148,6 +150,11 @@ export interface ShapeParams {
    * in order round the loop, anticlockwise looking down Z. The belt's inside rests on them.
    */
   pulleys?: Vec3[];
+  /** Thread: how far it climbs each turn. */
+  pitch?: number;
+  /** Spring: the wire it is wound from, and how many times it goes round in all, a closed coil at each end included. */
+  wire_diameter?: number;
+  turns?: number;
   /** Belt that is a roller chain: its size ("#35"), and the middle of every roller in the belt's plane, in order round the loop. */
   chain?: string;
   rollers?: Vec2[];
@@ -421,6 +428,9 @@ export interface JointLink {
   from?: Joint['from'];
 }
 
+/** What pressing a pedal does: opens the throttle, or brakes what turns on these joints (the wheels on the ground, if none are named) with this much, N·m. */
+export interface PedalSetting { does: 'throttle' | 'brake'; on?: string[]; torque?: number }
+
 /** Parts that move together on another part, and how. */
 export interface Joint {
   id: string;
@@ -440,6 +450,8 @@ export interface Joint {
   steer?: number;
   /** Which way it turns when the machine it rolls along goes forward, for a wheel that something else drives. */
   way?: 1 | -1;
+  /** A pedal: pressed to the far end of its range, and let go back to where it is drawn. */
+  pedal?: PedalSetting;
   /** Turns with another joint, as geared to it: this many turns for each of its turns. */
   follows?: { joint: string; ratio: number };
   /** The model of build_model it belongs to, its name there, and what it was made from. */

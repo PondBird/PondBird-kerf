@@ -12,7 +12,7 @@ import { TriangleBVH } from './bvh';
 import { descendants, getNode, localMatrix, patternInstances, worldMatrix } from './doc';
 import { getMaterial } from './materials';
 import { holeGeometry } from './holes';
-import { isFabricated } from './stock';
+import { isCable, isFabricated } from './stock';
 import { findResize, MIN_SIZE } from './pushpull';
 import type { AxisDir, Doc, DocNode, PartNode, Process, ShapeParams, Vec2, Vec3 } from './types';
 
@@ -88,7 +88,7 @@ const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2
 
 /** How a body is made when nobody has said: bought parts and glass are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
-  if (n.component || n.cover || n.hardware || n.route || n.clip || (n.kind === 'part' && n.params.chain)) return 'none';
+  if (n.component || n.cover || n.hardware || n.route || n.clip || (n.kind === 'part' && n.params.chain) || isCable(n)) return 'none';
   const m = getMaterial(n.material);
   // blown, pressed or cut by a glazier
   if (m.group === 'Glass') return 'none';
@@ -467,6 +467,37 @@ function corners(c: Ctx) {
   }
 }
 
+/**
+ * Whether a cutter coming in from an open side makes this corner of a cut box
+ * as it is, sharp: the end of the cutter makes one wall and its side the other,
+ * as when a step is milled along an edge. The corner runs along the box's Z.
+ */
+function cutFromSide(c: Ctx, pl: Placement, sx: number, sy: number): boolean {
+  const P = pl.node.params, half = [P.width! / 2, P.depth! / 2, P.height! / 2], sign = [sx, sy];
+  const inside = (p: number[], k: number, s: number, far: number) => {
+    const from = new Vector3(...(p as Vec3)).applyMatrix4(pl.M);
+    const way = new Vector3().setComponent(k, s).transformDirection(pl.M);
+    return c.bvh.insideRanges([from.x, from.y, from.z], [way.x, way.y, way.z], 0, far).reduce((t, [x, y]) => t + y - x, 0);
+  };
+  const spread = [-0.9, 0, 0.9];
+  // nothing of the part may stand in front of a side the cutter comes in by
+  const open = (k: number, s: number) => {
+    const [u, v] = [0, 1, 2].filter((x) => x !== k);
+    return spread.every((i) => spread.every((j) => { const p = [0, 0, 0]; p[k] = s * half[k]; p[u] = i * half[u]; p[v] = j * half[v]; return inside(p, k, s, 1e4) < 0.05; }));
+  };
+  return [0, 1].some((k) => {
+    const o = 1 - k;
+    if (!open(k, -sign[k])) return false;
+    // an end that is closed leaves a corner of its own there
+    const closed = [-1, 1].some((s) => spread.some((i) => { const p = [0, 0, s * half[2]]; p[k] = i * half[k]; p[o] = sign[o] * (half[o] - 0.1); return inside(p, 2, s, 0.3) > 0.1; }));
+    if (closed) return false;
+    // between two walls the cutter is no thicker than the gap, and bends if it reaches in too far
+    if (open(o, -sign[o])) return true;
+    const p = [0, 0, 0]; p[k] = sign[k] * (half[k] - 0.01); p[o] = sign[o] * (half[o] + 0.1);
+    return inside(p, k, -sign[k], 2 * half[k]) <= 4 * 2 * half[o];
+  });
+}
+
 function boxCorners(c: Ctx, pl: Placement) {
   const n = pl.node, P = n.params;
   const w = P.width!, d = P.depth!, h = P.height!, cr = P.corner_radius ?? 0;
@@ -480,6 +511,7 @@ function boxCorners(c: Ctx, pl: Placement) {
     const local = new Vector3(sx * (w / 2 - cr + k), sy * (d / 2 - cr + k), 0).applyMatrix4(pl.M);
     const ranges = c.bvh.insideRanges([local.x, local.y, local.z], a, -h / 2, h / 2);
     const here = ranges.reduce((s, [x, y]) => s + y - x, 0);
+    if (here > 0.3 && cutFromSide(c, pl, sx, sy)) continue;
     if (here > 0.3) {
       // dots down the corner itself
       const edge = new Vector3(sx * (w / 2 - cr + cr / Math.SQRT2), sy * (d / 2 - cr + cr / Math.SQRT2), 0).applyMatrix4(pl.M);

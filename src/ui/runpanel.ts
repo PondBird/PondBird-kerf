@@ -1,5 +1,6 @@
 import type { App } from '../app';
 import { beltSpeed, fmtAmps, fmtBeltSpeed, fmtTorque, fmtTorqueOf, type Driver, type DriverState, type Mechanism, type RunState, type TurningGroup } from '../core/mechanism';
+import { saySpeed } from '../core/jointmotion';
 import { openLibrary } from './library';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
@@ -13,7 +14,8 @@ const STATUS: Record<DriverState['status'], [string, string]> = {
   'low-voltage': ['Voltage too low', 'bad'],
 };
 
-const KIND_NAME: Record<Driver['spec']['kind'], string> = { dc: 'DC motor', stepper: 'Stepper', servo: 'Servo', fan: 'Fan' };
+const KIND_NAME: Record<Driver['spec']['kind'], string> = { dc: 'DC motor', stepper: 'Stepper', servo: 'Servo', fan: 'Fan', engine: 'Engine' };
+const kindName = (d: Driver) => (d.spec.kind === 'engine' && !d.spec.petrol ? 'Electric motor with its own battery and controller' : d.spec.kind === 'engine' ? 'Petrol engine' : KIND_NAME[d.spec.kind]);
 const rpmText = (r: number) => `${Math.round(Math.abs(r)).toLocaleString('en')} rpm`;
 const volts = (v: number) => `${Number(v.toFixed(2))} V`;
 
@@ -39,6 +41,10 @@ export function createRunPanel(app: App) {
 
   function powerControl(m: Mechanism, d: Driver) {
     const setting = app.store.doc.run?.drives[d.id]?.power ?? 'supply';
+    if (d.spec.kind === 'engine') {
+      const box = h('input', { type: 'checkbox', checked: setting !== 'off', onchange: () => app.setDrive(d.id, { power: box.checked ? 'supply' : 'off' }) });
+      return h('label', { class: 'check' }, box, 'Switched on, at full throttle');
+    }
     const battery = m.batteries.find((b) => b.id === setting);
     const value = battery ? m.packs[battery.pack].batteries[0] : setting === 'supply' ? 'supply' : 'off';
     const id = `rn-power-${d.id}`;
@@ -53,9 +59,9 @@ export function createRunPanel(app: App) {
 
   function driverControls(d: Driver) {
     const set = app.store.doc.run?.drives[d.id] ?? {};
-    if (d.spec.kind === 'dc') {
+    if (d.spec.kind === 'dc' || (d.spec.kind === 'engine' && !d.spec.petrol)) {
       const box = h('input', { type: 'checkbox', checked: !!set.reverse, onchange: () => app.setDrive(d.id, { reverse: box.checked }) });
-      return h('label', { class: 'check' }, box, 'Reverse (swap the wires)');
+      return h('label', { class: 'check' }, box, d.spec.kind === 'dc' ? 'Reverse (swap the wires)' : 'Reverse');
     }
     if (d.spec.kind === 'stepper') {
       const id = `rn-rpm-${d.id}`;
@@ -93,17 +99,18 @@ export function createRunPanel(app: App) {
       figs.push(fig('Torque', fmtTorqueOf(st.torque, st.maxTorque)));
     } else {
       figs.push(fig('Speed', rpmText(st.rpm)));
-      figs.push(fig('Current', fmtAmps(st.amps)));
+      if (d.spec.kind === 'engine') figs.push(fig('Power', `${Math.round(st.watts ?? 0).toLocaleString('en')} W`));
+      else figs.push(fig('Current', fmtAmps(st.amps)));
       if (d.spec.kind === 'fan') figs.push(fig('Air flow', st.airflow ? `${Number(st.airflow.toFixed(1))} m³/h` : '0'));
       else figs.push(fig('Torque', st.maxTorque > 0 ? fmtTorqueOf(st.torque, st.maxTorque) : fmtTorque(st.torque)));
     }
-    if (st.status !== 'off') figs.push(fig('At the motor', volts(st.volts)));
+    if (st.status !== 'off' && d.spec.kind !== 'engine') figs.push(fig('At the motor', volts(st.volts)));
     const current = app.store.selection.includes(d.id);
     return h('article', { class: 'rn-card', 'aria-current': current ? 'true' : undefined },
       h('div', { class: 'rn-card-head' },
         h('button', { class: 'rn-name', type: 'button', onclick: () => select(d.id) }, d.name),
         h('span', { class: `rn-pill ${tone}` }, label)),
-      h('p', { class: 'rn-kind' }, KIND_NAME[d.spec.kind]),
+      h('p', { class: 'rn-kind' }, kindName(d)),
       h('dl', { class: 'rn-figs' }, figs),
       powerControl(m, d),
       driverControls(d),
@@ -164,6 +171,25 @@ export function createRunPanel(app: App) {
             : h('p', { class: 'muted small' }, 'Cannot turn: the loads set now are more than the motor can drive.')));
   }
 
+  /** What moves on joints: the wheels, cranks and arms, each with its speed. */
+  function jointList(m: Mechanism, s: RunState): (HTMLElement | null)[] {
+    const doc = app.store.doc, groups = new Map<string, { name: string; ids: string[]; n: number; say: string; why: string }>();
+    m.joints.pieces.forEach((p, i) => {
+      const v = s.joints[i], still = v.by === 'none' || (!v.speed && v.by !== 'carried' && v.mode !== 'keys');
+      const why = v.by === 'motor' ? 'Turned by the motor' : v.by === 'carried' ? 'Carried round by what it is held by' : v.mode === 'keys' ? 'Moved with keys in Simulate' : v.mode === 'pedal' ? 'Right down, as the engine runs at full throttle' : v.by === 'drive' ? 'At the speed its joint is set to' : 'Free: nothing drives it';
+      const say = still ? 'Still' : saySpeed(v), name = p.name.replace(/ \d+$/, ''), key = `${name}/${say}/${why}`;
+      const g = groups.get(key) ?? { name, ids: [], n: 0, say, why };
+      g.ids.push(...p.bodies.filter((id) => doc.nodes[id])); g.n++;
+      groups.set(key, g);
+    });
+    if (!groups.size) return [];
+    return [h('h3', { class: 'rn-sub' }, 'On joints'), ...[...groups.values()].map((g) => h('article', { class: 'rn-card quiet', 'aria-current': g.ids.some((id) => app.store.selection.includes(id)) ? 'true' : undefined },
+      h('div', { class: 'rn-card-head' },
+        h('button', { class: 'rn-name', type: 'button', onclick: () => app.store.select(g.ids) }, g.n > 1 ? `${g.name} (${g.n})` : g.name),
+        h('span', { class: 'rn-speed' }, g.say)),
+      h('p', { class: 'rn-kind' }, `${g.why}.`)))];
+  }
+
   function packCard(m: Mechanism, s: RunState, pi: number) {
     const p = m.packs[pi];
     const st = s.packs[pi];
@@ -200,18 +226,20 @@ export function createRunPanel(app: App) {
       return;
     }
     count.textContent = m.drivers.length ? `${m.drivers.length} motor${m.drivers.length === 1 ? '' : 's'}` : '';
-    if (!m.drivers.length) {
+    const jointed = jointList(m, s);
+    if (!m.drivers.length && !jointed.length) {
       body.replaceChildren(h('div', { class: 'rn-empty' },
-        h('p', {}, 'Nothing in this design can move yet. Add a motor, servo or fan, put a gear or wheel on its shaft, and add batteries to power it.'),
+        h('p', {}, 'Nothing in this design can move yet. Add a motor, engine, servo or fan and put a gear or wheel on its shaft, or make a part turn or slide in the Simulate tab.'),
         h('button', { class: 'btn primary', type: 'button', onclick: () => openLibrary(app) }, svgIcon(ICONS.motor, 16), 'Add a component')));
       return;
     }
     const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
     const parts: (HTMLElement | null)[] = [
-      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, gears that mesh turn each other, and a belt turns every roller it goes round. A part on a pin turning freely in a gear\'s hole is carried round with it. Batteries that touch form a pack, wired in series.'),
+      h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, gears that mesh turn each other, and a belt turns every roller it goes round. Wheels, cranks and arms on joints move with whatever drives them. Batteries that touch form a pack, wired in series.'),
       ...m.drivers.map((d) => driverCard(m, s, d)),
     ];
     if (turning.length) parts.push(h('h3', { class: 'rn-sub' }, 'Turning parts'), ...turning.map((g) => groupCard(m, s, g)));
+    parts.push(...jointed);
     const linked = (m.linkages ?? []).filter((L) => L.links.length);
     if (linked.length) {
       const doc = app.store.doc;
@@ -225,14 +253,15 @@ export function createRunPanel(app: App) {
     }
     const running = (m.belts ?? []).filter((b) => b.train >= 0 && m.trains[b.train]?.drivers.length);
     if (running.length) {
-      parts.push(h('h3', { class: 'rn-sub' }, 'Belts'),
+      parts.push(h('h3', { class: 'rn-sub' }, running.every((b) => b.pitch) ? 'Chains' : running.some((b) => b.pitch) ? 'Belts and chains' : 'Belts'),
         ...running.map((b) => h('article', { class: 'rn-card quiet' },
           h('div', { class: 'rn-card-head' },
             h('button', { class: 'rn-name', type: 'button', onclick: () => app.store.select([b.id]) }, b.name),
             h('span', { class: 'rn-speed' }, fmtBeltSpeed(beltSpeed(b, s)))),
           h('p', { class: 'rn-kind' }, b.kind === 'conveyor'
             ? 'Its belt runs at this speed. In Simulate it carries what sits on it.'
-            : `Goes round ${b.pulleys.length} pulleys. In Simulate its top carries what sits on it.`))));
+            : b.pitch ? `Goes round ${b.pulleys.length} sprockets, a link for each tooth.`
+              : `Goes round ${b.pulleys.length} pulleys. In Simulate its top carries what sits on it.`))));
     }
     if (m.packs.length) parts.push(h('h3', { class: 'rn-sub' }, 'Batteries'), ...m.packs.map((p) => packCard(m, s, p.index)));
     const notes = [...m.notes, ...m.trains.filter((t) => t.jammed && t.drivers.length).map((t) => t.jammed!)];

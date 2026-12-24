@@ -11,7 +11,7 @@ interface PartSpec {
 }
 
 export const part = (doc: Doc, shape: ShapeType, s: PartSpec) =>
-  addPart(doc, { shape, name: s.name, params: s.params, position: s.at ?? [0, 0, 0], rotation: s.rot ?? [0, 0, 0], material: s.material });
+  addPart(doc, { shape, name: s.name, params: s.params, position: s.at ?? [0, 0, 0], rotation: s.rot ?? [0, 0, 0], material: s.material }, shape === 'thread' || shape === 'spring');
 
 /** Marks a piece that turns when the component runs. */
 export function rotor(doc: Doc, id: string): string {

@@ -152,7 +152,7 @@ describe('whether it can be built', () => {
     expect(cost.lines.find((l) => l.name === 'Frame')!.how).toMatch(/^Bent tube/);
     expect(cost.perUnit).toBeGreaterThan(800);
     expect(cost.perUnit).toBeLessThan(3000);
-    expect(doc.order.flatMap((id) => checkBody(doc, engine, id)?.issues.filter((i) => i.severity === 'error').map((i) => `${doc.nodes[id].name}: ${i.title}`) ?? [])).toEqual([]);
+    expect(doc.order.flatMap((id) => checkBody(doc, engine, id)?.issues.filter((i) => i.severity !== 'info').map((i) => `${doc.nodes[id].name}: ${i.title}`) ?? [])).toEqual([]);
   });
 });
 
