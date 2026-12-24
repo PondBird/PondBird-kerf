@@ -54,7 +54,7 @@ Without accounts, to use the assistant on the website, each person connects thei
 - Exploded view (`Shift+X`, or the button under the view): a slider spreads every part out from the middle until none is inside another, and Reset puts it back. Joined bodies can be taken apart into what they are made of. It changes only the view, never the design (`src/core/explode.ts`).
 - Push/pull (`Q`, or `E` to extrude): drag a face to make a part longer or shorter. The ends of boxes, cylinders, tubes, slots, gears, extrusions and holes change that part's size while the opposite face stays put; any other flat face grows a new extrusion, or cuts a pocket when pushed in. Round faces work too: the inside of a hole (a plain hole takes any diameter, one with a counterbore or countersink steps through screw sizes), the side of a cylinder, tube, cone or ball, a gear's bore and the round end of a slot. Cuts that come out through the face move with it, so a hole drilled through stays through, a pocket stays open and a sliced piece grows in its own shape.
 - See-through (`X`, or the button under the view): every body turns faint so you can see inside it, with the edges that face you drawn dark and the ones behind drawn lighter.
-- A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), threaded machine screws with five kinds of head (M2 to M10), compression springs of any size, 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
+- A component library with real datasheet sizes: DC motors (130, N20 gear motor, 540, 775), NEMA 17 and 23 steppers, SG90 servo, ball bearings (623 to 6203), socket head screws, nuts and washers (M2 to M8), threaded machine screws with five kinds of head (M2 to M10), compression springs of any size, brushless motors, propellers, a flight controller and LiPo packs for drones, 2020 T-slot extrusion, Arduino Uno, Raspberry Pi 4, cooling fans, batteries, shaft couplings and standoffs. Each is inserted as editable parts.
 - Mount on a face: drop a motor, servo, bearing, fan, board or extrusion onto a plate and Kerf squares it on the face, measures the plate, cuts the clearance holes, shaft openings, servo cut-outs and bearing pockets, and adds stock-length screws with washers, nuts or standoffs (counterbored when the plate is thicker than the screws allow). It warns about holes off the edge and suggests parts that fit: planetary gearheads for steppers, shaft couplings for the shaft size, and gear stages for DC motors. Change a component's size or gearbox and it mounts again with screws to suit; Remove mount puts the plate back as it was.
 - Manufacturing checks as you model, for FDM 3D printing, CNC machining or injection moulding (plastics default to printing, metals to machining). Tube frames, brackets welded from steel plate and bar, and big sheets are taken as cut, bent and welded from stock (`src/core/stock.ts`). Kerf casts rays through each body's mesh to find walls thinner than the process allows (and sections too thick to mould), holes deeper than 10 × their diameter for a drill (3 × for a blind moulded hole), sharp inside corners a round cutter cannot make (it asks for a radius of a third of the pocket's depth), faces a 3-axis mill cannot reach and the setups it needs, undercuts and walls without draft for moulding, overhangs steeper than 45° that need support, and parts bigger than a 256 mm printer. Glass, and skins laid on another part, are not checked unless you say how they are made. Problems are marked on the selected part and listed in Properties, and most come with a one-click fix: shrink the cutting tool or move the hole to thicken a wall, round the pocket's corners, shorten a blind hole, turn the part over for printing, or open the mould along another axis.
 - Type dimensions as expressions with units: `25.4*2`, `1in`, `40 + 2*3`.
@@ -78,6 +78,10 @@ Without accounts, to use the assistant on the website, each person connects thei
 **Simulate**
 - Real-world physics for the whole design, run live in the browser on the Rapier engine. Parts fall, slide, roll, bounce, spin and knock into each other, each with its own material's weight, friction and bounciness, and the mass and inertia of its exact shape.
 - Gravity from 0 (space) to 9.81 m/s² (Earth), with Moon and Mars presets, changed live while it runs. The grid is the floor: parts drawn up in the air fall onto it, and loose parts drawn below it start standing on it. You can turn the floor off. Slow motion down to 40× slower.
+- Places to try a design in: a plain grid, water, a road, a furnished room, hills, ice, the Moon and Mars, each with its own ground, grip, air and gravity (`src/physics/environments.ts`). The 3D view draws the same shapes the physics uses. Roads and hills are scaled to the design; the room is life-size.
+- Air and water: drag, lift and pressure are worked out on patches of every part's real surface, so a card flutters, a propeller blade pulls as its twist and speed say, and a hull floats at the depth its weight needs, hollow hulls included. Wind blows at up to 40 m/s and raises waves on the water. A propeller's pull is close to published figures for common sizes; the flow round a whole machine is an estimate, not a wind tunnel.
+- Drones: three or more propellers on motors that point up, with a flight controller and a battery, take off, hover and fly with W, S, A, D and the arrow keys. The controller only sets motor speeds, so a drone that is too heavy stays down and one with all its propellers turning one way spins. The Quadcopter drone and Airboat templates show both kinds of craft.
+- Only real parts move a machine (`src/core/powered.ts`): a joint turns when a motor or engine is on its shaft or linked to it, an electric motor when there is a battery, wheels steer when there is a servo or a steering wheel. Run and Simulate say what is missing. "Show the movement without the parts" (`physics.pretend`) turns the joints as they are told instead.
 - Rubber, silicone, TPU and foam parts bend: a long soft part is split into pieces joined by springs as stiff as the material and its section, so a rubber strip droops and a foam pad gives as they would.
 - Motors drive what they turn with the same DC motor, stepper and servo models as Run, through real hinges, so a motor reaches its loaded speed and the base it sits on feels the reaction. Meshing gears keep their tooth ratio, pins turn in holes and slide in slots, and touching parts are joined unless set loose.
 - Springs from the library push on what they touch, as stiffly as their wire, diameter and coils make them.
@@ -147,7 +151,8 @@ Limits to keep in mind:
 | Shift+X | Explode: spread the parts out to see how they fit together |
 | Esc | Cancel a push/pull drag; stop a tool, routing, mounting, picking or measuring; leave the flat 2D view; then clear the selection |
 | Space | Pause or play the motion (Run and Simulate tabs) |
-| ↑ ↓ ← → | Drive and steer a machine on wheels, or work its throttle and brake pedals (Simulate tab) |
+| ↑ ↓ ← → | Drive and steer a machine on wheels, work its throttle and brake pedals, or fly a drone along (Simulate tab) |
+| W S A D | Climb, come down and turn a drone (Simulate tab) |
 | ? | Help |
 
 ## Project layout
@@ -158,8 +163,9 @@ src/core       document model, geometry kernel wrapper, analysis, export, undo s
                ray-casting BVH), mechanism and motor models (Run tab), cable routing,
                cost and carbon estimates
 src/physics    Simulate tab (real-world physics): mass properties from meshes, the physics model of a design
-               (bodies, hinges, slots, welds, motors, gears, soft parts, belts) and the
-               Rapier world that runs it
+               (bodies, hinges, slots, welds, motors, gears, soft parts, belts), the Rapier world
+               that runs it, the places it runs in (water, road, house, hills, ice, Moon, Mars),
+               air and water on every surface, and the flight controller of drones
 src/sim        face detection, voxel mesher, FEA solver and worker, result sampling
 src/ai         Claude tool definitions, system prompt, conversation loop
 src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results overlay,
@@ -167,7 +173,8 @@ src/viewport   three.js viewport: rendering, picking, gizmo, dimensions, results
 src/ui         toolbar, parts tree, properties, stress test workflow, Run and Simulate panels, assistant, key setup,
                settings, start screen, help
 src/home       home page styles and screenshots
-src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, belt conveyor, car, go-kart, gear pair)
+src/templates.ts  the starter designs (motor mount, shelf bracket, battery gear drive, belt conveyor, car, go-kart, gear pair;
+               the quadcopter and airboat are in src/flyers.ts)
 tests          geometry, solver and end-to-end simulation tests (npm test)
 ```
 

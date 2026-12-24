@@ -5,7 +5,7 @@
  * fell off, a drive too weak for its load).
  */
 import { Vector3 } from 'three';
-import type { Doc } from '../core/types';
+
 import { liveJoints } from '../core/joints';
 import { gearLink, mainOf, trainSpeeds, type PhysicsModel } from './model';
 import type { PhysicsWorld } from './world';
@@ -24,13 +24,17 @@ export interface TrialReport {
   /** Motors with only so much pull: how fast they turn, how hard they pull, and the gearing to the wheels. */
   motors?: Record<string, unknown>[];
   machines: Record<string, unknown>[];
+  /** What flies on its propellers. */
+  flying?: Record<string, unknown>[];
+  /** On water: how it lies in it. */
+  floating?: Record<string, unknown>[];
   problems: string[];
 }
 
 const r = (v: number, d = 1) => Number(v.toFixed(d)) + 0;
 
-export async function tryOut(doc: Doc, model: PhysicsModel, world: PhysicsWorld, seconds: number, steps: TrialStep[] = [], signal?: AbortSignal): Promise<TrialReport> {
-  const problems: string[] = [];
+export async function tryOut(model: PhysicsModel, world: PhysicsWorld, seconds: number, steps: TrialStep[] = [], signal?: AbortSignal): Promise<TrialReport> {
+  const doc = model.doc, problems = world.lacks.map((l) => l.text);
   const told = model.joints.filter((j) => j.id);
   const by = new Map((doc.joints ?? []).map((j) => [j.id, j]));
   const seen = new Map(told.map((j) => [j.id!, { lo: 0, hi: 0, gap: 0, from: 0, half: 0, end: 0 }]));
@@ -121,7 +125,8 @@ export async function tryOut(doc: Doc, model: PhysicsModel, world: PhysicsWorld,
     if (s.gap > Math.max(0.5, 0.01 * model.size)) problems.push(`${j.name} is pulled ${r(s.gap)} mm off its joint: its load is too great, or two joints on it disagree.`);
     return out;
   });
-  for (const j of wheels) if (model.floor !== null && down.get(j.a)! < 0.3 * checks) problems.push(`${j.name} is off the ground most of the time, so it cannot ${j.way ? 'push' : 'steer'}. Put the undersides of all the wheels level.`);
+  const flies = world.flight.crafts.length > 0;
+  for (const j of wheels) if (model.floor !== null && !model.env.water && !flies && down.get(j.a)! < 0.3 * checks) problems.push(`${j.name} is off the ground most of the time, so it cannot ${j.way ? 'push' : 'steer'}. Put the undersides of all the wheels level.`);
   for (const [b, n] of scrape) if (n > 0.3 * checks) problems.push(`${model.bodies[b].name} drags along the ground. Raise it, or make the wheels bigger.`);
 
   // ---------------------------------------------------------------- the motors
@@ -165,5 +170,18 @@ export async function tryOut(doc: Doc, model: PhysicsModel, world: PhysicsWorld,
     const com = new Vector3(...b.mass.com), go = com.clone().applyMatrix4(world.moved(i)).sub(com);
     if (!b.bodies.some((id) => named.has(id)) && go.length() > Math.max(2, 0.01 * model.size)) problems.push(`${b.name} is not held by anything and ${go.z < -1 ? 'falls' : 'moves away'}. Fix it to a part with a joint (fixed_to).`);
   });
-  return { seconds: r(world.time, 2), joints, ...(power.length ? { motors: power } : {}), machines, problems: [...new Set(problems)] };
+  // ---------------------------------------------------------------- in the air and on water
+  problems.push(...world.remarks);
+  const flying = world.flight.crafts.map((c) => ({
+    machine: model.bodies[c.main].name, state: c.state, height_mm: r(c.height, 0), weighs_kg: r(c.mass, 3), lifts_times_its_weight: r(c.lift, 2), watts_to_hover: r(c.hoverWatts, 0),
+  }));
+  const bed = model.env.water?.bed;
+  const floating = bed === undefined ? [] : [...model.machines.map((m) => mainOf(model.bodies, model.joints, m)), ...model.bodies.map((_, i) => i).filter((i) => !inMachine.has(i) && !model.bodies[i].fixed && model.bodies[i].bodies.length)].slice(0, 12).map((i) => {
+    const z = new Vector3(...model.bodies[i].mass.com).applyMatrix4(world.moved(i)).z, sank = z < 0.4 * bed;
+    if (sank) problems.push(`${model.bodies[i].name} sinks. A hull floats when it is hollow, open only at the top, and weighs less than the water it pushes aside.`);
+    return { body: model.bodies[i].name, floats: !sank, middle_above_water_mm: r(z, 0) };
+  });
+  return {
+    ...(flying.length ? { flying } : {}), ...(floating.length ? { floating } : {}), seconds: r(world.time, 2), joints, ...(power.length ? { motors: power } : {}), machines, problems: [...new Set(problems)],
+  };
 }

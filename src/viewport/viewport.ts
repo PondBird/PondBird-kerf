@@ -21,6 +21,7 @@ import { fmt } from '../core/expr';
 import type { SimSetup } from '../core/types';
 import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
+import { Scenery } from './scenery';
 import { GroundGrid } from './groundgrid';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
@@ -150,6 +151,8 @@ export class Viewport {
   private world = new Group();
   private ground: Mesh;
   private sun: DirectionalLight;
+  /** The place Simulate is set in. */
+  private scenery: Scenery;
   private raycaster = new Raycaster();
   private needsRender = true;
   private hovered: string | null = null;
@@ -187,8 +190,8 @@ export class Viewport {
     const pmrem = new PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environmentIntensity = 0.55;
-    this.scene.add(new HemisphereLight(0xffffff, 0x9aa3aa, 0.9));
-    this.scene.add(new AmbientLight(0xffffff, 0.15));
+    const dome = new HemisphereLight(0xffffff, 0x9aa3aa, 0.9), even = new AmbientLight(0xffffff, 0.15);
+    this.scene.add(dome, even);
     this.sun = new DirectionalLight(0xffffff, 1.6);
     this.sun.position.set(120, -160, 300);
     this.sun.castShadow = true;
@@ -199,6 +202,8 @@ export class Viewport {
     const fill = new DirectionalLight(0xdfe6ff, 0.5);
     fill.position.set(-200, 150, 80);
     this.scene.add(fill);
+    const scene = this.scene;
+    this.scenery = new Scenery(scene, { sun: this.sun, around: [dome, even, fill, { get intensity() { return scene.environmentIntensity; }, set intensity(v) { scene.environmentIntensity = v; } }] });
 
     this.ground = new Mesh(new PlaneGeometry(1, 1), new ShadowMaterial({ opacity: 0.14 }));
     this.ground.receiveShadow = true;
@@ -271,13 +276,22 @@ export class Viewport {
 
   // ---------------------------------------------------------------- scene sync
 
+  /** Draws the place round what the camera looks at, instead of the grid. Returns how far must be seen. */
+  private showPlace(target: Vector3): number {
+    const w = this.physicsMode ? this.physicsView?.world : null, place = this.scenery.on && this.scenery.root.visible;
+    this.grid.visible = this.ground.visible = !place;
+    this.container.classList.toggle('outdoors', place && this.scenery.outdoors);
+    const at = w && this.physicsView!.went;
+    return this.scenery.update(this.camera, target, w?.time ?? 0, w && at ? w.alongRoad(at.x + w.model.env.centre[0], at.y + w.model.env.centre[1]) : [0, 0]);
+  }
+
   /** Fits the ground grid to what the camera looks at, so it is there at any size and zoom. */
   private fitGrid(target: Vector3) {
     const seen = this.isOrtho ? (this.ortho.top - this.ortho.bottom) / this.ortho.zoom
       : 2 * this.persp.position.distanceTo(target) * Math.tan(MathUtils.degToRad(this.persp.fov / 2));
     const reach = this.grid.fit(target, seen, seen / Math.max(1, this.container.clientHeight), this.designSize);
     // zoomed far out of a view fitted to something small, neither it nor the design is cut off
-    const far = this.persp.position.distanceTo(target) + 2 * reach;
+    const far = Math.max(this.persp.position.distanceTo(target) + 2 * reach, this.showPlace(target));
     if (!this.isOrtho && this.persp.far < far) { this.persp.far = far; this.persp.updateProjectionMatrix(); }
   }
 
@@ -1423,7 +1437,7 @@ export class Viewport {
       if (this.measuring) this.setMeasuring(false);
     }
     this.physicsMode = on;
-    if (!on) this.physicsView?.clear();
+    if (!on) { this.physicsView?.clear(); this.scenery.show(null); }
     this.updateGround();
     this.refreshSelection();
   }
@@ -1438,12 +1452,14 @@ export class Viewport {
       this.physicsView.onStep = () => this.onPhysicsStep?.();
       this.physicsView.onFollow = (by) => {
         // the ground and its shadows go along too
-        for (const p of [this.camera.position, this.controls.target, this.ground.position, this.sun.position, this.sun.target.position]) p.add(by);
+        for (const p of [this.camera.position, this.controls.target, this.sun.position, this.sun.target.position]) p.add(by);
+        this.ground.position.add(by.clone().setZ(0));
         if (this.tween) for (const p of [this.tween.from[0], this.tween.from[1], this.tween.to[0], this.tween.to[1]]) p.add(by);
       };
       this.scene.add(this.physicsView.root);
     }
     this.physicsView.show(model, world);
+    this.scenery.show(model.env, model.size);
     this.updateGround();
     this.invalidate();
   }
@@ -1773,6 +1789,18 @@ export class Viewport {
     this.moveCamera(f.position, f.target, f.up, animate, f.radius);
   }
 
+  /** Steps back and lower, still on the side it is seen from, so the place round the design shows. */
+  lookAbout() {
+    if (this.isOrtho || !this.scenery.on) return;
+    const box = this.sceneBounds(), went = this.physicsView?.went ?? new Vector3(), way = this.camera.position.clone().sub(this.controls.target).setZ(0);
+    if (box.isEmpty()) return;
+    box.translate(went);
+    if (way.lengthSq() < 1e-6) way.set(1, -1, 0);
+    way.normalize().setZ(this.scenery.outdoors ? 0.2 : 0.42);
+    const f = this.framing(way, box);
+    this.moveCamera(f.target.clone().addScaledVector(way.normalize(), 1.7 * f.dist), f.target, new Vector3(0, 0, 1), true, f.radius);
+  }
+
   fitAll() {
     const dir = this.camera.position.clone().sub(this.controls.target);
     const f = this.framing(dir, this.sceneBounds());
@@ -1993,7 +2021,7 @@ export class Viewport {
     this.gizmo.getHelper().visible = false;
     const marksVisible = this.dfmGroup.visible;
     this.dfmGroup.visible = false;
-    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn(), together = opts.explode ? undefined : this.explodeView?.forPicture();
+    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn(), place = this.scenery.forPicture(), together = opts.explode ? undefined : this.explodeView?.forPicture();
     let looksAt = saved.target;
     try {
       if (opts.view && opts.view !== 'current') {
@@ -2026,6 +2054,7 @@ export class Viewport {
     } finally {
       tint();
       drawn?.();
+      place();
       together?.();
       this.gizmo.getHelper().visible = gizmoVisible;
       this.dfmGroup.visible = marksVisible;
@@ -2073,7 +2102,7 @@ export class Viewport {
       ...[...this.bodies].filter(([id]) => ids && !ids.includes(id)).map(([, b]) => b.mesh)];
     const shown = hide.map((o) => o.visible);
     hide.forEach((o) => { o.visible = false; });
-    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn();
+    const tint = this.withoutTint(), drawn = this.physicsView?.asDrawn(), place = this.scenery.forPicture();
     try {
       this.renderer.render(this.scene, view);
       const out = document.createElement('canvas');
@@ -2087,6 +2116,7 @@ export class Viewport {
     } finally {
       tint();
       drawn?.();
+      place();
       hide.forEach((o, i) => { o.visible = shown[i]; });
       this.invalidate();
     }

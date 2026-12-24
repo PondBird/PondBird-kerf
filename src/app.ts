@@ -10,10 +10,12 @@ import { addJointsTo, removeJoints } from './core/jointing';
 import { isLink } from './core/links';
 import { checkBuild, isMachine } from './core/clashes';
 import { listDialog } from './ui/confirm';
-import type { CombineOp, Doc, DriveSetting, Joint, JointSpec, MakeSetting, PatternSpec, PhysicsBodySetting, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
+import type { CombineOp, Doc, DriveSetting, Joint, JointSpec, MakeSetting, PatternSpec, PhysicsBodySetting, EnvironmentId, PhysicsSettings, RunSettings, ShapeParams, ShapeType, SimResolution, Vec3 } from './core/types';
 import { combineBodies, type CombineResult } from './core/join';
-import { analyzeMechanism, playbackRate, solveMechanism, type Mechanism, type RunState } from './core/mechanism';
+import { analyzeMechanism, playbackRate, type Mechanism, type RunState } from './core/mechanism';
+import { pretends, strip, whatWorks, type Working } from './core/powered';
 import { buildPhysicsModel, DEFAULT_PHYSICS, physicsSettings, type PhysicsModel } from './physics/model';
+import { environmentInfo } from './physics/environments';
 import type { PhysicsWorld } from './physics/world';
 import { findInterference, toBufferGeometry } from './core/analysis';
 import { dropAt, getComponent, insertComponent } from './core/components';
@@ -53,10 +55,17 @@ const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
   edges: createEdgesTool, drill: createDrillTool, draw: createDrawTool, pipe: createPipeTool, connect: createConnectTool, combine: createCombineTool, mirror: createMirrorTool, bend: createBendTool,
 };
 
+/** Keys a drone is flown with: the arrows go along, W and S up and down, A and D turn it. */
+const FLY_KEYS = new Set(['up', 'down', 'left', 'right', 'w', 's', 'a', 'd']);
+
 export type Mode = 'design' | 'run' | 'simulate' | 'physics';
 
 interface RunView {
   mech: Mechanism | null;
+  /** What was read from the geometry, before batteries were given to motors. */
+  read: Mechanism | null;
+  /** The design with only what can really move it, and what is missing. */
+  works: Working | null;
   /** The geometry the mechanism was worked out from. */
   stamp: string;
   state: RunState | null;
@@ -121,7 +130,7 @@ export class App {
     mode: Mode = 'design';
   sim: SimState = { result: null, running: null, progress: 0, stage: '', error: null, outdated: false, deformed: false };
   facePick: 'fixed' | 'load' | null = null;
-  run: RunView = { mech: null, stamp: '', state: null, playing: true, rate: 1 };
+  run: RunView = { mech: null, read: null, works: null, stamp: '', state: null, playing: true, rate: 1 };
   physics: PhysicsView = { engine: null, World: null, loading: false, model: null, world: null, held: new Set(), driving: false, follow: true, stamp: '', playing: true, error: null };
   /** A component waiting to be placed with Mount: a new one from the library, or one already in the design. */
   mounting: { component: string; options: Record<string, string>; existing: string | null; name: string } | null = null;
@@ -676,12 +685,15 @@ export class App {
       return;
     }
     const doc = this.store.doc;
-    const stamp = JSON.stringify([doc.order, doc.nodes, doc.joints ?? null, doc.links ?? null]);
-    if (!this.run.mech || stamp !== this.run.stamp) {
-      this.run.mech = analyzeMechanism(doc, this.engine);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.joints ?? null, doc.links ?? null, pretends(doc)]);
+    if (!this.run.read || stamp !== this.run.stamp) {
+      this.run.read = analyzeMechanism(strip(doc).doc, this.engine);
       this.run.stamp = stamp;
     }
-    this.run.state = solveMechanism(this.run.mech, doc.run);
+    const works = whatWorks(doc, this.engine, this.run.read);
+    this.run.mech = works.mech;
+    this.run.state = works.state;
+    this.run.works = works;
     this.run.rate = playbackRate(doc.run?.playback, this.run.state);
     this.viewport.setRunMode(true);
     this.viewport.showRun(this.run.mech, this.run.state, this.run.rate, this.run.playing);
@@ -761,7 +773,7 @@ export class App {
     }
     const doc = this.store.doc;
     const set = physicsSettings(doc);
-    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null, doc.links ?? null]);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null, doc.links ?? null, pretends(doc), set.environment ?? 'grid', set.air ?? true, set.wind ?? null]);
     if (!p.world || stamp !== p.stamp) this.buildPhysics(stamp);
     p.world?.setGravity(set.gravity);
     this.viewport.setPhysicsPlayback(p.playing, set.speed ?? 1);
@@ -782,6 +794,8 @@ export class App {
       p.world = new p.World(p.engine, p.model);
       p.world.setGravity(physicsSettings(this.store.doc).gravity);
       p.error = null;
+      // the camera goes along with what flies or is blown along too
+      p.model.driven ??= p.world.leader;
       this.viewport.showPhysics(p.model, p.world);
       // a machine with a throttle pedal waits for a foot on it
       if (this.pedals().up && !p.byItself) p.driving = true;
@@ -816,7 +830,10 @@ export class App {
 
   /** Whether a key works the machine that is running: an arrow for wheels, or a letter a joint is moved with. */
   worksMachine(key: string): boolean {
-    const joints = this.physics.model?.joints ?? [];
+    const joints = this.physics.model?.joints ?? [], world = this.physics.world;
+    if (world?.flight.crafts.length && FLY_KEYS.has(key)) return true;
+    if (world?.flight.thrusters.length && (key === 'up' || key === 'down')) return true;
+    if (key === 'left' || key === 'right') { if (world?.turnsBySides) return true; }
     if (key === 'up' || key === 'down') return this.pedals()[key] || joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
     if (key === 'left' || key === 'right') return joints.some((j) => j.steer || j.knuckle);
     return joints.some((j) => j.drive?.keys?.includes(key));
@@ -894,6 +911,33 @@ export class App {
   setGravity(g: number) {
     const v = Math.max(0, Math.min(30, g));
     this.editPhysics(v === 0 ? 'Turn gravity off' : 'Set gravity', (p) => { p.gravity = v; });
+  }
+
+  /** Lets parts move as their joints say with nothing in the design to drive them. */
+  setPretend(on: boolean) {
+    this.editPhysics(on ? 'Show the movement without the parts' : 'Move only what has a motor', (p) => { if (on) p.pretend = true; else delete p.pretend; });
+  }
+
+  /** Where it is tried out. The Moon and Mars bring their own gravity, and leaving them brings Earth's back. */
+  setEnvironment(id: EnvironmentId) {
+    this.editPhysics(`Simulate ${environmentInfo(id).where}`, (p) => {
+      const was = environmentInfo(p.environment ?? 'grid'), now = environmentInfo(id);
+      if (now.gravity !== was.gravity && Math.abs(p.gravity - was.gravity) < 0.005) p.gravity = now.gravity;
+      if (id === 'grid') delete p.environment; else { p.environment = id; p.floor = true; }
+    });
+    if (this.mode === 'physics' && this.physics.world) this.viewport.lookAbout();
+  }
+
+  setAir(on: boolean) {
+    this.editPhysics(on ? 'Let the air back in' : 'Take the air away', (p) => { if (on) delete p.air; else p.air = false; });
+  }
+
+  /** Wind in m/s, and which way it blows. */
+  setWind(speed: number, to?: '+x' | '-x' | '+y' | '-y') {
+    this.editPhysics(speed ? 'Set the wind' : 'Still the wind', (p) => {
+      const way = to ?? p.wind?.to ?? '+x';
+      if (speed > 0) p.wind = { speed: Math.min(40, speed), to: way }; else delete p.wind;
+    });
   }
 
   setFloor(on: boolean) {

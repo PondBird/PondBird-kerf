@@ -4,11 +4,12 @@
  * each joint did and how far the machine went.
  */
 import { z } from 'zod';
-import type { Doc, JointSpec } from '../core/types';
+import type { Doc, EnvironmentId, JointSpec } from '../core/types';
 import { addJointsTo, removeJoints } from '../core/jointing';
-import { buildPhysicsModel } from '../physics/model';
+import { ENVIRONMENTS, environmentInfo } from '../physics/environments';
+import { buildPhysicsModel, physicsSettings } from '../physics/model';
 import type { TrialStep } from '../physics/trial';
-import { buildModel, saidJoints } from './model-tool';
+import { buildModel, lacking, saidJoints } from './model-tool';
 import { isLink, linkWords, sayLink } from '../core/links';
 import { num, ok, type ToolContext, type ToolOutcome } from './toolkit';
 
@@ -24,15 +25,17 @@ export const motionSchemas = {
       at: num('From this many seconds on'),
       drive: num('Throttle for wheels with "toward": 1 forward, 0 stop, -1 back').optional(),
       steer: num('-1 full left to 1 full right').optional(),
-      keys: z.array(z.string()).describe('Letter keys held down from then on').optional(),
+      keys: z.array(z.string()).describe('Letter keys held down from then on (a drone: w up, s down and land, a and d turn; "drive" and "steer" fly it along)').optional(),
     })).describe('Works the controls, e.g. [{"at": 0, "drive": 1}, {"at": 3, "steer": 1}]. Leave out to run it as the design sets it').optional(),
+    environment: z.enum(ENVIRONMENTS.map((e) => e.id) as [EnvironmentId]).describe('Where to try it, if not where set_physics put it: a boat on water, a buggy in hills').optional(),
+    wind_m_s: num('Wind to try it in, blowing to +x').optional(),
     show: z.boolean().describe('Default true: also switches the user\'s view to Simulate so they see it run').optional(),
   }),
 };
 
 export const MOTION_DESCRIPTIONS = {
   add_joints: `Makes parts of a design that is already there move: wheels on a car, a propeller, a door, a piston, an arm, with the motors, gears, chains and differentials that drive them. (A model made with build_model takes the same "joints" there.) They work in the Simulate tab. A part that has been merged into another body cannot move on it: rebuild it as its own body first. Each joint is written as for build_model.`,
-  test_motion: 'Runs the design with real physics for a few seconds without showing it, and reports what happened: each joint\'s asked and actual speed or travel, each motor\'s speed, pull, gearing and the top speed that gives, how far and which way each machine went (x right, y back, so toward the front is −y), how much it turned and tipped, and problems (a wheel off the ground, a part that fell off, a motor that stalls, wheels that spin without gripping, a body dragging). Always run it after making something that should move, fix what it reports, and run it again; never tell the user it works without it. Changes nothing in the design.',
+  test_motion: 'Runs the design with real physics for a few seconds without showing it, and reports what happened: each joint\'s asked and actual speed or travel, each motor\'s speed, pull, gearing and the top speed that gives, how far and which way each machine went (x right, y back, so toward the front is −y), how much it turned and tipped, and problems (a wheel off the ground, a part that fell off, a motor that stalls, wheels that spin without gripping, a body dragging, no motor or no battery to move it, a hull that sinks, a drone too heavy to lift off). Nothing moves without the real parts for it. Always run it after making something that should move, fix what it reports, and run it again; never tell the user it works without it. Changes nothing in the design.',
 };
 
 export const MOTION_TOOLS: Record<string, (ctx: ToolContext, input: any, signal?: AbortSignal) => Promise<ToolOutcome>> = {
@@ -63,23 +66,26 @@ async function addJoints(ctx: ToolContext, input: { joints?: JointSpec[]; fix_re
   const drives = specs.length ? links : doc.links ?? [];
   return ok(specs.length ? `Added ${moving} moving joint${moving === 1 ? '' : 's'}${links.length ? ` and ${links.length} drive${links.length === 1 ? '' : 's'}` : ''}${errors.length ? `, ${errors.length} failed` : ''}` : 'Took joints away', {
     joints: saidJoints(doc, specs.length ? made : doc.joints ?? []), ...(drives.length ? { drives: drives.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), ...(errors.length ? { failed: errors } : {}), ...(notes.length ? { notes } : {}),
-    ...(moving || links.length ? { try_it: 'Run test_motion to see that it really moves.' } : {}),
+    ...lacking(doc, engine), ...(moving || links.length ? { try_it: 'Run test_motion to see that it really moves.' } : {}),
   });
 }
 
-async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?: { at: number; drive?: number; steer?: number; keys?: string[] }[]; show?: boolean }, signal?: AbortSignal): Promise<ToolOutcome> {
+async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?: { at: number; drive?: number; steer?: number; keys?: string[] }[]; environment?: EnvironmentId; wind_m_s?: number; show?: boolean }, signal?: AbortSignal): Promise<ToolOutcome> {
   const { store, engine } = ctx;
   if (!store.doc.order.length) throw new Error('The design is empty.');
   const seconds = Math.max(0.5, Math.min(20, input.seconds ?? 4));
   const steps: TrialStep[] = (input.controls ?? []).map((c) => ({ from: c.at, drive: c.drive, steer: c.steer, keys: c.keys }));
   const [{ loadRapier, PhysicsWorld }, { tryOut }] = await Promise.all([import('../physics/world'), import('../physics/trial')]);
   const R = await loadRapier();
-  const model = buildPhysicsModel(store.doc, engine);
+  const set = physicsSettings(store.doc), place = input.environment;
+  // tried elsewhere, the design itself stays where it is set
+  const doc: Doc = place || input.wind_m_s !== undefined ? { ...store.doc, physics: { ...set, ...(place ? { environment: place, floor: true, gravity: environmentInfo(place).gravity } : {}), ...(input.wind_m_s !== undefined ? { wind: { speed: Math.max(0, Math.min(40, input.wind_m_s)), to: '+x' } } : {}) } } : store.doc;
+  const model = buildPhysicsModel(doc, engine);
   const world = new PhysicsWorld(R, model);
   try {
-    const report = await tryOut(store.doc, model, world, seconds, steps, signal);
+    const report = await tryOut(model, world, seconds, steps, signal);
     if (input.show !== false) ctx.showPhysics?.();
-    if (!report.joints.length && !model.motors.length) report.problems.unshift('Nothing in this design is made to move: it has no joints and no motors. Give build_model "joints", or use add_joints.');
+    if (!report.joints.length && !model.motors.length && !world.lacks.length && !report.floating) report.problems.unshift('Nothing in this design is made to move: it has no joints and no motors. Give build_model "joints", or use add_joints.');
     const notes = model.notes;
     const went = report.machines.find((m) => m.average_mm_s !== undefined) as { moved_mm: number[] } | undefined;
     const how = report.problems.length ? `${report.problems.length} problem${report.problems.length === 1 ? '' : 's'}` : went ? `it went ${Math.round(Math.hypot(went.moved_mm[0], went.moved_mm[1])).toLocaleString('en')} mm` : 'it moves as it should';

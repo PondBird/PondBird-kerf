@@ -1,6 +1,7 @@
 import type { App } from '../app';
 import { beltSpeed, fmtAmps, fmtBeltSpeed, fmtTorque, fmtTorqueOf, type Driver, type DriverState, type Mechanism, type RunState, type TurningGroup } from '../core/mechanism';
 import { saySpeed } from '../core/jointmotion';
+import { lackNotice } from './lacks';
 import { openLibrary } from './library';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
@@ -15,7 +16,7 @@ const STATUS: Record<DriverState['status'], [string, string]> = {
 };
 
 const KIND_NAME: Record<Driver['spec']['kind'], string> = { dc: 'DC motor', stepper: 'Stepper', servo: 'Servo', fan: 'Fan', engine: 'Engine' };
-const kindName = (d: Driver) => (d.spec.kind === 'engine' && !d.spec.petrol ? 'Electric motor with its own battery and controller' : d.spec.kind === 'engine' ? 'Petrol engine' : KIND_NAME[d.spec.kind]);
+const kindName = (d: Driver) => (d.spec.kind === 'engine' && !d.spec.petrol ? 'Electric motor with a speed controller' : d.spec.kind === 'engine' ? 'Petrol engine' : KIND_NAME[d.spec.kind]);
 const rpmText = (r: number) => `${Math.round(Math.abs(r)).toLocaleString('en')} rpm`;
 const volts = (v: number) => `${Number(v.toFixed(2))} V`;
 
@@ -40,8 +41,9 @@ export function createRunPanel(app: App) {
   }
 
   function powerControl(m: Mechanism, d: Driver) {
-    const setting = app.store.doc.run?.drives[d.id]?.power ?? 'supply';
-    if (d.spec.kind === 'engine') {
+    const works = app.run.works, own = app.store.doc.run?.drives[d.id]?.power;
+    const setting = own ?? works?.doc.run?.drives[d.id]?.power ?? 'supply';
+    if (d.spec.kind === 'engine' && d.spec.petrol) {
       const box = h('input', { type: 'checkbox', checked: setting !== 'off', onchange: () => app.setDrive(d.id, { power: box.checked ? 'supply' : 'off' }) });
       return h('label', { class: 'check' }, box, 'Switched on, at full throttle');
     }
@@ -51,7 +53,7 @@ export function createRunPanel(app: App) {
     const sel = h('select', {
       id, onchange: () => app.setDrive(d.id, { power: sel.value }),
     },
-    h('option', { value: 'supply', selected: value === 'supply' }, `Bench supply, ${d.spec.volts} V`),
+    h('option', { value: 'supply', selected: value === 'supply' }, d.spec.volts ? `Bench supply, ${volts(d.spec.volts)}` : 'Bench supply'),
     m.packs.map((p) => h('option', { value: p.batteries[0], selected: value === p.batteries[0] }, `${p.name} battery pack, ${volts(p.volts)}`)),
     h('option', { value: 'off', selected: value === 'off' }, 'Not connected'));
     return h('div', { class: 'field' }, h('label', { for: id }, 'Power'), sel);
@@ -113,6 +115,7 @@ export function createRunPanel(app: App) {
       h('p', { class: 'rn-kind' }, kindName(d)),
       h('dl', { class: 'rn-figs' }, figs),
       powerControl(m, d),
+      app.run.works?.held.has(d.id) ? h('p', { class: 'rn-kind' }, `It moves ${app.run.works.held.get(d.id)}, set under Moving parts in Simulate.`) : null,
       driverControls(d),
       st.message ? h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, st.message)) : null,
       st.looseWires?.length
@@ -227,6 +230,7 @@ export function createRunPanel(app: App) {
     }
     count.textContent = m.drivers.length ? `${m.drivers.length} motor${m.drivers.length === 1 ? '' : 's'}` : '';
     const jointed = jointList(m, s);
+    const lacks = lackNotice(app, app.run.works?.lacks ?? []);
     if (!m.drivers.length && !jointed.length) {
       body.replaceChildren(h('div', { class: 'rn-empty' },
         h('p', {}, 'Nothing in this design can move yet. Add a motor, engine, servo or fan and put a gear or wheel on its shaft, or make a part turn or slide in the Simulate tab.'),
@@ -235,6 +239,7 @@ export function createRunPanel(app: App) {
     }
     const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
     const parts: (HTMLElement | null)[] = [
+      lacks,
       h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, gears that mesh turn each other, and a belt turns every roller it goes round. Wheels, cranks and arms on joints move with whatever drives them. Batteries that touch form a pack, wired in series.'),
       ...m.drivers.map((d) => driverCard(m, s, d)),
     ];

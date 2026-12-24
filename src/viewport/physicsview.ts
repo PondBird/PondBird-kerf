@@ -175,7 +175,10 @@ export class PhysicsView {
     const i = this.model?.driven;
     if (!this.world || i === null || i === undefined || !this.follow) return;
     const c = new Vector3(...this.model!.bodies[i].mass.com);
-    const to = c.clone().applyMatrix4(this.world.moved(i)).sub(c).setZ(0);
+    const to = c.clone().applyMatrix4(this.world.moved(i)).sub(c), world = this.world;
+    // up and down only with what flies, or over hills: a car's own bobbing would shake the picture
+    if (!world.flight.crafts.length && !this.model!.env.ground.height) to.z = 0;
+    else to.z = this.went.z + 0.12 * (to.z - this.went.z);
     const by = to.clone().sub(this.went);
     if (by.lengthSq() < 1e-12 || !Number.isFinite(by.x + by.y)) return;
     this.went.copy(to);

@@ -12,8 +12,8 @@
  * another, sides flush, or one sitting on another.
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
-import type { Doc, PartNode, ShapeParams, Vec3 } from './types';
-import { addPart, combine, cutInto, decompose, getNode, setWorldTransform, topLevelOf, worldMatrix } from './doc';
+import type { Doc, DocNode, PartNode, ShapeParams, Vec3 } from './types';
+import { addPart, combine, cutInto, decompose, getNode, localMatrix, patternInstances, setWorldTransform, topLevelOf, worldMatrix } from './doc';
 import { CUSTOM_HOLE, holeGeometry } from './holes';
 
 /**
@@ -60,6 +60,21 @@ function isCutter(doc: Doc, id: string): boolean {
   return odd;
 }
 
+/**
+ * Where a part really is: a mirror image is on the other side of its plane from
+ * the part it is drawn from. Null inside an inlay, a skin cut to the shape of
+ * the part it lies on: that part's holes are not its own.
+ */
+function placeOf(doc: Doc, id: string): Matrix4 | null {
+  let m = new Matrix4(), mirrored = false;
+  for (let n = doc.nodes[id] as DocNode | undefined; n; n = n.parent ? doc.nodes[n.parent] : undefined) {
+    if (n.kind === 'combine' && n.tidy) return null;
+    if (n.kind === 'pattern' && n.pattern.type === 'mirror' && n.pattern.alone) { m = m.premultiply(patternInstances(n.pattern)[0]); mirrored = true; }
+    m.premultiply(localMatrix(n));
+  }
+  return mirrored ? m : worldMatrix(doc, id);
+}
+
 /** Every round feature in the design, or in one body. */
 export function roundFeatures(doc: Doc, body?: string): RoundFeature[] {
   const out: RoundFeature[] = [];
@@ -67,7 +82,8 @@ export function roundFeatures(doc: Doc, body?: string): RoundFeature[] {
     if (n.kind !== 'part' || !n.visible && !n.parent) continue;
     const top = topLevelOf(doc, n.id);
     if (body && top !== body) continue;
-    const m = worldMatrix(doc, n.id);
+    const m = placeOf(doc, n.id);
+    if (!m) continue;
     const origin = new Vector3().setFromMatrixPosition(m);
     const dir = new Vector3(0, 0, 1).transformDirection(m).normalize();
     const base = { node: n.id, body: top, origin: v3(origin), dir: v3(dir) };

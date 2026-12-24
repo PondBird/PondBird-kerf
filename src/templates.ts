@@ -4,6 +4,7 @@ import { buildBelt } from './core/build';
 import { GeometryEngine } from './core/kernel';
 import { buildProgram } from './core/program';
 import type { Doc } from './core/types';
+import { airboatDoc, quadcopterDoc } from './flyers';
 import { KART } from './kart';
 
 /**
@@ -128,6 +129,8 @@ export function beltConveyorDoc(): Doc {
   // the gear motor's face against the near side, its shaft through the hole and 1 mm into the drive roller
   const motor = insertComponent(doc, 'n20-gear-motor', { speed: '100' }, { position: [0, 29, 40], rotation: [90, 0, 0] });
   buildBelt(doc, { bodies: [drive, idler], name: 'Belt' });
+  // four AA cells side by side between the side plates, for its 6 V
+  for (let k = 0; k < 4; k++) insertComponent(doc, 'battery', { type: 'AA' }, { position: [100 + 14.5 * (k - 1.5), k % 2 ? 24.75 : -24.75, 13.25], rotation: [k % 2 ? 90 : -90, 0, 0] });
   // parcels just above the belt's top run (57 mm up)
   const a = addPart(doc, { shape: 'box', name: 'Parcel 1', params: { width: 30, depth: 30, height: 20 }, position: [30, 0, 68], material: 'pla', color: '#c8a26b' });
   const b = addPart(doc, { shape: 'box', name: 'Parcel 2', params: { width: 24, depth: 24, height: 24 }, position: [100, 0, 70], material: 'pla', color: '#b98d52' });
@@ -138,16 +141,16 @@ export function beltConveyorDoc(): Doc {
 }
 
 /**
- * A model car to drive with the arrow keys in Simulate: four wheels that turn on
- * the body, the front pair steering and the back pair driven. The lamps, windows
- * and bumpers are parts of their own, fixed to the body, so they keep their colours.
+ * A model car to drive with the arrow keys in Simulate. Under the body is what
+ * makes it go: a gear motor for each back wheel, four AA cells, a servo that
+ * steers the front pair, and a board to switch them.
  */
 export function modelCarDoc(): Doc {
   const doc = createDoc('Model car');
-  const wheel = (ref: string, name: string, y: string) => ({
+  const wheel = (ref: string, name: string, y: string, bore: number) => ({
     ref, name, mirror: 'x', at: ['W/2-15', y, 'R'], parts: [
       { ref: 'tyre', name: 'Tyre', shape: 'cylinder', diameter: '2*R', axis: 'x', span: [-14, 14], edge_radius: 5, color: '#22252a', material: 'rubber' },
-      { ref: 'rim', name: 'Rim', shape: 'cylinder', diameter: '1.25*R', axis: 'x', span: [-15, 15.5], color: '#c3c9d1' },
+      { ref: 'rim', name: 'Rim', shape: 'cylinder', diameter: '1.25*R', axis: 'x', span: [-15, 15.5], color: '#c3c9d1', add: [{ shape: 'cylinder', diameter: 10, axis: 'x', span: [-18, -14] }], cut: [{ shape: 'cylinder', diameter: bore, axis: 'x', span: [-18.2, -8] }] },
       { ref: 'spoke', name: 'Spoke', shape: 'box', size: [2, 6, '1.1*R'], at: [15.8, 0, 0], repeat: 3, turn: ['i*60', 0, 0], color: '#4a5260' },
     ],
   });
@@ -155,18 +158,24 @@ export function modelCarDoc(): Doc {
   const { errors } = buildProgram(doc, new GeometryEngine(), 'Model car', {
     vars: { L: 420, W: 180, R: 34, axle: 130 },
     parts: [
-      { ref: 'body', name: 'Body', shape: 'extrude', plane: 'right', points: [[-206, 28], [206, 28], [210, 60], [204, 92], [120, 98], [72, 142], [-22, 142], [-78, 98], [-196, 84], [-210, 60]], corner_radius: 9, span: ['-W/2', 'W/2'], edge_radius: 7, color: '#d8372f', material: 'abs', weighs: 2, cut: [arch('-axle'), arch('axle')] },
+      { ref: 'body', name: 'Body', shape: 'extrude', plane: 'right', points: [[-206, 28], [206, 28], [210, 60], [204, 92], [120, 98], [72, 142], [-22, 142], [-78, 98], [-196, 84], [-210, 60]], corner_radius: 9, span: ['-W/2', 'W/2'], edge_radius: 7, color: '#d8372f', material: 'abs', weighs: 0.6, cut: [arch('-axle'), arch('axle'), { shape: 'box', from: [-53, -178, 20], to: [53, 178, 78] }, { shape: 'cylinder', diameter: 5, axis: 'x', span: [52, 56.5], at: [0, 'axle', 'R'], mirror: 'x' }] },
       { ref: 'screen', name: 'Windscreen', shape: 'inlay', on: 'body', side: 'front', points: [[-66, 102], [66, 102], [58, 135], [-58, 135]], raise: 1.5, material: 'glass_tinted' },
       { ref: 'side', name: 'Side window', shape: 'inlay', on: 'body', side: 'right', points: [[-58, 104], [92, 104], [62, 133], [-24, 133]], raise: 1.5, material: 'glass_tinted', mirror: 'x' },
       { ref: 'lamp', name: 'Headlamp', shape: 'cylinder', diameter: 20, axis: 'y', span: [-212, -196], at: [62, 0, 66], mirror: 'x', color: '#f6e9a8' },
       { ref: 'tail', name: 'Tail lamp', shape: 'box', size: [36, 8, 12], at: [58, 207, 72], mirror: 'x', color: '#8f1f1a' },
       { ref: 'bumper', name: 'Bumper', shape: 'box', size: [150, 12, 16], at: [0, '(2*j-1)*212', 38], repeat: { j: 2 }, edge_radius: 4, color: '#2a2f37' },
-      wheel('front_wheel', 'Front wheel', '-axle'),
-      wheel('rear_wheel', 'Rear wheel', 'axle'),
+      wheel('front_wheel', 'Front wheel', '-axle', 4),
+      wheel('rear_wheel', 'Rear wheel', 'axle', 3),
+      { ref: 'chassis', name: 'Chassis plate', shape: 'box', from: [-52, -176, 26], to: [52, 176, 29], material: 'abs', color: '#2a2f37' },
+      { ref: 'motor', name: 'Gear motor', component: 'n20-gear-motor', options: { speed: '300' }, at: [52, 'axle', 'R'], axis: 'x', mirror: 'x' },
+      { ref: 'cell', name: 'AA cell', component: 'battery', options: { type: 'AA' }, at: [-25, '14.5*(j-1.5)', 36.25], axis: 'x', repeat: { j: 4 } },
+      { ref: 'servo', name: 'Steering servo', component: 'sg90-servo', at: [0, '-axle+30', 29] },
+      { ref: 'stub', name: 'Front axle', shape: 'cylinder', diameter: 4, axis: 'x', span: [50, 66], at: [0, '-axle', 'R'], mirror: 'x', material: 'steel' },
+      { ref: 'board', name: 'Radio and motor driver', shape: 'box', size: [44, 34, 12], at: [0, 72, 35], color: '#1f5d3a' },
     ],
     joints: [
       { part: 'front_wheel', turns_on: 'body', steer: 28 },
-      { part: 'rear_wheel', turns_on: 'body', rpm: 260, toward: '-y' },
+      { part: 'rear_wheel', turns_on: 'body', toward: '-y' },
     ],
   } as unknown as Parameters<typeof buildProgram>[3]);
   if (errors.length) throw new Error(errors.join('; '));
@@ -185,7 +194,7 @@ export interface Template {
   id: string;
   name: string;
   summary: string;
-  icon: 'box' | 'gear' | 'stress' | 'belt' | 'orbit';
+  icon: 'box' | 'gear' | 'stress' | 'belt' | 'orbit' | 'propeller';
   build: () => Doc;
 }
 
@@ -194,7 +203,9 @@ export const TEMPLATES: Template[] = [
   { id: 'shelf-bracket', name: 'Wall shelf bracket', summary: 'L-bracket with a gusset and countersunk holes. Stress test ready to run.', icon: 'stress', build: shelfBracketDoc },
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
-  { id: 'model-car', name: 'Car you can drive', summary: 'Four turning wheels on a body, the front pair steering. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
+  { id: 'model-car', name: 'Car you can drive', summary: 'Two gear motors on four AA cells turn the back wheels and a servo steers the front. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
   { id: 'go-kart', name: 'Go-kart with an engine', summary: 'Built from parts you can buy: a 212 cc engine, clutch and chain turn the rear axle, 12 to 60 teeth. Open Simulate and drive it.', icon: 'orbit', build: goKartDoc },
+  { id: 'quadcopter', name: 'Quadcopter drone', summary: 'Four brushless motors, 10 inch propellers and a flight controller. Open Simulate: it takes off, hovers, and you fly it.', icon: 'propeller', build: quadcopterDoc },
+  { id: 'airboat', name: 'Airboat', summary: 'A hollow hull that floats, pushed by a propeller and steered by a rudder. Open Simulate and drive it on the water.', icon: 'propeller', build: airboatDoc },
   { id: 'gear-pair', name: 'Spur gear pair', summary: 'Module 1.5 gears, 20 and 40 teeth, meshed at 45 mm centres.', icon: 'gear', build: gearPairDoc },
 ];

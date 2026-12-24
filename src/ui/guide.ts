@@ -194,7 +194,7 @@ export const GUIDES: Guide[] = [
   {
     id: 'gear-motor',
     title: 'Put a gear on a motor',
-    summary: 'Connect parts and make them move: a motor, two gears that mesh, and Run.',
+    summary: 'Connect parts and make them move: a motor, two gears that mesh, a battery, and Run.',
     icon: 'gear',
     finish: 'The motor drives both gears, and the big one turns slower with more force. Change the teeth in Properties and run it again to see the speeds change.',
     steps: [
@@ -242,6 +242,13 @@ export const GUIDES: Guide[] = [
           const gear = c.parts('gear').find((g) => g.top === g.node.id);
           if (gear) app.addMeshingGear(gear.top, 2 * (Number(gear.node.params.teeth) || 20));
         },
+      },
+      {
+        title: 'Add a battery',
+        text: 'A motor only turns with something to run it. Choose Components, then Battery: Kerf runs the motor from it.',
+        point: '.toolbar .tool[title^="Motors, "]',
+        done: (c) => c.mechanism().batteries.length > 0,
+        doIt: (app) => { app.store.select([]); app.addComponent('battery', { type: '18650' }); },
       },
       {
         title: 'Run it',

@@ -214,6 +214,17 @@ export class TriangleBVH {
     return out;
   }
 
+  /** Every surface along the ray, in order, and whether it goes out of a solid there (else into one). */
+  passes(o: Vec3, d: Vec3, tMax = Infinity): { t: number; out: boolean }[] {
+    const all: { t: number; out: boolean }[] = [];
+    this.walk(o, d, 0, tMax, (t, tri) => {
+      const n = tri * 3, N = this.normal;
+      all.push({ t, out: N[n] * d[0] + N[n + 1] * d[1] + N[n + 2] * d[2] > 0 });
+      return tMax;
+    });
+    return all.sort((a, b) => a.t - b.t);
+  }
+
   /** True when the point is inside the solid (odd number of crossings along a skew ray). */
   inside(p: Vec3): boolean {
     let n = 0;

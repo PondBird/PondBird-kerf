@@ -13,6 +13,7 @@ import { aboutAxis } from '../src/physics/mass';
 import { tryOut, type TrialStep } from '../src/physics/trial';
 import { loadRapier, motorTorque, PhysicsWorld, type Rapier } from '../src/physics/world';
 import { goKartDoc } from '../src/templates';
+import { pretend } from './pretend';
 
 let R: Rapier;
 beforeAll(async () => { await initKernel(); R = await loadRapier(); });
@@ -23,10 +24,11 @@ const make = (spec: unknown, name = 'machine') => {
   return { doc, engine, report };
 };
 type Any = Record<string, any>;
-const run = async (doc: Doc, seconds: number, steps: TrialStep[] = []) => {
+const run = async (design: Doc, seconds: number, steps: TrialStep[] = []) => {
+  const doc = pretend(design);
   const model = buildPhysicsModel(doc, new GeometryEngine()), world = new PhysicsWorld(R, model);
   try {
-    const r = await tryOut(doc, model, world, seconds, steps);
+    const r = await tryOut(model, world, seconds, steps);
     const joint = (name: string) => r.joints.find((j) => j.joint === name) as Any;
     return { model, joint, motor: r.motors?.[0] as Any, machine: r.machines[0] as Any, problems: r.problems };
   } finally { world.dispose(); }

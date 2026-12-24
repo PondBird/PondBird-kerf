@@ -42,27 +42,32 @@ export function createDrivePad(app: App) {
   function render() {
     const p = app.physics;
     const joints = app.mode === 'physics' ? p.model?.joints ?? [] : [];
-    const rolls = app.worksMachine('up') && joints.length > 0, steers = app.worksMachine('left');
+    const flies = app.mode === 'physics' && !!p.world?.flight.crafts.length, blows = app.mode === 'physics' && !!p.world?.flight.thrusters.length;
+    const rolls = app.mode === 'physics' && app.worksMachine('up') && (joints.length > 0 || flies || blows), steers = app.mode === 'physics' && app.worksMachine('left');
     // joints on the same two keys (a pair of doors) share their buttons
     const moved = new Map<string, { keys: [string, string]; name: string }>();
     for (const j of joints) if (j.drive?.keys) { const k = j.drive.keys.join(''); if (!moved.has(k)) moved.set(k, { keys: j.drive.keys, name: j.name ?? '' }); }
     el.hidden = !rolls && !steers && !moved.size;
     const pedal = app.pedals();
-    const now = JSON.stringify([pedal, rolls, steers, [...moved.values()], p.driving, p.follow]);
+    const now = JSON.stringify([pedal, flies, rolls, steers, [...moved.values()], p.driving, p.follow]);
     if (el.hidden || now === shown) { mark(); return; }
     shown = now;
     buttons.clear();
     const follow = h('input', { type: 'checkbox', checked: p.follow, onchange: () => app.setPhysicsFollow(follow.checked) });
     el.replaceChildren(...[
+      flies ? h('div', { class: 'drive-arrows' },
+        hold('a', svgIcon(ICONS.undo, 16), 'Turn left (A)', 'lettered'),
+        h('div', { class: 'drive-updown' }, hold('w', 'Up', 'Climb (W)'), hold('s', 'Down', 'Come down and land (S)')),
+        hold('d', svgIcon(ICONS.redo, 16), 'Turn right (D)', 'lettered')) : null,
       rolls || steers ? h('div', { class: 'drive-arrows' },
-        steers ? arrow('left', 'Steer left (Left arrow)') : null,
+        steers ? arrow('left', flies ? 'Fly left (Left arrow)' : 'Steer left (Left arrow)') : null,
         rolls ? h('div', { class: 'drive-updown' }, pedal.up ? hold('up', 'Go', 'Press the throttle pedal (Up arrow)', 'pedal') : arrow('up', 'Forward (Up arrow)'), pedal.down ? hold('down', 'Brake', 'Press the brake pedal (Down arrow)', 'pedal') : arrow('down', 'Back (Down arrow)')) : null,
-        steers ? arrow('right', 'Steer right (Right arrow)') : null) : null,
+        steers ? arrow('right', flies ? 'Fly right (Right arrow)' : 'Steer right (Right arrow)') : null) : null,
       ...[...moved.values()].map((m) => h('div', { class: 'drive-joint' }, h('span', { class: 'drive-name', title: m.name }, m.name),
         hold(m.keys[0], m.keys[0].toUpperCase(), `${m.name}, one way (${m.keys[0].toUpperCase()})`), hold(m.keys[1], m.keys[1].toUpperCase(), `${m.name}, the other way (${m.keys[1].toUpperCase()})`))),
       rolls || steers ? h('div', { class: 'drive-options' },
         h('label', { class: 'check' }, follow, 'Follow it'),
-        p.driving ? h('button', { class: 'btn small ghost', type: 'button', title: pedal.up ? 'Hold the throttle right down with nobody at the pedals' : 'Let the wheels run at the speeds set in the design', onclick: () => app.releaseControls(true) }, 'Run by itself') : null) : null,
+        p.driving && !flies ? h('button', { class: 'btn small ghost', type: 'button', title: pedal.up ? 'Hold the throttle right down with nobody at the pedals' : 'Let the wheels run at the speeds set in the design', onclick: () => app.releaseControls(true) }, 'Run by itself') : null) : null,
     ].filter((x): x is HTMLDivElement => !!x));
     mark();
   }

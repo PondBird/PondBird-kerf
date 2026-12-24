@@ -6,7 +6,10 @@ import { getMaterial, SOFT_E } from '../core/materials';
 import { componentOf, knownKg } from '../core/components';
 import { topLevelOf } from '../core/doc';
 import { BRAKE_TORQUE, CONVEYOR_ID, DEFAULT_BELT_SPEED, EARTH_G, physicsSettings, type CoilRun, type PhysicsModel } from '../physics/model';
+import { environmentInfo } from '../physics/environments';
 import { ICONS } from './icons';
+import { lackNotice } from './lacks';
+import { placePicker } from './places';
 import { h, svgIcon } from './dom';
 
 /** What a spring is held by, and how stiff it is. */
@@ -41,6 +44,8 @@ export function createPhysicsPanel(app: App) {
   /** Live figures for the selected part, filled in as the physics runs. */
   let live: { index: number; speed: HTMLElement; spin: HTMLElement; height: HTMLElement; coil?: { squash: HTMLElement; push: HTMLElement }; belt?: { index: number; el: HTMLElement } } | null = null;
   let behind: HTMLElement | null = null;
+  /** The figures of what flies. */
+  let flying: { state: HTMLElement; up: HTMLElement; pace: HTMLElement } | null = null;
   /** What each joint is doing, filled in as the physics runs. */
   let liveJoints: { id: string; turn: boolean; driven: boolean; pedal?: 'throttle' | 'brake'; el: HTMLElement; motor?: { most: number; el: HTMLElement } }[] = [];
   /** The "connect two turning parts" form being filled in. */
@@ -73,6 +78,30 @@ export function createPhysicsPanel(app: App) {
       range, presets);
   }
 
+  /** The air things move through, and the wind. */
+  function airFields(): HTMLElement[] {
+    const set = physicsSettings(app.store.doc), place = environmentInfo(set.environment);
+    if (!place.air) return [h('p', { class: 'muted small' }, `There is no air ${place.where}: nothing slows down as it falls, and propellers push on nothing.`)];
+    const air = h('input', { id: 'ph-air', type: 'checkbox', checked: set.air !== false, onchange: () => app.setAir(air.checked) });
+    const to = h('select', { id: 'ph-wind-to', onchange: () => app.setWind(set.wind?.speed ?? 0, to.value as '+x') },
+      (['+x', '-x', '+y', '-y'] as const).map((d) => h('option', { value: d, selected: (set.wind?.to ?? '+x') === d }, DIR_NAME[d])));
+    return [
+      h('label', { class: 'check', title: 'Air pushes back on everything that moves, and is what wings and propellers push against' }, air, place.air < 0.1 ? 'Air, though very thin' : 'Air resistance'),
+      ...(set.air === false ? [] : [h('div', { class: 'ph-pair' }, numberField('ph-wind', 'Wind (m/s)', set.wind?.speed ?? 0, 1, 40, (v) => app.setWind(Math.abs(v))), h('div', { class: 'field' }, h('label', { for: 'ph-wind-to' }, 'It blows'), to))]),
+    ];
+  }
+
+  /** What flies: how high, and how hard it works for it. */
+  function flightCard(): HTMLElement | null {
+    const w = app.physics.world, craft = w?.flight.crafts[0];
+    if (!craft) return null;
+    const state = h('span', { class: 'rn-speed' }, ''), up = h('span', {}, '–'), pace = h('span', {}, '–');
+    flying = { state, up, pace };
+    return h('article', { class: 'rn-card' },
+      h('div', { class: 'rn-card-head' }, h('span', { class: 'rn-name' }, app.store.doc.name), state),
+      h('dl', { class: 'rn-figs' }, fig('Height', up), fig('Speed', pace), fig('Lifts', `${craft.lift.toFixed(1)}× its weight`), fig('Hovers on', `${Math.round(craft.hoverWatts)} W`)));
+  }
+
   function worldFields() {
     const set = physicsSettings(app.store.doc);
     const floor = h('input', { type: 'checkbox', checked: set.floor, onchange: () => app.setFloor(floor.checked) });
@@ -80,7 +109,8 @@ export function createPhysicsPanel(app: App) {
     const sel = h('select', { id: 'ph-speed', onchange: () => app.setPhysicsSpeed(Number(sel.value)) },
       SPEEDS.map(([name, v]) => h('option', { value: String(v), selected: Math.abs(v - speed) < 1e-9 }, name)));
     return [
-      h('label', { class: 'check', title: 'Parts land on the grid. Parts drawn below it start standing on it.' }, floor, 'The grid is the floor'),
+      ...airFields(),
+      (set.environment ?? 'grid') === 'grid' ? h('label', { class: 'check', title: 'Parts land on the grid. Parts drawn below it start standing on it.' }, floor, 'The grid is the floor') : null,
       h('div', { class: 'field' }, h('label', { for: 'ph-speed' }, 'Show it at'), sel),
     ];
   }
@@ -170,7 +200,7 @@ export function createPhysicsPanel(app: App) {
         if (m === 'swing') x.range ??= [...span];
       }),
     },
-    ([['free', geared ? 'What it is connected to' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
+    ([['free', geared ? 'What it is connected to' : j.steer ? 'The steering' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
       .map(([v, label]) => h('option', { value: v, selected: (d?.motor ? 'motor' : d?.mode ?? 'free') === v }, label)));
     const pedal = h('select', {
       id: `ph-pedal-${i}`,
@@ -363,18 +393,22 @@ export function createPhysicsPanel(app: App) {
           : set.hold === 'fixed' ? null : h('div', { class: 'ph-start' }, h('h3', { class: 'rn-sub' }, 'At the start'), startFields(id, set)));
   }
 
+  const checks = (notes: string[]) => (notes.length ? h('ul', { class: 'rn-notes' }, notes.map((n) => h('li', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, n)))) : null);
+
   function render() {
     const focused = document.activeElement instanceof HTMLElement && body.contains(document.activeElement) ? document.activeElement.id : '';
     const p = app.physics;
     const doc = app.store.doc;
     live = null;
+    flying = null;
     liveJoints = [];
     behind = h('p', { class: 'muted small ph-behind', hidden: true });
     const parts: (HTMLElement | null)[] = [];
     if (p.error) parts.push(h('p', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, p.error)));
     else if (!p.engine) parts.push(h('p', { class: 'ph-loading' }, 'Loading the physics engine…'));
     parts.push(
-      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Rubber and foam bend. Motors, gears, pins, belts and conveyors work. Drag a part to pull it about.'));
+      h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Air slows them and water holds them up. What has a motor and a battery drives or flies. Drag a part to pull it about.'),
+      placePicker(app), lackNotice(app, p.world?.lacks ?? []), flightCard(), checks(p.world?.remarks ?? []));
     const groups = jointGroups();
     const world = [gravityField(), ...worldFields(), behind];
     // a machine is worked by its moving parts, so they come before the world they are in
@@ -389,10 +423,7 @@ export function createPhysicsPanel(app: App) {
     if (groups.length) parts.push(h('h3', { class: 'rn-sub' }, 'Moving parts'), ...groups.map(jointCard),
       ...((doc.links ?? []).length ? [h('h3', { class: 'rn-sub' }, 'What drives what')] : []), ...linkCards(), linkForm(groups), h('h3', { class: 'rn-sub' }, 'The world'), ...world);
     const notes = p.model?.notes ?? [];
-    if (notes.length) {
-      parts.push(h('h3', { class: 'rn-sub' }, 'Check these'),
-        h('ul', { class: 'rn-notes' }, notes.map((n) => h('li', { class: 'warn' }, svgIcon(ICONS.alert, 14), h('span', {}, n)))));
-    }
+    if (notes.length) parts.push(h('h3', { class: 'rn-sub' }, 'Check these'), checks(notes));
     body.replaceChildren(...parts.filter((x): x is HTMLElement => !!x));
     if (focused) document.getElementById(focused)?.focus();
     tick(true);
@@ -409,6 +440,13 @@ export function createPhysicsPanel(app: App) {
       const slow = !!w && app.physics.playing && w.keptUp < 0.9;
       behind.hidden = !slow;
       if (slow) behind.textContent = `Running at ${Math.round(w!.keptUp * 100)}% of the speed asked for: this design takes a lot of working out.`;
+    }
+    const craft = w?.flight.crafts[0];
+    if (flying && w && craft) {
+      const say = { waiting: 'Starting', flying: 'Flying', landed: 'Landed', 'too heavy': 'Cannot lift off', 'upside down': 'Upside down' }[craft.state];
+      flying.state.textContent = say;
+      flying.up.textContent = `${Math.max(0, craft.height / 1000).toFixed(2)} m`;
+      flying.pace.textContent = speedText(w.speedOf(craft.main));
     }
     if (w) for (const j of liveJoints) {
       const r = w.jointReadout(j.id);

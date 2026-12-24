@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { buildProgram, looseBodies } from '../core/program';
 import { checkBuild, isMachine, type BuildReport } from '../core/clashes';
 import { sayJoint } from '../core/joints';
+import type { GeometryEngine } from '../core/kernel';
+import { whatWorks } from '../core/powered';
 import { sayLink } from '../core/links';
 import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import type { Doc, Joint, ModelProgram, PartSpec } from '../core/types';
@@ -49,9 +51,9 @@ export const JOINT_GUIDE = `Each joint is an object: "part" (what moves: a ref, 
 - turns_on: wheels, propellers, gears, cranks, doors, arms, levers. A round part (or a repeated or mirrored one, each copy getting its own joint) needs nothing more: its axle is its own axis through its own middle. Anything else needs "axis" (x, y, z, -x, -y, -z or a direction) and "at" [x, y, z], a point on its hinge line.
 - slides_on: pistons, drawers, lifts, plungers. Needs "axis", the way it goes.
 - fixed_to: only for a part that belongs to another than the main body (a lamp on a moving arm), or to hold a stand to the "ground". What touches only a moving part goes with it without being told.
-- What drives it: "rpm" (turning) or "mm_s" (sliding), negative the other way, runs it all the time; with "swing": true it goes back and forth over its "range" [from, to] (degrees or mm from where it is drawn); with "to": 40 it goes there and stays; with "keys": ["q", "a"] the user moves it by holding those keys. No drive leaves it free. Its strength is worked out from the weight it moves; give "torque" (N·m) or "force" (N) only to set a real one.
-- Wheels: "toward": "-y" (the way the vehicle goes, usually its front) with "rpm" on the driven ones: this rolls them the right way whichever way their axles point, and lets the arrow keys drive. "steer": 30 on the ones that steer, degrees each way; or, as on the real thing, on their knuckles ("part": "knuckles", "axis": "z", "at" the kingpin, "steer": 26), with the wheels turns_on the knuckles. Speed in mm/s = rpm × π × diameter / 60, so 500 rpm on a 650 mm wheel is 17 m/s; start with 1 to 5 of its own lengths a second.
-- "motor": {"torque": 10, "rpm": 4000} instead of "rpm": a real motor or engine. Put it on what its shaft turns (the pinion or sprocket, or the wheel itself for a motor in the hub), which turns_on the motor's body. "torque" is the most it pulls with in N·m, "rpm" its speed with nothing to move, "watts" its power if that is limited (an engine, or an electric motor with a controller). What sits on the shaft of an engine or motor component needs none of this: {"part": "clutch", "turns_on": "engine"} gets that engine's own pull. Its speed then depends on the load, the weight and the gearing, as in the real thing, it stalls when it is too weak, and the arrow keys are its throttle when it drives wheels.
+- What drives it: "rpm" (turning) or "mm_s" (sliding), negative the other way, runs it all the time; with "swing": true it goes back and forth over its "range" [from, to] (degrees or mm from where it is drawn); with "to": 40 it goes there and stays; with "keys": ["q", "a"] the user moves it by holding those keys. No drive leaves it free. These say how it should move, but it only moves when the design holds what would really move it: a motor or engine from the catalogue with its shaft on the joint's line, or one linked to it by gears, a chain or a belt, and a battery for a motor. The speed and pull are then that motor's own.
+- Wheels: "toward": "-y" (the way the vehicle goes, usually its front) with "rpm" on the driven ones: this rolls them the right way whichever way their axles point, and lets the arrow keys drive. A wheel on a gear motor's shaft needs only "toward". "steer": 30 on the ones that steer, degrees each way, with a servo in the design to turn them (or a steering wheel, where someone sits in it); or, as on the real thing, on their knuckles ("part": "knuckles", "axis": "z", "at" the kingpin, "steer": 26), with the wheels turns_on the knuckles. Speed in mm/s = rpm × π × diameter / 60, so 500 rpm on a 650 mm wheel is 17 m/s; start with 1 to 5 of its own lengths a second.
+- "motor": {"torque": 10, "rpm": 4000} instead of "rpm": a real motor or engine. Put it on what its shaft turns (the pinion or sprocket, or the wheel itself for a motor in the hub), which turns_on the motor's body. "torque" is the most it pulls with in N·m, "rpm" its speed with nothing to move, "watts" its power if that is limited (an engine, or an electric motor with a controller). It counts only when that body is drawn and named for what it is ("Engine", "Hub motor"), and an electric one needs a battery in the design. Use it for what the catalogue does not have. What sits on the shaft of an engine or motor component needs none of this: {"part": "clutch", "turns_on": "engine"} gets that engine's own pull. Its speed then depends on the load, the weight and the gearing, as in the real thing, it stalls when it is too weak, and the arrow keys are its throttle when it drives wheels.
 - "pedal": "throttle" or "pedal": "brake" makes a lever that turns_on its pivot ("axis" and "at" on the hinge line, "range" [0, 20], from let go to pressed; it tips toward the front) work the machine: the throttle opens the engine or motor as far as it is pressed, the brake grips what "brakes" names (the axle or the wheels; left out, every wheel on the ground) with up to "torque" N·m (a kart 200, a car 3000). The user presses them with the Up and Down arrows or by holding the mouse on them.
 - Links are entries of their own, and say how one shaft drives another; each part named must itself turn on something, or be fixed_to something that does. Speeds come from the teeth or sizes, directions from where the parts sit:
   {"gears": ["pinion", "axle_gear"]} meshing gears, any number in a row, also bevel gears, ring gears and plain discs; {"chain": ["sprocket", "axle_sprocket"]} or {"belt": [...]} (a part of shape belt does this by itself); {"differential": "ring_gear", "to": ["rear_wheels"]} shares one shaft between a left and a right wheel (one ref with two copies, or two refs) so the outer one can go faster round a bend; {"rack": ["pinion", "rack"]} where the rack slides_on something; {"screw": ["leadscrew", "nut"], "lead": 5} mm for each turn. "ratio": 9 gives a gearbox or worm drive whose teeth are not drawn: 9 turns of the first for 1 of the second.
@@ -120,6 +122,7 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const data = {
     model: name, id: ids[0], size_mm: hi.map((v, k) => r(v - lo[k], 1)), from: lo.map((v) => r(v, 1)), to: hi.map((v) => r(v, 1)),
     bodies: ids.length, parts: was && parts.length > 30 ? parts.filter((p) => 'rebuilt' in p) : parts,
+    ...lacking(doc, engine),
     ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), ...(rep.links.length ? { drives: rep.links.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), try_it: 'Run test_motion to see that it really moves.' } : {}),
     ...(rep.notes.length ? { laid_out: rep.notes } : {}), ...(rep.errors.length ? { failed: rep.errors } : {}),
     ...(check ? saidCheck(check) : {}), ...(warnings.length ? { warnings } : {}),
@@ -131,6 +134,13 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
 }
 
 /** Joints in words, those that say the same told once. */
+/** What a design made to move does not move without, for the assistant to put in before it says that it is done. */
+export function lacking(doc: Doc, engine: GeometryEngine): { cannot_move_until?: string[] } {
+  if (!doc.joints?.some((j) => j.drive || j.steer || j.way)) return {};
+  const { lacks } = whatWorks(doc, engine);
+  return lacks.length ? { cannot_move_until: lacks.map((l) => l.text) } : {};
+}
+
 export function saidJoints(doc: Doc, joints: Joint[]): string[] {
   const lines = new Map<string, string[]>();
   for (const j of joints) {

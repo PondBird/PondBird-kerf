@@ -14,7 +14,7 @@ import { openPro } from './pro';
 export const componentOpen = (id: string) => FREE_COMPONENTS.has(id) || hasPro();
 
 const CATEGORY_ICON: Record<ComponentCategory, keyof typeof ICONS> = {
-  Motors: 'motor', Drivetrain: 'belt', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery',
+  Motors: 'motor', Drivetrain: 'belt', Bearings: 'bearing', Couplings: 'gear', Fasteners: 'screw', Frame: 'profile', Electronics: 'chip', Power: 'battery', Flight: 'propeller',
 };
 
 /** Options picked earlier in this visit, so reopening the library keeps them. */

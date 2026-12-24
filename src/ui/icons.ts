@@ -1,5 +1,6 @@
 // 24×24 stroke icons drawn for this app.
 export const ICONS = {
+  propeller: '<circle cx="12" cy="12" r="1.8"/><path d="M13.7 11.4C15 7 18.5 4.5 20.5 6s0 5-6.7 6.6"/><path d="M10.3 12.6C9 17 5.5 19.5 3.5 18s0-5 6.7-6.6"/>',
   orbit: '<ellipse cx="12" cy="12" rx="9" ry="4.2"/><path d="M12 3a4.2 9 0 0 1 0 18"/><path d="M18.6 6.4l1.6-.4-.3 1.7"/>',
   pan: '<path d="M12 3v18M3 12h18"/><path d="M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l-2.5 2.5"/>',
   zoom: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5h5M10.5 8v5"/>',

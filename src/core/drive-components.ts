@@ -156,9 +156,24 @@ export const DRIVE_COMPONENTS: ComponentDef[] = [
       return finish(doc, cut(doc, join(doc, 'Motor', parts), [join(doc, 'Bolt holes', holes)], 'Electric motor'), 'Electric motor', { material: 'steel_1018', color: '#2b2e31' });
     },
     mass: () => 5.1,
-    power: () => ({ torque: 8, rpm: 3700, watts: 1000 }),
+    power: () => ({ torque: 8, rpm: 3700, watts: 1000, volts: 48 }),
     fit: () => ({ shaft: 8, size: '8 mm', from: 67, to: 97 }),
     bolts: () => ({ size: 'M6', d: 6.6, at: [[-49.5, -28.5], [49.5, -28.5], [49.5, 28.5], [-49.5, 28.5]], face: -60, into: -1 }),
+  },
+  {
+    id: 'battery-pack-48v',
+    name: 'Battery pack, 48 V 13 Ah',
+    category: 'Drivetrain',
+    summary: 'The lithium pack of electric bikes and karts: 365 × 90 × 110 mm, 3.8 kg, 48 V, up to 40 A. Runs the 48 V kart motor.',
+    origin: 'centre of the underside, standing on z = 0, long along X; its plug is at the +X end',
+    build(doc) {
+      return finish(doc, join(doc, 'Pack', [
+        part(doc, 'box', { name: 'Case', params: { width: 365, depth: 90, height: 110, edge_radius: 10 }, at: [0, 0, 55] }),
+        ...[-1, 1].map((k) => part(doc, 'cylinder', { name: k > 0 ? '+ terminal' : '− terminal', params: { diameter: 8, height: 12 }, at: [187, k * 14, 55], rot: [0, 90, 0] })),
+      ]), '48 V battery pack', { material: 'abs', color: '#26292d' });
+    },
+    mass: () => 3.8,
+    behaviour: () => ({ kind: 'battery', volts: 48, ohms: 0.08, mah: 13000, maxAmps: 40, terminals: [[193, 14, 55], [193, -14, 55]] }),
   },
   {
     id: 'centrifugal-clutch',

@@ -762,6 +762,27 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; gap: 6
 .ph-pull { font-variant-numeric: tabular-nums; }
 .ph-make { display: flex; flex-direction: column; gap: 8px; }
 
+/* where a design is tried out */
+.places { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.place { display: flex; flex-direction: column; gap: 3px; padding: 0; border: 0; background: none; color: var(--text-2); font-size: 12px; line-height: 1.3; text-align: center; border-radius: var(--r); }
+.place svg { display: block; width: 100%; aspect-ratio: 8 / 5; border-radius: 4px; box-shadow: 0 0 0 1px var(--line-strong); }
+.place:hover { color: var(--text); }
+.place:hover svg { box-shadow: 0 0 0 1px var(--text-3); }
+.place[aria-checked='true'] { color: var(--blue-strong); font-weight: 600; }
+.place[aria-checked='true'] svg { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--blue); }
+.place-about { margin: 2px 0 0; }
+
+/* what a design needs before it can move */
+.lacks { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid #f0d9b0; border-radius: var(--r); background: var(--amber-wash); font-size: 12px; line-height: 1.45; }
+.lacks.quiet { border-color: var(--line); background: var(--bg); }
+.lacks h3 { font-size: 13px; font-weight: 600; }
+.lacks p { margin: 0; }
+.lacks ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lacks li { display: flex; gap: 6px; }
+.lacks li > svg { flex: none; margin-top: 2px; color: var(--amber); }
+.lacks li button { padding: 0; border: 0; background: none; text-align: left; line-height: inherit; }
+.lacks li button:hover { text-decoration: underline; text-underline-offset: 2px; }
+
 /* the exploded view */
 .explode-slot { display: contents; }
 .explode-panel {

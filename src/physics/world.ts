@@ -16,9 +16,13 @@
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
-import { gearLink, type CoilRun, type PhysicsModel, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
+import { gearLink, trainSpeeds, type CoilRun, type PhysicsModel, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
 import { aboutAxis, principal, quatOf, type V3 } from './mass';
 import { motorPull } from '../core/mechanism';
+import { AIR, type Environment, type Prop } from './environments';
+import { Flight, together, type Turner } from './flight';
+import type { Lack } from '../core/powered';
+import { Fluid, type FluidPart } from './fluid';
 
 export type Rapier = typeof RAPIER_NS;
 type World = InstanceType<Rapier['World']>;
@@ -39,6 +43,8 @@ export function loadRapier(): Promise<Rapier> {
 
 /** N·m to the engine's kg·mm²/s². */
 const NM = 1e6;
+/** What the ground is to the collisions: the slab most things rest on, and the plane wheels roll on. */
+const SLAB = 0x2000, PLANE = 0x4000;
 const tmpV = new Vector3();
 const tmpQ = new Quaternion();
 const tmpM = new Matrix4();
@@ -203,6 +209,14 @@ export class PhysicsWorld {
   private floorBody: RigidBody | null = null;
   /** The flat floor only wheels touch. */
   private plane: number | null = null;
+  /** What stands in the environment: kerbs, walls, furniture. */
+  private standing: RigidBody | null = null;
+  /** Ground that is not flat: the piece of it round the design now, and where its middle is. */
+  private terrain: { handle: number; x: number; y: number; reach: number } | null = null;
+  /** The air, and the water, round what moves. */
+  readonly fluid: Fluid;
+  /** Drones' flight controllers, and the throttle of what propellers push along. */
+  readonly flight: Flight;
   private floorReach = 0;
   private steps = 0;
   /** Engine body handle to model body index. */
@@ -219,13 +233,18 @@ export class PhysicsWorld {
     const fastest = Math.max(model.maxOmega, 1);
     let dt = Math.min(1 / 480, 0.05 / fastest);
     if (soft) dt = Math.min(dt, 1 / 1500);
-    this.dt = Math.max(dt, 1 / 3000);
+    // (the engine turns nothing by more than an eighth of a turn a step: a small drone's propellers need finer ones)
+    this.dt = Math.max(dt, Math.min(1 / 3000, Math.max(1 / 8000, 0.7 / fastest)));
     const ip = this.world.integrationParameters;
     ip.dt = this.dt;
-    ip.lengthUnit = Math.max(5, Math.min(200, model.size / 4));
+    // the engine lets nothing go faster than 400 of these a second, so it is large, and the closeness it works to is kept to the design's size
+    const near = Math.max(5, Math.min(200, model.size / 4)) / 200;
+    ip.lengthUnit = 200;
+    ip.normalizedAllowedLinearError *= near;
+    ip.normalizedPredictionDistance *= near;
     // sweeping every shape along its path keeps small fast things from passing through walls. What drives along has
     // steps short enough without it, and it takes most of the time of a machine of many parts
-    if (model.joints.some((j) => j.way)) ip.maxCcdSubsteps = 0;
+    if (model.joints.some((j) => j.way) || (!soft && 1 / this.dt > 1200 && model.bodies.some((b) => b.whirls))) ip.maxCcdSubsteps = 0;
     // the light free end of a spring carries all that is on it: firmer ground, so it does not sink in
     if (model.bodies.some((b) => b.soft?.coil?.ends.some((e) => e < 0))) ip.contact_natural_frequency = 80;
     ip.numSolverIterations = soft || model.joints.length > 4 ? 8 : 4;
@@ -236,16 +255,23 @@ export class PhysicsWorld {
     };
     model.bodies.forEach((b) => this.segs.push(b.soft?.coil ? [] : this.addBody(b)));
     for (const b of model.bodies) if (b.soft?.coil) this.segs[b.index] = this.addCoil(b, b.soft.coil);
-    if (model.floor !== null) {
+    const env = model.env;
+    if (env.ground.height) {
+      this.floorBody = this.world.createRigidBody(R.RigidBodyDesc.fixed());
+      this.layGround(env.centre[0], env.centre[1]);
+    } else if (model.floor !== null) {
+      const { friction, restitution } = env.ground;
+      const lay = (cd: InstanceType<Rapier['ColliderDesc']>) => { cd.setFriction(friction).setRestitution(restitution); if (env.ground.slippery) cd.setFrictionCombineRule(R.CoefficientCombineRule.Min); return cd; };
       // a slab with its top on the grid, as deep as it is wide, so anything below the grid is inside it and pushed up
       const S = Math.max(2000, model.size * 20);
       const floor = this.world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(0, 0, model.floor - S));
-      this.world.createCollider(R.ColliderDesc.cuboid(S, S, S).setFriction(0.6).setRestitution(0.3), floor);
+      this.world.createCollider(lay(R.ColliderDesc.cuboid(S, S, S)), floor);
       // wheels roll on an exact plane instead: now and then the engine takes a rolling cylinder on a big slab for one hit from the side
-      if (model.bodies.some((b) => b.round)) this.plane = this.world.createCollider(new R.ColliderDesc(new R.HalfSpace({ x: 0, y: 0, z: 1 })).setTranslation(0, 0, S).setFriction(0.6).setRestitution(0.3), floor).handle;
+      if (model.bodies.some((b) => b.round)) this.plane = this.world.createCollider(lay(new R.ColliderDesc(new R.HalfSpace({ x: 0, y: 0, z: 1 })).setTranslation(0, 0, S)), floor).handle;
       this.floorBody = floor;
       this.floorReach = S;
     }
+    this.furnish(env);
     for (const j of model.joints) this.addJoint(j);
     this.settleMachines();
     this.addMotors();
@@ -263,9 +289,174 @@ export class PhysicsWorld {
         seg.rb.setTranslation({ x: t.x, y: t.y, z: t.z + b.lift }, true);
       }
     });
+    const pull = () => -this.world.gravity.z;
+    const group = this.groups();
+    this.fluid = new Fluid(env, this.fluidParts(group), this.dt, pull);
+    this.flight = new Flight(model.bodies.map((b, i) => {
+      const s = this.segs[i][0];
+      return { rb: s.rb, p0: s.p0, q0: s.q0, mass: b.mass.mass, com: b.mass.com, inertia: b.mass.inertia, fixed: b.fixed };
+    }), group, this.turners(), env.air, this.dt, pull, model.size, env.room?.height ?? 0, model.brain);
+    this.findSides();
+  }
+
+  /** The body the camera goes along with, of what flies or is blown along. */
+  get leader(): number | null {
+    return this.flight.crafts[0]?.main ?? this.flight.thrusters[0]?.turner.housing ?? null;
+  }
+
+  /** Whether it turns by driving one side faster than the other, as a tank or a two-wheeled robot does. */
+  get turnsBySides(): boolean {
+    return this.sides.size > 0;
+  }
+
+  /**
+   * What drives the wheels on each side of a machine that has nothing to steer
+   * with: motors by their number, joints by theirs after them. 1 is the right.
+   */
+  private readonly sides = new Map<string, 1 | -1>();
+
+  private findSides() {
+    const { model } = this;
+    if (model.joints.some((j) => j.steer || j.knuckle)) return;
+    const all: { key: string; side: number }[] = [];
+    const add = (key: string, body: number, axis: V3, way: number) => {
+      const wheels = model.joints.filter((j) => j.kind === 'hinge' && j.way && (j.a === body || trainSpeeds([...model.links, ...model.gears.map(gearLink)], j.a, j.axis).has(body)));
+      const main = model.driven !== null ? model.bodies[model.driven].mass.com : null;
+      if (!wheels.length || !main) return;
+      const at = [0, 1, 2].map((k) => wheels.reduce((s, j) => s + j.at[k], 0) / wheels.length);
+      const ahead = new Vector3(...axis).cross(new Vector3(0, 0, 1)).multiplyScalar(way).normalize(), right = ahead.cross(new Vector3(0, 0, 1));
+      all.push({ key, side: right.dot(new Vector3(at[0] - main[0], at[1] - main[1], 0)) });
+    };
+    model.motors.forEach((m, i) => { if (m.way) add(`m${i}`, m.rotor, m.axis, m.way); });
+    model.joints.forEach((j, i) => { if (j.drive?.rolls && j.drive.mode === 'run') add(`j${i}`, j.a, j.axis, Math.sign(j.drive.speed)); });
+    const far = Math.max(0, ...all.map((x) => Math.abs(x.side)));
+    if (!all.some((x) => x.side > 0.3 * far) || !all.some((x) => x.side < -0.3 * far)) return;
+    for (const x of all) if (Math.abs(x.side) > 0.3 * far) this.sides.set(x.key, x.side > 0 ? 1 : -1);
+  }
+
+  /** The throttle of what drives one side: less on the side it turns to. */
+  private sideThrottle(key: string, throttle: number | null): number | null {
+    const side = this.sides.get(key), steer = Math.max(-1, Math.min(1, this.controls.steer));
+    if (!side || !steer) return throttle;
+    const base = throttle ?? 1;
+    return Math.max(-1, Math.min(1, base * (1 - 0.5 * Math.abs(steer)) - side * 0.5 * steer));
+  }
+
+  /** What does not move, and what it needs. */
+  get lacks(): Lack[] {
+    const { model, flight } = this;
+    if (!flight.brainless.length) return model.lacks;
+    return [...model.lacks, { kind: 'controller', bodies: flight.brainless.flatMap((i) => model.bodies[i].bodies.slice(0, 1)), text: 'Nothing keeps it level in the air or tells its motors how fast to turn. Add a flight controller.' }];
+  }
+
+  /** What is worth knowing about how it flies, or why it does not. */
+  get remarks(): string[] {
+    const { flight, model } = this, out = [...new Set(flight.crafts.flatMap((c) => c.notes))];
+    const idle = this.fluid.idle.length;
+    if (idle) out.push(`There is no air ${model.env.id === 'moon' ? 'on the Moon' : 'here'}, so ${idle > 1 ? 'the propellers have' : 'the propeller has'} nothing to push on.`);
+    if (flight.crafts.some((c) => c.state === 'upside down')) out.push('It is upside down, so its motors have stopped. Restart puts it back.');
+    return out;
   }
 
   // ---------------------------------------------------------------- building
+
+  /** Which bodies are held together: the same number for each of them. */
+  private groups(): number[] {
+    const { model } = this;
+    const ties: [number, number][] = [...model.joints.map((j) => [j.a, j.b] as [number, number]), ...model.motors.map((m) => [m.rotor, m.housing] as [number, number])];
+    for (const l of [...model.links, ...model.gears.map(gearLink)]) for (const t of l.terms) ties.push([t.body, t.support], [t.body, l.terms[0].body]);
+    return together(model.bodies.length, (i) => model.bodies[i].fixed, ties);
+  }
+
+  /** The propellers a motor turns, and what that motor can do. */
+  private turners(): Turner[] {
+    const { model } = this, out: Turner[] = [];
+    for (const rotor of this.fluid.rotors) {
+      const b = model.bodies[rotor.body];
+      const m = model.motors.find((x) => x.rotor === rotor.body && x.kind !== 'fan' && (x.engine || x.dc) && x.volts);
+      const j = m ? undefined : model.joints.find((x) => x.a === rotor.body && x.kind === 'hinge' && x.drive?.mode === 'run' && !x.drive.rolls);
+      const axis = m?.axis ?? j?.axis;
+      if (!axis) continue;
+      const d = m?.engine ?? j?.drive;
+      const drive = d?.motor ? { ...d, speed: Math.abs(d.speed) } : null;
+      out.push({
+        rotor, housing: m ? m.housing : j!.b, at: m ? m.at : j!.at, axis, inertia: aboutAxis(b.mass.inertia, axis),
+        pull: (w, way) => {
+          if (drive) return way * motorTorque(drive, w * way, 1) * NM;
+          if (m) return ((m.dc!.kt * (way * Math.abs(m.volts) - m.dc!.ke * w)) / m.dc!.R) * NM;
+          return Math.abs(w) < Math.abs(d!.speed) || w * way < 0 ? way * d!.force : 0;
+        },
+      });
+    }
+    return out;
+  }
+
+  /** What a flight controller has a motor pull with, kg·mm²/s², to get to the speed it asks for. Null: none has a say in it. */
+  private flown(body: number, w: number, dt: number): number | null {
+    const want = this.flight.want.get(body);
+    if (want === undefined) return null;
+    const t = this.flight.crafts.flatMap((c) => c.lifters).find((l) => l.rotor.body === body);
+    if (!t) return 0;
+    const hold = t.kq * want * want * Math.sign(want), tau = hold + ((want - w) * t.inertia) / Math.max(0.02, 4 * dt);
+    const most = Math.abs(t.pull(w, t.way)), brake = 0.6 * Math.abs(t.pull(0, t.way));
+    return t.way > 0 ? Math.max(-brake, Math.min(most, tau)) : Math.max(-most, Math.min(brake, tau));
+  }
+
+  /** What the air and water push on: everything that moves. */
+  private fluidParts(group: number[]): FluidPart[] {
+    const { model } = this, out: FluidPart[] = [];
+    model.bodies.forEach((b, i) => {
+      if (b.fixed || b.soft?.coil) return;
+      if (b.soft) {
+        b.soft.pieces.forEach((p, k) => out.push({ body: i, seg: k, rb: this.segs[i][k].rb, meshes: [p.mesh], p0: this.segs[i][k].p0, q0: this.segs[i][k].q0, mass: p.mass.mass, inertia: p.mass.inertia, group: group[i] }));
+        return;
+      }
+      const motor = model.motors.find((m) => m.rotor === i), joint = model.joints.find((j) => j.kind === 'hinge' && j.a === i && !j.steer && (j.id || j.drive));
+      const spins = b.gears ? undefined : motor ? { at: motor.at, axis: motor.axis } : joint ? { at: joint.at, axis: joint.axis } : undefined;
+      out.push({
+        body: i, seg: 0, rb: this.segs[i][0].rb, meshes: b.pieces.filter((p) => !p.ghost).map((p) => p.mesh), p0: this.segs[i][0].p0, q0: this.segs[i][0].q0,
+        mass: b.mass.mass, inertia: b.mass.inertia, group: group[i], ...(spins ? { spins } : {}), ...(motor?.kind === 'fan' ? { calm: true } : {}),
+      });
+    });
+    return out;
+  }
+
+  /** The piece of uneven ground round a place. */
+  private layGround(x: number, y: number) {
+    const R = this.R, g = this.model.env.ground, c = g.cell!, half = 56;
+    const cx = Math.round(x / c) * c, cy = Math.round(y / c) * c, n = 2 * half, P = new Float32Array(3 * (n + 1) * (n + 1)), T = new Uint32Array(6 * n * n);
+    for (let i = 0, o = 0; i <= n; i++) for (let j = 0; j <= n; j++) { P[o++] = (i - half) * c; P[o++] = (j - half) * c; P[o++] = g.height!(cx + (i - half) * c, cy + (j - half) * c); }
+    for (let i = 0, o = 0; i < n; i++) for (let j = 0; j < n; j++) { const a = i * (n + 1) + j, b = a + n + 1; T[o++] = a; T[o++] = b; T[o++] = b + 1; T[o++] = a; T[o++] = b + 1; T[o++] = a + 1; }
+    if (this.terrain) this.world.removeCollider(this.world.getCollider(this.terrain.handle), false);
+    const cd = R.ColliderDesc.trimesh(P, T, R.TriMeshFlags.FIX_INTERNAL_EDGES).setTranslation(cx, cy, 0).setFriction(g.friction).setRestitution(g.restitution).setCollisionGroups(((SLAB << 16) | 0xffff) >>> 0);
+    if (g.slippery) cd.setFrictionCombineRule(R.CoefficientCombineRule.Min);
+    this.terrain = { handle: this.world.createCollider(cd, this.floorBody!).handle, x: cx, y: cy, reach: half * c };
+  }
+
+  /** The walls, kerbs and furniture. */
+  private furnish(env: Environment) {
+    const R = this.R, real = env.props.filter((p) => !p.seen);
+    if (!real.length) return;
+    this.standing = this.world.createRigidBody(R.RigidBodyDesc.fixed());
+    const shape = (p: Prop) => {
+      const [x, y, z] = p.size;
+      if (p.shape === 'box') return R.ColliderDesc.cuboid(x / 2, y / 2, z / 2);
+      if (p.shape === 'ball') return R.ColliderDesc.ball((x + y + z) / 6);
+      if (p.shape === 'drum') return R.ColliderDesc.cylinder(z / 2, (x + y) / 4);
+      const pts: number[] = [];
+      for (let i = 0; i <= 10; i++) { const a = -0.5 + i / 10; for (const s of [-0.5, 0.5]) pts.push(s * x, a * y, z * Math.cos(a * Math.PI) ** 2); }
+      return R.ColliderDesc.convexHull(Float32Array.from(pts));
+    };
+    for (const p of real) {
+      const cd = shape(p);
+      if (!cd) continue;
+      const q = tmpQ.setFromAxisAngle(tmpV.set(0, 0, 1), p.turn ?? 0);
+      // the engine's cylinders stand along Y
+      if (p.shape === 'drum') q.multiply(new Quaternion().setFromAxisAngle(tmpV.set(1, 0, 0), Math.PI / 2));
+      cd.setTranslation(...p.at).setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }).setFriction(p.shape === 'hump' ? env.ground.friction : 0.5).setRestitution(0.3);
+      this.world.createCollider(cd, this.standing);
+    }
+  }
 
   private addBody(b: PhysBody): Seg[] {
     const R = this.R;
@@ -301,7 +492,7 @@ export class PhysicsWorld {
       }
       if (b.fixed) this.addShape(R.ColliderDesc.trimesh(local, piece.mesh.indices), rb, b);
       else if (b.round) continue;
-      else if (piece.convex || span([piece]) < 0.02 * whole) hulls.push(local);
+      else if (piece.convex || b.whirls || span([piece]) < 0.02 * whole) hulls.push(local);
       else hulls.push(...this.chunks(local, piece.mesh.indices));
     }
     this.addHulls(hulls, rb, b);
@@ -343,7 +534,6 @@ export class PhysicsWorld {
       partners.set(b, [...(partners.get(b) ?? []), a]);
     }
     const bit = new Map([...partners].sort((a, b) => b[1].length - a[1].length).slice(0, 13).map(([h], i) => [h, 1 << i]));
-    const SLAB = 0x2000, PLANE = 0x4000;
     this.world.forEachCollider((c) => {
       const h = c.parent()?.handle;
       const list = h === undefined ? undefined : partners.get(h);
@@ -795,6 +985,7 @@ export class PhysicsWorld {
   step() {
     const dt = this.dt;
     this.moveBelts();
+    this.flight.step(this.time, this.controls);
     this.driveMotors(dt);
     this.driveJoints(dt);
     // the teeth go on pressing as they did, and are corrected after
@@ -803,6 +994,7 @@ export class PhysicsWorld {
       l.now = l.push;
       if (l.push) this.press(l, this.axesOf(l), l.push);
     }
+    this.fluid.step(this.time);
     this.beforeStep?.();
     this.world.step(this.events, this.hooks as never);
     this.events.clear();
@@ -816,9 +1008,9 @@ export class PhysicsWorld {
 
   /** The slab under the grid stays under what drives along it: it looks the same everywhere, so nothing on it notices. */
   private moveFloor() {
-    const f = this.floorBody;
-    if (!f) return;
-    const at = f.translation();
+    const f = this.floorBody, env = this.model.env;
+    if (!f || env.room) return;
+    const at = this.terrain ?? f.translation();
     let x = 0, y = 0, n = 0, far = 0;
     this.model.bodies.forEach((b, i) => {
       if (b.fixed) return;
@@ -826,7 +1018,22 @@ export class PhysicsWorld {
       x += t.x; y += t.y; n++;
       far = Math.max(far, Math.abs(t.x - at.x), Math.abs(t.y - at.y));
     });
-    if (n && far > this.floorReach / 2) f.setTranslation({ x: x / n, y: y / n, z: at.z }, false);
+    if (!n) return;
+    x /= n; y /= n;
+    if (this.terrain) { if (far > 0.35 * this.terrain.reach) this.layGround(x, y); return; }
+    if (far > this.floorReach / 2) f.setTranslation({ x, y, z: f.translation().z }, false);
+    // the road is the same again every so often: what stands along it keeps up with what drives on it
+    if (env.repeat && this.standing) {
+      const [dx, dy] = this.alongRoad(x, y), s = this.standing.translation();
+      if (Math.abs(dx - s.x) + Math.abs(dy - s.y) > 1) this.standing.setTranslation({ x: dx, y: dy, z: 0 }, false);
+    }
+  }
+
+  /** How far a road has gone along to be round a place: a whole number of its repeats. */
+  alongRoad(x: number, y: number): [number, number] {
+    const env = this.model.env, along = [-Math.sin(env.heading), Math.cos(env.heading)];
+    const d = env.repeat ? Math.round(((x - env.centre[0]) * along[0] + (y - env.centre[1]) * along[1]) / env.repeat) * env.repeat : 0;
+    return [d * along[0], d * along[1]];
   }
 
   /** Drives the design's joints: wheels at their speed, arms back and forth, or as the person at the controls asks. */
@@ -859,8 +1066,9 @@ export class PhysicsWorld {
       }
       if (!d) continue;
       if (d.mode === 'run') {
-        if (d.motor) { this.runMotor(run, d.rolls && throttle !== null ? throttle : 1, dt); continue; }
-        const speed = d.speed * (d.rolls && throttle !== null ? throttle : 1);
+        const push = this.flight.throttle(j.a, c), mine = d.rolls ? this.sideThrottle(`j${this.model.joints.indexOf(j)}`, throttle) : null;
+        if (d.motor) { this.runMotor(run, mine ?? push ?? 1, dt); continue; }
+        const speed = this.flight.want.get(j.a) ?? d.speed * (mine ?? push ?? 1);
         // full force until it is within a tenth of its speed, then only what keeps it there
         engine.configureMotorVelocity(speed, d.force / Math.max(0.1 * Math.abs(d.speed), 1e-3));
         continue;
@@ -944,7 +1152,8 @@ export class PhysicsWorld {
    */
   private runMotor(run: JointRun, throttle: number, dt: number) {
     const d = run.drive!, top = Math.abs(d.speed), w = this.jointSpeed(run);
-    const tau = motorTorque(d, w, throttle);
+    const flown = this.flown(run.joint.a, w, dt);
+    const tau = flown !== null ? flown / NM : motorTorque(d, w, throttle);
     run.pull = tau;
     if (!top) return;
     const J = this.axisOf(run.b, new Vector3(...run.joint.axis), new Vector3()).multiplyScalar(tau * NM * dt);
@@ -1001,7 +1210,7 @@ export class PhysicsWorld {
     return { speed: turn ? speed * 30 / Math.PI : speed, place: turn ? run.travelled * 180 / Math.PI : run.travelled, gap: gap.length(), ...(run.pull !== undefined ? { pull: run.pull } : {}) };
   }
 
-  /** Bodies a model body is pressing on now: model bodies, and -1 for the floor. */
+  /** Bodies a model body is pressing on now: model bodies, -1 for the ground, and -3 for what stands on it (a wall, a kerb). */
   touching(i: number): Set<number> {
     const out = new Set<number>();
     for (const seg of this.segs[i] ?? []) for (let k = 0; k < seg.rb.numColliders(); k++) {
@@ -1011,7 +1220,7 @@ export class PhysicsWorld {
         if (h === undefined || this.noContact.has(pairKey(h, seg.rb.handle))) return;
         let pressed = false;
         this.world.contactPair(c, o, (m) => { if (m.numContacts() > 0) for (let n = 0; n < m.numContacts(); n++) if (m.contactDist(n) < 0.05) pressed = true; });
-        if (pressed) out.add(h === this.floorBody?.handle ? -1 : this.owner.get(h) ?? -2);
+        if (pressed) out.add(h === this.floorBody?.handle ? -1 : h === this.standing?.handle ? -3 : this.owner.get(h) ?? -2);
       });
     }
     return out;
@@ -1049,17 +1258,24 @@ export class PhysicsWorld {
         const axis = this.axisOf(run.housing, run.axis0, new Vector3());
         const w = this.spinAbout(run.rotor, axis) - this.spinAbout(run.housing, axis);
         // at the controls, the arrow keys are its throttle
-        const drive = m.way ? throttle : null;
+        const drive = m.way ? this.sideThrottle(`m${run.index}`, throttle) : this.flight.throttle(m.rotor, this.controls);
+        const flown = this.flown(m.rotor, w, dt);
         let tau: number;
-        if (m.engine) tau = m.volts ? motorTorque(m.way ? { ...m.engine, speed: Math.abs(m.engine.speed) * m.way } : m.engine, w, drive ?? 1) : 0;
+        if (flown !== null) tau = flown / NM;
+        else if (m.engine) tau = m.volts ? motorTorque(m.way ? { ...m.engine, speed: Math.abs(m.engine.speed) * m.way } : m.engine, w, drive ?? 1) : 0;
         else {
-          const { R, ke, kt, friction, air = 0 } = m.dc!, volts = m.way && drive !== null ? Math.abs(m.volts) * m.way * drive : m.volts;
+          const { R, ke, kt, friction, air = 0 } = m.dc!, volts = drive !== null ? (m.way ? Math.abs(m.volts) * m.way : m.volts) * drive : m.volts;
           tau = (kt * (volts - ke * w)) / R - friction * Math.max(-1, Math.min(1, w / 2)) - air * w * Math.abs(w);
         }
         run.pull = tau;
         const J = axis.multiplyScalar(tau * NM * dt);
         run.rotor.applyTorqueImpulse({ x: J.x, y: J.y, z: J.z }, true);
         run.housing.applyTorqueImpulse({ x: -J.x, y: -J.y, z: -J.z }, true);
+        if (m.wind) {
+          // the air a fan throws one way pushes it the other
+          const F = this.axisOf(run.housing, run.axis0, new Vector3()).multiplyScalar(m.wind * (this.model.env.air / AIR) * w * Math.abs(w) * dt);
+          run.housing.applyImpulseAtPoint({ x: F.x, y: F.y, z: F.z }, run.rotor.translation(), true);
+        }
       } else if (m.stepper && run.joint && m.way) {
         const drive = throttle;
         (run.joint as never as UnitJoint).configureMotorVelocity(drive === null ? m.stepper.omega : Math.abs(m.stepper.omega) * m.way * drive, (m.stepper.torque * NM) / 0.2);

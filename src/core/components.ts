@@ -13,12 +13,13 @@ import type { Doc, Vec2, Vec3 } from './types';
 import { combine, composeMatrix, createDoc, createPattern, decompose, descendants, getNode, worldMatrix } from './doc';
 import { pitchRadius } from './chain';
 import { holeSpec } from './holes';
+import { AIR_COMPONENTS } from './air-components';
 import { DRIVE_COMPONENTS } from './drive-components';
 import { SCREW, SPRING } from './screw-spring';
 import { STEEL, block, body, cut, cyl, finish, hexagon, join, part, rotor, round } from './component-kit';
 
-export type ComponentCategory = 'Motors' | 'Drivetrain' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power';
-export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Drivetrain', 'Bearings', 'Couplings', 'Fasteners', 'Frame', 'Electronics', 'Power'];
+export type ComponentCategory = 'Motors' | 'Drivetrain' | 'Bearings' | 'Couplings' | 'Fasteners' | 'Frame' | 'Electronics' | 'Power' | 'Flight';
+export const COMPONENT_CATEGORIES: ComponentCategory[] = ['Motors', 'Drivetrain', 'Bearings', 'Couplings', 'Fasteners', 'Frame', 'Electronics', 'Power', 'Flight'];
 
 export interface ComponentOption {
   key: string;
@@ -38,6 +39,8 @@ export interface PowerSpec {
   watts?: number;
   /** How far its speed drops, as a share of that, before it pulls with all it has: small for one with a governor. */
   droop?: number;
+  /** Electric: the battery it is made for. */
+  volts?: number;
   /** Which way its shaft turns about the way it points, for one that only turns one way. */
   turns?: 1 | -1;
   /** It cannot pull away from rest by itself. */
@@ -1001,6 +1004,7 @@ export const COMPONENTS: ComponentDef[] = [
     },
   },
   ...DRIVE_COMPONENTS,
+  ...AIR_COMPONENTS,
 ];
 
 const byId = new Map(COMPONENTS.map((c) => [c.id, c]));
@@ -1097,6 +1101,9 @@ export function componentOf(doc: Doc, id: string): { def: ComponentDef; behaviou
   }
   return { def, behaviour, frame: worldMatrix(doc, id).multiply(composeMatrix(tag.origin.position, tag.origin.rotation)) };
 }
+
+/** Whether a body is the ready-made belt conveyor. */
+export const isConveyor = (doc: Doc, id: string) => doc.nodes[id]?.component?.id === 'conveyor-belt';
 
 /** A component's options, filled in, and its description, for a body that is one. */
 export function componentInfo(doc: Doc, id: string): { def: ComponentDef; options: Record<string, string>; frame: Matrix4 } | null {

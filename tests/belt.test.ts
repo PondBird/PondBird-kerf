@@ -134,6 +134,7 @@ describe('belts in Simulate', () => {
     // the belt's top is 57 mm up
     const parcel = addPart(doc, { shape: 'box', name: 'Parcel', params: { width: 20, depth: 20, height: 20 }, position: [150, 0, 67.5] });
     doc.physics = { gravity: 9.81, floor: true, bodies: { [motor]: { hold: 'fixed' } }, speed: 1 };
+    doc.run = { drives: { [motor]: { power: 'supply' } }, loads: {} };
     const { model, world, at } = simulate(doc, 0.5);
     expect(model.notes).toEqual([]);
     expect(model.belts).toHaveLength(1);
@@ -162,6 +163,7 @@ describe('belts in Simulate', () => {
     const parcel = addPart(doc, { shape: 'box', name: 'Parcel', params: { width: 20, depth: 20, height: 20 }, position: [0, 0, 70] });
     // the speed typed in is for when nothing drives it
     doc.physics = { gravity: 9.81, floor: true, bodies: { [conveyor]: { beltSpeed: 40 } }, speed: 1 };
+    doc.run = { drives: { [motor]: { power: 'supply' } }, loads: {} };
     const { model, world, at } = simulate(doc, 0.5);
     const body = model.bodies.find((b) => b.bodies.includes(conveyor))!;
     expect(body.bodies).toContain(motor);
@@ -184,6 +186,7 @@ describe('belts for the assistant', () => {
     const drive = store.apply('Add', (d) => addPart(d, { shape: 'cylinder', name: 'Drive roller', params: { diameter: 30, height: 40 }, position: [0, 0, 40], rotation: [90, 0, 0] }));
     const idler = store.apply('Add', (d) => addPart(d, { shape: 'cylinder', name: 'Idler roller', params: { diameter: 30, height: 40 }, position: [200, 0, 40], rotation: [90, 0, 0] }));
     const parcel = store.apply('Add', (d) => addPart(d, { shape: 'box', name: 'Parcel', params: { width: 20, depth: 20, height: 20 }, position: [150, 0, 68] }));
+    store.apply('Power', (d) => { d.run = { drives: { [motor]: { power: 'supply' } }, loads: {} }; });
     const add = await executeTool(ctx, 'add_belt', { ids: [drive, idler] });
     expect(add.isError, add.content as string).toBe(false);
     const a = JSON.parse(add.content as string);

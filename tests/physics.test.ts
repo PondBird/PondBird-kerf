@@ -170,7 +170,7 @@ describe('motors and gears', () => {
     const engine = new GeometryEngine();
     const mech = analyzeMechanism(doc, engine);
     const steady = solveMechanism(mech, doc.run);
-    const model = buildPhysicsModel(doc, engine, mech);
+    const model = buildPhysicsModel(doc, engine);
     expect(model.motors).toHaveLength(1);
     expect(model.gears).toHaveLength(1);
     const world = new PhysicsWorld(R, model);
@@ -253,7 +253,7 @@ describe('conveyor belt', () => {
     const conveyor = insertComponent(doc, 'conveyor-belt', { length: '300', width: '60' });
     // a box resting on the belt near its start
     const box = addPart(doc, { shape: 'box', name: 'Parcel', params: { width: 20, depth: 20, height: 20 }, position: [-100, 0, 70] });
-    physics(doc, { bodies: { [conveyor]: { beltSpeed: 150 } } });
+    physics(doc, { bodies: { [conveyor]: { beltSpeed: 150 } }, pretend: true });
     const { model, world } = simulate(doc, 1);
     const i = model.bodies.findIndex((b) => b.bodies.includes(box));
     expect(model.bodies.find((b) => b.bodies.includes(conveyor))!.fixed).toBe(true);

@@ -11,19 +11,21 @@ import { buildPhysicsModel } from '../src/physics/model';
 import { tryOut, type TrialStep } from '../src/physics/trial';
 import { loadRapier, PhysicsWorld, type Rapier } from '../src/physics/world';
 import { modelCarDoc } from '../src/templates';
+import { pretend } from './pretend';
 
 let R: Rapier;
 beforeAll(async () => { await initKernel(); R = await loadRapier(); });
 
-const lab = (doc: Doc = createDoc()) => {
+const lab = (doc: Doc = pretend(createDoc())) => {
   const store = new Store(doc), engine = new GeometryEngine();
   const ctx = { store, engine, capture: () => '', focus: () => {}, simulate: async () => { throw new Error('no'); } } as never;
   return { store, engine, call: async (tool: string, input: unknown) => { const o = await executeTool(ctx, tool, input); return { ...o, said: JSON.parse(String(o.content)) }; } };
 };
 const run = async (doc: Doc, seconds: number, steps: TrialStep[] = []) => {
   const model = buildPhysicsModel(doc, new GeometryEngine()), world = new PhysicsWorld(R, model);
-  try { return { model, ...(await tryOut(doc, model, world, seconds, steps)) }; } finally { world.dispose(); }
+  try { return { model, ...(await tryOut(model, world, seconds, steps)) }; } finally { world.dispose(); }
 };
+const show = (doc: Doc, seconds: number, steps: TrialStep[] = []) => run(pretend(doc), seconds, steps);
 const went = (r: { machines: Record<string, unknown>[] }) => r.machines[0].moved_mm as number[];
 
 const CAR = {
@@ -41,11 +43,11 @@ describe('machines built with joints', () => {
     const doc = modelCarDoc();
     const ahead = await run(doc, 3);
     expect(ahead.problems).toEqual([]);
-    // 260 rpm on 68 mm wheels is 926 mm/s
+    // 300 rpm motors on 68 mm wheels: about a metre a second
     expect(went(ahead)[1]).toBeLessThan(-2000);
     expect(Math.abs(went(ahead)[0])).toBeLessThan(40);
-    // one body with everything fixed to it, and four wheels
-    expect(ahead.model.bodies).toHaveLength(5);
+    // one body with everything fixed to it, four wheels, and the servo's shaft
+    expect(ahead.model.bodies).toHaveLength(6);
     expect(ahead.model.driven).not.toBeNull();
     const right = await run(doc, 3, [{ from: 0, drive: 1, steer: 1 }]);
     expect(went(right)[0]).toBeLessThan(-300);
@@ -112,7 +114,7 @@ describe('machines built with joints', () => {
         { part: 'hook', slides_on: 'arm', axis: 'z', range: [-80, 0], keys: ['q', 'a'], mm_s: 60 },
       ],
     });
-    const held = await run(store.doc, 4, [{ from: 0.5, keys: ['A'] }]);
+    const held = await show(store.doc, 4, [{ from: 0.5, keys: ['A'] }]);
     const j = (k: string) => held.joints.find((x) => String(x.id).endsWith(k)) as Record<string, number>;
     expect(j('mast').to_deg).toBeGreaterThan(50);
     expect(j('mast').to_deg).toBeLessThan(63);
@@ -121,7 +123,7 @@ describe('machines built with joints', () => {
     expect(j('hook').from_mm).toBeGreaterThan(-83);
     expect(j('hook').from_mm).toBeLessThan(-75);
     // with no key held it stays put
-    const still = await run(store.doc, 1);
+    const still = await show(store.doc, 1);
     expect(Math.abs(Number(still.joints.find((x) => String(x.id).endsWith('hook'))!.from_mm))).toBeLessThan(3);
   });
 
@@ -137,9 +139,9 @@ describe('machines built with joints', () => {
       ],
       joints: [{ part: 'minute', turns_on: 'face', axis: '-y', at: [0, 0, 110], rpm: 60 }, { part: 'hour', turns_on: 'face', axis: '-y', at: [0, 0, 110], follows: 'minute', ratio: 1 / 12 }],
     });
-    const r = await run(store.doc, 3);
+    const r = await show(store.doc, 3);
     const most = (k: string) => { const x = r.joints.find((j) => String(j.id).endsWith(k)) as Record<string, number>; return x; };
-    const model = buildPhysicsModel(store.doc, new GeometryEngine()), world = new PhysicsWorld(R, model);
+    const model = buildPhysicsModel(pretend(store.doc), new GeometryEngine()), world = new PhysicsWorld(R, model);
     for (let i = 0; i < 3 / world.dt; i++) world.step();
     const at = (k: string) => world.jointReadout(store.doc.joints!.find((j) => j.id.endsWith(k))!.id)!.place;
     expect(at('hour') / at('minute')).toBeCloseTo(1 / 12, 2);
@@ -174,7 +176,7 @@ describe('joints added to parts already there', () => {
 
   it('hinges a door by name, with its knob, and takes the joint away again', { timeout: 60000 }, async () => {
     const { doc, leaf, knob } = door();
-    const { store, call } = lab(doc);
+    const { store, call } = lab(pretend(doc));
     const added = await call('add_joints', { joints: [{ part: 'Door', turns_on: 'Frame', axis: 'z', at: [-50, 0, 0], range: [0, 90], to: 80, rpm: 10 }, { part: 'Knob', fixed_to: 'Door' }, { part: 'Frame', fixed_to: 'ground' }] });
     expect(added.isError).toBeFalsy();
     const model = buildPhysicsModel(store.doc, new GeometryEngine());

@@ -39,6 +39,8 @@ export interface EngineSpec {
   torque: number;
   watts?: number;
   droop?: number;
+  /** Electric: the battery it is made for. */
+  volts?: number;
   /** Burns fuel, so it only turns one way. */
   petrol: boolean;
 }
@@ -329,6 +331,8 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   const setOf = (id: string) => sets.of.get(id);
   const sameSet = (a: string, b: string) => setOf(a) !== undefined && setOf(a) === setOf(b);
   const apart = (a: string, b: string) => setOf(a) !== undefined && setOf(b) !== undefined && setOf(a) !== setOf(b);
+  /** Whether joints say how two parts go together. */
+  const settled = (a: string, b: string) => setOf(a) !== undefined && setOf(b) !== undefined;
   /** On a motor's own shaft, as a joint says: it turns with the shaft, unless the joint has a drive of its own. */
   const onShaft = (id: string, d: Driver) => sets.free.some((j) => j.joint.kind === 'turn' && setOf(j.parts[0]) === setOf(id)
     && (j.on === d.id || (j.on !== null && sameSet(j.on, d.id)) || (j.on === null && sets.ground.has(setOf(d.id) ?? -1)))
@@ -582,11 +586,14 @@ export function analyzeMechanism(doc: Doc, engine: GeometryEngine): Mechanism {
   for (const n of near) {
     const moving = owner.has(n.pin.body) || owner.has(n.hole.body);
     if (!moving || owner.get(n.pin.body) === owner.get(n.hole.body)) continue;
+    // a joint says how they go together, or it is far too big to be meant for that hole
+    if (settled(n.pin.body, n.hole.body) || n.pin.radius > 1.5 * n.hole.radius) continue;
     notes.push(`${doc.nodes[n.pin.body]?.name} is ${fmtMm(n.off)} off the middle of the ${n.hole.label}, so it is not in it and will not follow it round. Use Attach to line them up.`);
   }
   for (const p of pairs) {
     if (p.clearance >= -0.02 || p.hole.kind === 'end') continue;
     if (!owner.has(p.pinBody) && !owner.has(p.holeBody)) continue;
+    if (settled(p.pinBody, p.holeBody)) continue;
     notes.push(`${doc.nodes[p.pinBody]?.name} (Ø${Number((2 * p.pin.radius).toFixed(2))} mm) is wider than the ${p.hole.label}, so it would not go in. Connect them to size the hole.`);
   }
 
@@ -610,7 +617,7 @@ function engineOf(doc: Doc, id: string): Omit<Driver, 'group'> | null {
   const top = rotors.filter((r) => !rotors.includes(doc.nodes[r].parent ?? ''));
   return {
     id, name: doc.nodes[id].name, axis: { origin: new Vector3().setFromMatrixPosition(c.frame), dir }, rotors: top, terminals: null,
-    spec: { kind: 'engine', rpm: power.rpm, torque: power.torque, ...(power.watts ? { watts: power.watts } : {}), ...(power.droop ? { droop: power.droop } : {}), petrol: !!power.needsClutch },
+    spec: { kind: 'engine', rpm: power.rpm, torque: power.torque, ...(power.watts ? { watts: power.watts } : {}), ...(power.droop ? { droop: power.droop } : {}), ...(power.volts ? { volts: power.volts } : {}), petrol: !!power.needsClutch },
   };
 }
 
@@ -954,7 +961,10 @@ interface Supply {
 
 function supplyOf(m: Mechanism, d: Driver, s: DriveSetting): Supply {
   const p = s.power ?? 'supply';
-  if (d.spec.kind === 'engine') return { pack: null, volts: p === 'off' ? null : 1, source: p === 'off' ? 'Switched off' : d.spec.petrol ? 'Petrol, full throttle' : 'Its own battery, full throttle' };
+  if (d.spec.kind === 'engine') {
+    const pack = m.batteries.find((x) => x.id === p)?.pack;
+    return { pack: null, volts: p === 'off' ? null : 1, source: p === 'off' ? (d.spec.petrol ? 'Switched off' : 'Not connected') : d.spec.petrol ? 'Petrol, full throttle' : pack !== undefined && pack >= 0 ? `${m.packs[pack].name}, full throttle` : 'Bench supply, full throttle' };
+  }
   if (p === 'off') return { pack: null, volts: null, source: 'Not connected' };
   if (s.duty !== undefined && s.duty <= 0) return { pack: null, volts: null, source: 'Switched off by the board' };
   if (p === 'supply') return { pack: null, volts: d.spec.volts, source: `Bench supply, ${d.spec.volts} V` };

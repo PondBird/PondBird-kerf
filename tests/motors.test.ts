@@ -42,7 +42,9 @@ describe('every component that gives a turning force', () => {
       const p = at.addScaledVector(dir, Math.abs((up ? b.max : b.min)[k] - at.getComponent(k)) - 2);
       const bar = box(doc, 'Bar', [40, 10, 6], [p.x, p.y, p.z], k === 0 ? [0, 90, 0] : k === 1 ? [90, 0, 0] : [0, 0, 0]);
       if (jointed) joints(doc, [{ part: bar, turns_on: id, axis: [dir.x, dir.y, dir.z], at: [p.x, p.y, p.z] }]);
-      doc.physics = { gravity: 0, floor: false, bodies: { [id]: { hold: 'fixed' } } };
+      doc.run = { drives: { [id]: { power: 'supply' } }, loads: {} };
+      // Run knows nothing of the air
+      doc.physics = { gravity: 0, floor: false, air: false, bodies: { [id]: { hold: 'fixed' } } };
       const rpm = rpmOf(run(doc), bar)!;
       expect(Math.abs(rpm)).toBeGreaterThan(10);
       const world = new PhysicsWorld(R, buildPhysicsModel(doc, engine)), i = world.model.bodies.findIndex((x) => x.bodies.includes(bar));

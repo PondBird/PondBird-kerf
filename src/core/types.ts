@@ -527,7 +527,18 @@ export interface PhysicsSettings {
   bodies: Record<string, PhysicsBodySetting>;
   /** Slow motion: the fraction of real time the simulation runs at (1 is real time). */
   speed?: number;
+  /** Things move as their joints say even with no motor, battery or servo in the design to move them. */
+  pretend?: boolean;
+  /** Where it is tried out: the plain grid when left out. */
+  environment?: EnvironmentId;
+  /** False: no air, so nothing slows down or flies. Left out: the air of the environment. */
+  air?: boolean;
+  /** Wind, m/s, and which way it blows. */
+  wind?: { speed: number; to: '+x' | '-x' | '+y' | '-y' };
 }
+
+/** Places to simulate in: see src/physics/environments.ts. */
+export type EnvironmentId = 'grid' | 'water' | 'road' | 'house' | 'hills' | 'ice' | 'moon' | 'mars';
 
 /** How a motor, fan or servo is driven in Run mode. */
 export interface DriveSetting {
