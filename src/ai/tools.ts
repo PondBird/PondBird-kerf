@@ -16,9 +16,10 @@ import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidCheck,
 import { checkBuild, isMachine } from '../core/clashes';
 import { sayLink } from '../core/links';
 import { MOTION_DESCRIPTIONS, MOTION_TOOLS, motionSchemas } from './motion-tools';
+import { SIDES_DESCRIPTION, drawSides, heldBack, sidesSchemas } from './sides-tool';
 import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
 import { checkBuilds, colorOf } from '../core/program';
-import { canDraw, fail, meshesOf, num, ok, pickPicture, r, subjectNotes, vec2, vec3, withImage, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
+import { canDraw, defaultPicture, fail, meshesOf, num, ok, pickPicture, r, subjectNotes, vec2, vec3, withImage, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import { cleanFitted, fitEdge, fitProfile, fitShapes, type FittedLine, type ProfileFit, type ShapeFit } from './shapefit';
 import { profileOutline, type ProfileSpec } from '../core/profile';
 import { MATERIALS } from '../core/materials';
@@ -466,6 +467,7 @@ export const schemas = {
   ...modelSchemas,
   ...motionSchemas,
   ...pictureSchemas,
+  ...sidesSchemas,
 };
 
 export type ToolName = keyof typeof schemas;
@@ -474,6 +476,7 @@ export type ToolName = keyof typeof schemas;
 const DESCRIPTIONS: Record<ToolName, string> = {
   build_model: MODEL_DESCRIPTION,
   ...MOTION_DESCRIPTIONS,
+  draw_sides: SIDES_DESCRIPTION,
   look_at_picture: 'Shows an attached picture close up with rulers in its pixels, sharper than the copy in the conversation. Use it to see details and to read exact pixel places for the other picture commands. With design it also shows the design there: its lines over the picture and a render from the same camera. With face it straightens a flat face of the object, square on and to a known scale, as a new numbered picture to look at, trace or outline.',
   match_camera: 'Finds the camera a picture was taken with, so the picture can be measured and the design compared with it exactly, perspective included. Do this first for every picture. Square-on picture or drawing: view and the subject\'s height_mm or width_mm. Picture taken at an angle, of an object with corners: points, each a pixel and where it is on the object, with sizes you do not know listed in solve (6 or more points, at least one real size; read the pixels with look_at_picture). Picture taken at an angle, of something round or organic: turn as your estimate, with height_mm; then build the main shapes and call it again with only the image to line the camera up with them. Shows the world axes on the picture: check they lie along the object.',
   measure_in_picture: 'Measures places in a picture whose camera is matched: each pixel is put on a plane of the object ({"y": -20}, the front face there) or a line ({"x": 40, "y": -20}, an upright edge), and given back in mm, with the distances between them. Use it for where details sit and how big they are.',
@@ -1444,7 +1447,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
   // a region may be given in pixels as well as in fractions
   if (Array.isArray(input.region) && ctx.pictures?.().length && !(name in PICTURE_TOOLS)) {
     const list = ctx.pictures();
-    const pic = list[(input.image ?? list.length) - 1];
+    const pic = list[(input.image ?? defaultPicture(ctx)) - 1];
     if (pic) input.region = regionOf(input.region, pic);
   }
   const { store, engine } = ctx;
@@ -1455,7 +1458,10 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
     if (local) info.volume_mm3 = r(local.volume(), 1);
     return info;
   };
+  const held = heldBack(ctx, name, input);
+  if (held) return fail('Waiting for you to check the drawn sides', held);
   try {
+    if (name === 'draw_sides') return await drawSides(ctx, input);
     if (name === 'build_model') return await buildModel(ctx, input);
     if (name in MOTION_TOOLS) return await MOTION_TOOLS[name](ctx, input, signal);
     if (name in PICTURE_TOOLS) return await PICTURE_TOOLS[name](ctx, input, signal);
@@ -1814,9 +1820,9 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
       case 'trace_image': {
         const mode = input.mode ?? 'outline';
         const { pic, full, px, ox, oy, turned, tilt, subject, b, bw, bh, notes, detail, tol, most } = await preparePicture(ctx, input, mode);
-        lastParts.set(input.image ?? (ctx.pictures?.().length ?? 1), { ...input });
+        lastParts.set(input.image ?? defaultPicture(ctx), { ...input });
         const as = input.create?.as ?? 'auto';
-        const picture = { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name };
+        const picture = { number: input.image ?? defaultPicture(ctx), name: pic.name };
         let shown: Array<[number, number]>[] = [];
         let line: Array<[number, number]> | undefined;
         let data: Record<string, unknown>;
@@ -2028,7 +2034,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const pct = (v: number) => Math.round(v * 1000) / 10;
         const notes = [...subjectNotes(subject), ...fitted.notes];
         const data: Record<string, unknown> = {
-          picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name },
+          picture: { number: input.image ?? defaultPicture(ctx), name: pic.name },
           angle,
           overlap_percent_before: pct(fitted.before), overlap_percent_after: pct(fitted.after),
           depths: fitted.depths.map((d) => ({ id: d.id, name: d.name, from_mm: r(d.from, 1), to_mm: r(d.to, 1), ...(Math.abs(d.to - d.from) <= 0.05 ? { unchanged: true } : {}) })),
@@ -2160,7 +2166,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
           else chosen.push(id);
         }
         if (!chosen.length) {
-          return ok('Nothing to carve', { picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name }, view, carved: [], skipped, notes });
+          return ok('Nothing to carve', { picture: { number: input.image ?? defaultPicture(ctx), name: pic.name }, view, carved: [], skipped, notes });
         }
         const filled = new Set(chosen.filter((id) => fills(doc, id)));
         let made = new Map<string, string>();
@@ -2176,17 +2182,17 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         ctx.focus?.(carved.map((c) => c.id));
         const pictureSize = [r(pw * s, 1), r(ph * s, 1)];
         return ok(`Carved ${carved.length} bod${carved.length === 1 ? 'y' : 'ies'} with ${pic.name}`, {
-          picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name }, view,
+          picture: { number: input.image ?? defaultPicture(ctx), name: pic.name }, view,
           scale: `the picture's ${useRight ? 'width' : 'height'} matched to the design's ${axisName[useRight ? R.k : U.k]}, ${r(useRight ? ext[R.k] : ext[U.k], 1)} mm`,
           picture_size_mm: pictureSize,
           ...(depthMm ? { depth_mm: r(depthMm, 1) } : {}),
           carved, skipped, notes,
-          next: `compare_with_image with view ${view} and image ${input.image ?? (ctx.pictures?.().length ?? 1)} to check it, and with view front for the side picture.`,
+          next: `compare_with_image with view ${view} and image ${input.image ?? defaultPicture(ctx)} to check it, and with view front for the side picture.`,
         });
       }
 
       case 'inspect_part': {
-        const imageNo = input.image ?? (ctx.pictures?.().length ?? 1);
+        const imageNo = input.image ?? defaultPicture(ctx);
         const last = lastParts.get(imageNo);
         const given = Object.fromEntries(Object.entries(input).filter(([k, v]) => v !== undefined && k !== 'part' && k !== 'show'));
         const opts: Record<string, any> = { ...(last ?? {}), ...given, mode: 'parts' };
@@ -2306,7 +2312,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
         const size = Math.max(mb.x1 - mb.x0, mb.y1 - mb.y0) * sil.mm;
         const differs = (bands: typeof cmp.rows) => bands.filter((x) => Math.abs(x.photo_mm - x.model_mm) > Math.max(0.6, 0.03 * size));
         const data = {
-          picture: { number: input.image ?? (ctx.pictures?.().length ?? 1), name: pic.name }, view,
+          picture: { number: input.image ?? defaultPicture(ctx), name: pic.name }, view,
           ...(asked === 'auto' ? { views_tried: tried.map((t) => ({ view: t.view, overlap_percent: Math.round(t.cmp.overlap * 1000) / 10 })) } : {}),
           overlap_percent: overlap,
           pass: cmp.pass,

@@ -10,8 +10,10 @@ import type { Doc, Vec3 } from '../core/types';
 import type { SimResult } from '../sim/run';
 import type { PrintSettings } from '../core/print/printers';
 import type { PrintItem } from '../core/print/layout';
-import type { PhotoCamera } from './camera';
+import type { Manifold } from 'manifold-3d';
+import type { DrawnMesh, PhotoCamera } from './camera';
 import type { PictureRef } from './picture';
+import type { DrawnSides } from './sides';
 import type { Subject } from './vision';
 
 /** The design as a photo's camera sees it: the part of the picture to show, in its pixels. */
@@ -40,8 +42,10 @@ export interface ToolContext {
   printDefaults?(): Partial<PrintSettings>;
   /** The pictures attached so far in this conversation, oldest first. */
   pictures?(): PictureRef[];
-  /** Adds a picture made from one of them (a face straightened), and returns its number. */
-  addPicture?(ref: PictureRef): number;
+  /** Adds a picture made from one of them (a face straightened, a side drawn), in place of picture `instead` if given, and returns its number. */
+  addPicture?(ref: PictureRef, instead?: number): number;
+  /** The sides the assistant drew in this conversation, for the user to check before it builds. */
+  sides?: { now: DrawnSides | null };
   /** Whether tool results may carry images back to Claude (not in the Claude view's steps). */
   images?: boolean;
 }
@@ -55,6 +59,10 @@ export interface ToolOutcome {
   summary: string;
   /** Data URL of an image the assistant looked at, for the transcript. */
   image?: string;
+  /** The image is for the user to read, so it is shown large. */
+  large?: boolean;
+  /** Answers offered as buttons under the reply: one that is sent, or one that leaves the user to write (with a hint). */
+  answers?: Array<{ label: string; send: string } | { label: string; hint: string }>;
 }
 
 export const num = (d: string) => z.number().describe(d);
@@ -86,26 +94,36 @@ export function fail(summary: string, message: string): ToolOutcome {
   return { content: message, isError: true, summary };
 }
 
+/** A solid's triangles, for drawing it as a picture sees it. */
+export function meshOfSolid(m: Manifold): DrawnMesh {
+  const mesh = m.getMesh(), n = mesh.numProp, P = mesh.vertProperties, positions = new Float32Array((P.length / n) * 3);
+  for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
+  return { positions, indices: mesh.triVerts };
+}
+
 export function meshesOf(engine: GeometryEngine, doc: Doc, ids: string[]) {
   return ids.flatMap((id) => {
     const m = engine.worldSolid(doc, id);
     if (!m) return [];
     try {
-      const mesh = m.getMesh();
-      const n = mesh.numProp, P = mesh.vertProperties;
-      const positions = new Float32Array((P.length / n) * 3);
-      for (let i = 0, j = 0; i < P.length; i += n, j += 3) { positions[j] = P[i]; positions[j + 1] = P[i + 1]; positions[j + 2] = P[i + 2]; }
-      return [{ positions, indices: mesh.triVerts }];
+      return [meshOfSolid(m)];
     } finally {
       m.delete();
     }
   });
 }
 
+/** The picture meant when none is named: the latest real one, not a side the assistant drew. */
+export function defaultPicture(ctx: ToolContext): number {
+  const list = ctx.pictures?.() ?? [];
+  for (let i = list.length; i > 0; i--) if (!list[i - 1].drawn) return i;
+  return Math.max(1, list.length);
+}
+
 export function pickPicture(ctx: ToolContext, index?: number): PictureRef {
   const list = ctx.pictures?.() ?? [];
   if (!list.length) throw new Error('No picture has been attached in this conversation. Ask the user to attach one.');
-  const i = index ?? list.length;
+  const i = index ?? defaultPicture(ctx);
   if (i < 1 || i > list.length) throw new Error(`There ${list.length === 1 ? 'is 1 picture' : `are ${list.length} pictures`} in this conversation; image must be 1 to ${list.length}.`);
   return list[i - 1];
 }

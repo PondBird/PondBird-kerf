@@ -57,7 +57,8 @@ export class PictureCheck {
     if (READS_PICTURE.has(name)) this.active = true;
     if (name !== 'compare_with_image' || outcome.isError) return;
     const d = outcomeData(outcome);
-    if (!d) return;
+    // against a side the assistant drew itself: useful, but not the check with the real picture
+    if (!d || d.drawn) return;
     this.rounds++;
     this.docAtCompare = doc;
     const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);

@@ -99,6 +99,7 @@ export interface Target {
   far: number;
   /** All the colour differences inside the subject. */
   spread: number;
+  /** How much it counts beside the other pictures. */
   weight: number;
 }
 
@@ -305,7 +306,7 @@ export async function together(job: Together, x0: number[], step0: number[], sca
     const cells = targets.map((t) => Math.max(2, Math.round(scales[level] * Math.max(t.w, t.h))));
     const ws = targets.map((t) => {
       const per = t.spread / t.area;
-      return [t.mask ? Math.sqrt(1.6 / t.area) : 0, Math.sqrt((0.3 * 0.6) / per / t.area), Math.sqrt((0.3 * 1.6) / per / t.area)];
+      return [t.mask ? Math.sqrt(1.6 / t.area) : 0, Math.sqrt((0.3 * 0.6) / per / t.area), Math.sqrt((0.3 * 1.6) / per / t.area)].map((q) => q * Math.sqrt(t.weight));
     });
     const means = targets.map((t) => {
       const m = [0, 0, 0];
@@ -329,7 +330,7 @@ export async function together(job: Together, x0: number[], step0: number[], sca
       const k = cells[j];
       // how far the design's edge is from each point of the picture's edge, in or out
       const e = t.edge.length ? edgeOf((i) => v.id[i] >= 0, t.w, t.h) : null;
-      const rimw = e ? Math.sqrt(1.2 / t.edge.length) : 0;
+      const rimw = e ? Math.sqrt((1.2 * t.weight) / t.edge.length) : 0;
       const line = new Float32Array(t.edge.length);
       if (e) { const d = distanceTo(e, t.w, t.h, t.far); for (let q = 0; q < line.length; q++) { const i = t.edge[q]; line[q] = ((v.id[i] >= 0 ? -d[i] : d[i]) / t.far) * rimw; } }
       for (let i = 0; i < got.length; i++) got[i] = (got[i] - want[j][i]) * ws[j][i % 4 === 0 ? 0 : i % 4 === 1 ? 1 : 2] * k;

@@ -11,6 +11,7 @@ import { imageNote } from './images';
 import { dataUrlBlob, pictureRef, type PictureRef } from './picture';
 import { PictureCheck, outcomeData } from './picture-check';
 import { firstLook } from './picture-tools';
+import { saySides } from './sides';
 import { AssistantError, type AgentEvents, type AssistantBackend, type ChatImage, type ModelTier } from './types';
 
 /** Step ops that map straight onto a design tool. */
@@ -19,7 +20,7 @@ const DIRECT_OPS = new Set([
   'select_parts', 'get_properties', 'check_fit', 'run_mechanism', 'mount_component', 'change_component',
   'check_manufacturing', 'route_cable', 'estimate_cost', 'drill_hole', 'round_edges', 'connect_parts', 'attach_parts', 'align_bodies',
   'add_meshing_gear', 'prepare_print', 'add_belt', 'set_physics', 'slice_parts', 'revolve', 'loft', 'sweep', 'pipe',
-  'trace_image', 'compare_with_image', 'carve_with_image', 'fit_to_image', 'inspect_part',
+  'trace_image', 'compare_with_image', 'carve_with_image', 'fit_to_image', 'inspect_part', 'draw_sides',
   'build_model', 'look_at_picture', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'paint_from_image', 'refine_to_image', 'capture_view',
   'add_joints', 'test_motion',
 ]);
@@ -27,9 +28,9 @@ const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */
 const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image', 'build_model']);
 /** Steps run only to see something: the reply goes on when they have been seen. */
-const LOOKS = new Set(['look_at_picture', 'capture_view', 'match_camera', 'outline_in_picture', 'inspect_part']);
+const LOOKS = new Set(['draw_sides', 'look_at_picture', 'capture_view', 'match_camera', 'outline_in_picture', 'inspect_part']);
 /** Steps whose numbers are given again with the next call, which does not see earlier results. */
-const KEEPS = new Set(['match_camera', 'measure_in_picture', 'outline_in_picture', 'trace_image', 'compare_with_image', 'refine_to_image', 'inspect_part', 'build_model', 'look_at_picture', 'test_motion']);
+const KEEPS = new Set(['draw_sides', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'trace_image', 'compare_with_image', 'refine_to_image', 'inspect_part', 'build_model', 'look_at_picture', 'test_motion']);
 
 /** A tool result goes back to Claude as JSON of at most 32 KB. */
 const RESULT_LIMIT = 30_000;
@@ -149,10 +150,14 @@ export class SampleAssistant implements AssistantBackend {
   /** The picture check for the reply in progress. */
   private check: PictureCheck | null = null;
 
+  /** The sides drawn of an object for the user to check. */
+  private sides: NonNullable<ToolContext['sides']> = { now: null };
+
   reset() {
     this.turns = [];
     this.pictures = [];
     this.latestImages = [];
+    this.sides.now = null;
   }
 
   /** Whether this view can show Claude pictures. */
@@ -160,7 +165,10 @@ export class SampleAssistant implements AssistantBackend {
 
   /** The design tools, with this conversation's pictures. What they draw waits in `unseen`. */
   private toolCtx(): ToolContext {
-    return { ...this.ctx, pictures: () => this.pictures, addPicture: (p) => this.pictures.push(p), images: this.canShow };
+    return {
+      ...this.ctx, sides: this.sides, images: this.canShow, pictures: () => this.pictures,
+      addPicture: (p, instead) => { if (!instead) return this.pictures.push(p); this.pictures[instead - 1] = p; return instead; },
+    };
   }
 
   async maxImages(): Promise<number> {
@@ -195,13 +203,18 @@ export class SampleAssistant implements AssistantBackend {
       if (url) ruled.push(dataUrlBlob(url));
     }
     const look = ruled.length ? `[Kerf: ${ruled.length === 1 ? `the last image attached is picture ${firstNew}` : `the last ${ruled.length} images attached are pictures ${firstNew} to ${firstNew + ruled.length - 1}`} again, larger, with rulers that count its own pixels. Read corners off them for match_camera.]` : '';
-    const latest = `${note ? `${note}\n\n` : ''}${look ? `${look}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
-    const pictures = images.length ? { images: [...images.map((i) => i.blob), ...ruled] } : {};
+    // the user answers the sheet of drawn sides: Claude remembers nothing, so the pictures, the sheet and the drawing go with it
+    const drawn = this.sides.now, answered = !!drawn?.waiting;
+    if (drawn) drawn.waiting = false;
+    const again = answered && !images.length && this.canShow ? [...this.latestImages.slice(0, Math.max(1, (limits?.images?.maxCount ?? 0) - 1)), ...(drawn!.sheet ? [dataUrlBlob(drawn!.sheet)] : [])] : [];
+    const recall = drawn ? `[Kerf: ${answered ? `the user answers the sheet of sides you drew for picture ${drawn.image}.` : `the sides you drew earlier for picture ${drawn.image}.`}${again.length ? ` Attached again: ${this.latestImages.length > 1 ? 'the user\'s pictures' : 'the user\'s picture'}${drawn.sheet ? ', then that sheet' : ''}.` : ''} ${this.pictures[drawn.image - 1]?.camera ? `Picture ${drawn.image} has its camera already. ` : ''}The drawing as it stands:\n${saySides(drawn, answered ? 9000 : 3000)}]` : '';
+    const latest = `${note ? `${note}\n\n` : ''}${recall ? `${recall}\n\n` : ''}${look ? `${look}\n\n` : ''}${text}\n\n${modelState(store.doc, engine, store.selection)}`;
+    const pictures = images.length ? { images: [...images.map((i) => i.blob), ...ruled] } : again.length ? { images: again } : {};
     events.onStep();
 
     store.beginBatch('Assistant changes');
     // a reply built from a picture is compared with it before it ends
-    const check = new PictureCheck(store.doc, images.length > 0);
+    const check = new PictureCheck(store.doc, images.length > 0 || answered);
     this.check = check;
     try {
       let reply: string;
@@ -220,7 +233,7 @@ export class SampleAssistant implements AssistantBackend {
         if (result.truncated) events.onProgress('The reply was cut short. Ask the assistant to continue.');
         else if (!signal.aborted) reply += await this.goOn(sample, latest, reply, log, call, events, signal, tier, limits.tools.maxCount, limits.images?.maxCount ?? 0);
       } else {
-        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, images.length ? images.map((i) => i.blob) : undefined);
+        reply = await this.withoutTools(sample, latest, call, events, log, tier, signal, pictures.images);
       }
       if (applied && applied !== tier) {
         events.onProgress(`Answered by the ${TIER_LABEL[applied]} model, because your Claude plan does not include ${TIER_LABEL[tier]} here.`);
@@ -258,13 +271,15 @@ export class SampleAssistant implements AssistantBackend {
     const check = this.check!;
     const { store, engine } = this.ctx;
     const turns = this.input(latest);
-    let reply = first, added = '', logged = 0;
+    let reply = first, added = '', logged = 0, sheets = 0;
     for (let round = 1; round < MOST_CALLS && !signal.aborted; round++) {
       const hasBodies = store.doc.order.some((id) => store.doc.nodes[id]?.visible);
       if (check.unchecked(store.doc, hasBodies)) await this.compareHere(`${call}.check${round}`, events, log, signal);
       const looked = maxImages > 0 && this.unseen.some((p) => LOOKS.has(p.op));
       const differs = check.failedEarly(store.doc);
+      const waiting = !!this.sides.now?.waiting;
       if (signal.aborted || (!looked && !differs)) break;
+      if (waiting) sheets++;
       if (differs) { check.sentBack(); await this.closeUps(check.last!.closer, maxImages, signal); }
 
       // the user's own pictures first, then the newest of what was drawn
@@ -279,8 +294,10 @@ export class SampleAssistant implements AssistantBackend {
         differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}` : '',
         differs
           ? 'Look at the picture and the design side by side. Fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), then add what the picture shows and the design lacks (details, openings, edges, colours), tune sizes with refine_to_image, and end with a compare_with_image step. If what is left cannot be fixed (perspective, a hidden side), say so.'
-          : 'Use what you see, and carry on with run_steps until the request is done.',
-        'The user has read what you wrote so far. While you still work, write one short sentence about what you are doing; when nothing is left to do, write the closing summary.',
+          : waiting
+            ? `You see the sheet of sides you drew. Hold every side up against the user's picture: parts missing, shapes too plain, a depth such an object would not have, and whatever the result says does not add up or differs. ${sheets < 3 ? 'If something is wrong, correct it with one draw_sides step that gives only the parts that change, and end the reply; you then see the sheet again. If it is right, do' : 'You have corrected it enough: draw no more, and do'} not build: write two or three short sentences saying which guesses matter most, and ask the user to check the sheet and tell you what to change.`
+            : 'Use what you see, and carry on with run_steps until the request is done.',
+        `The user has read what you wrote so far. While you still work, write one short sentence about what you are doing${waiting ? '' : '; when nothing is left to do, write the closing summary'}.`,
         modelState(store.doc, engine, store.selection),
       ].filter(Boolean).join('\n\n');
       this.facts = [];
@@ -344,6 +361,7 @@ export class SampleAssistant implements AssistantBackend {
     if (outcome.image && this.canShow) {
       const caption = Array.isArray(outcome.content) ? outcome.content.flatMap((b) => (b.type === 'text' && !b.text.startsWith('{') ? [b.text] : [])).join(' ') : '';
       // a comparison shows what the steps before it drew, and more; one that passes leaves nothing to look at
+      if (op === 'draw_sides') this.unseen = this.unseen.filter((p) => p.op !== op);
       if (!LOOKS.has(op)) this.unseen = this.unseen.filter((p) => p.op === 'look_at_picture' || p.op === 'capture_view');
       if (op === 'compare_with_image' && this.check?.last?.pass) this.unseen = [];
       else this.unseen.push({ op, about: `${op}: ${caption || outcome.summary}`, url: outcome.image });

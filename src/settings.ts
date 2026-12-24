@@ -13,6 +13,8 @@ export interface Settings {
   snapAngle: number;
   /** Snap gears into mesh and bores onto shafts when a part is dropped close. */
   autoConnect: boolean;
+  /** The assistant draws the sides a picture does not show, to be checked, before it builds from it. */
+  sidesFirst: boolean;
   /** Which defaults the saved settings were made with; see loadSettings. */
   version: number;
 }
@@ -28,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
   snapMove: 1,
   snapAngle: 15,
   autoConnect: true,
+  sidesFirst: true,
   version: 2,
 };
 

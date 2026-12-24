@@ -5,7 +5,7 @@
  */
 import type { Vec2, Vec3 } from '../core/types';
 import type { ChatImage } from './types';
-import { shrinkPixels, withoutChecker, type Pixels } from './vision';
+import { shrinkPixels, withoutChecker, type Mask, type Pixels } from './vision';
 import type { PhotoCamera } from './camera';
 
 /** An attached picture the image tools can read. */
@@ -23,6 +23,10 @@ export interface PictureRef {
   judged?: Vec3;
   /** The camera comes from marked points that agree: surer than rough shapes, so it stays as it is. */
   exact?: boolean;
+  /** A side the assistant drew because no picture shows it: what is on it is partly guessed. */
+  drawn?: boolean;
+  /** The subject, where it is known without looking for it. */
+  subject?: Mask;
   /** A face straightened from another picture: what it shows, and mm per pixel. */
   face?: { of: string; plane: { axis: 'x' | 'y' | 'z'; at: number }; mm: number };
 }

@@ -29,6 +29,21 @@ const TOOL_LABEL: Record<string, string> = {
   setup_simulation: 'Setting up the stress test',
   run_simulation: 'Running the stress test',
   stress_test: 'Running the stress test',
+  build_model: 'Building the model',
+  look_at_picture: 'Looking closer at the picture',
+  match_camera: 'Finding where the camera was',
+  measure_in_picture: 'Measuring in the picture',
+  outline_in_picture: 'Taking an outline from the picture',
+  trace_image: 'Tracing the picture',
+  inspect_part: 'Looking closer at a part',
+  draw_sides: 'Drawing the sides the picture does not show',
+  compare_with_image: 'Comparing with the picture',
+  refine_to_image: 'Tuning the sizes to the picture',
+  fit_to_image: 'Tuning the depths to the picture',
+  carve_with_image: 'Carving to the picture',
+  paint_from_image: 'Colouring from the picture',
+  add_joints: 'Joining the moving parts',
+  test_motion: 'Testing how it moves',
 };
 
 const EXAMPLES = [
@@ -37,6 +52,12 @@ const EXAMPLES = [
   'Make a pair of module 1.5 spur gears with a 2:1 ratio, meshed at the right centre distance',
   'Is this part strong enough? Run a stress test and suggest improvements',
 ];
+
+/** Goes with a message that has pictures: whether the user wants to check the sides they do not show. */
+const SIDES_NOTE = {
+  on: '[Kerf: the user wants to check the missing sides before you build. When the camera is matched and you know the parts, draw the sides with draw_sides, then stop and let the user check the sheet. Build without it only when the object is plainly the same all round (a ball, a vase, a bottle), when the pictures already show every side that matters, or when the request is a small change to what is there.]',
+  off: '[Kerf: the user does not want to check drawn sides first: build without waiting for them.]',
+};
 
 /** Inline **bold** and `code`, built as DOM nodes (model text is never parsed as HTML). */
 function inline(s: string): (Node | string)[] {
@@ -151,24 +172,37 @@ export function createAssistant(app: App, openSettings: () => void) {
     input.style.height = `${Math.min(180, input.scrollHeight)}px`;
   }
 
-  const scroll = () => {
-    const near = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
-    if (near) log.scrollTop = log.scrollHeight;
-  };
+  // The chat follows its end until the person scrolls up, and again once they are back
+  // down. Measuring after something was added is too late: a tall picture alone is more
+  // than any margin.
+  let following = true, lastTop = 0;
+  log.addEventListener('scroll', () => {
+    const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+    if (near) following = true;
+    else if (log.scrollTop < lastTop - 2) following = false;
+    lastTop = log.scrollTop;
+  });
+  const scroll = () => { if (following) log.scrollTop = log.scrollHeight; };
+  // the message box growing takes room from the chat
+  new ResizeObserver(scroll).observe(log);
 
-  async function send() {
+  /** Sends what is in the box, or a given answer (leaving the box as it is). */
+  async function send(given?: string) {
     if (running) return;
     if (preparing) { toast('The picture is still loading. Send again in a moment.'); return; }
-    const images = attached;
-    const text = input.value.trim() || (images.length ? `Make the object in ${images.length === 1 ? 'this picture' : 'these pictures'}.` : '');
+    const images = given ? [] : attached;
+    const text = given ?? (input.value.trim() || (images.length ? `Make the object in ${images.length === 1 ? 'this picture' : 'these pictures'}.` : ''));
     if (!text) return;
     if (!BACKEND.ready(app)) {
       log.replaceChildren(setupCard());
       return;
     }
     log.querySelector('.chat-empty')?.remove();
-    input.value = '';
-    attached = [];
+    log.querySelectorAll('.answers').forEach((a) => a.remove());
+    if (!given) {
+      input.value = '';
+      attached = [];
+    }
     renderAttached();
     autosize();
     log.append(h('div', { class: 'msg user' },
@@ -178,12 +212,14 @@ export function createAssistant(app: App, openSettings: () => void) {
       text));
     const turn = h('div', { class: 'msg reply' });
     log.append(turn);
-    log.scrollTop = log.scrollHeight;
+    following = true;
+    scroll();
 
     let textEl: HTMLElement | null = null;
     let textBuf = '';
     let noteEl: HTMLElement | null = null;
     let pending = 0;
+    let answers: ToolOutcome['answers'];
     const tools = new Map<string, HTMLElement>();
     const thinking = h('div', { class: 'working' }, h('span', { class: 'dots', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')), 'Working');
     turn.append(thinking);
@@ -204,7 +240,7 @@ export function createAssistant(app: App, openSettings: () => void) {
     running = new AbortController();
     setRunning(true);
     try {
-      await app.assistant.send(text, {
+      await app.assistant.send(images.length ? `${text}\n\n${app.settings.sidesFirst ? SIDES_NOTE.on : SIDES_NOTE.off}` : text, {
         onStep: () => { endText(); noteEl = null; },
         onText: (d) => {
           if (!textEl) {
@@ -241,10 +277,12 @@ export function createAssistant(app: App, openSettings: () => void) {
           row.className = `tool-call ${outcome.isError ? 'failed' : 'ok'}`;
           row.replaceChildren(svgIcon(outcome.isError ? ICONS.alert : ICONS.check, 14), h('span', { class: 'tool-text' }, outcome.summary));
           if (outcome.image) {
-            const img = h('img', { src: outcome.image, alt: outcome.summary, class: 'thumb' });
-            const btn = h('button', { class: 'thumb-btn', type: 'button', 'aria-label': 'Enlarge image', onclick: () => showImage(outcome.image!) }, img);
+            const img = h('img', { src: outcome.image, alt: outcome.summary, class: 'thumb', onload: scroll });
+            if (outcome.large) turn.querySelectorAll('.thumb-btn.large').forEach((b) => b.classList.remove('large'));
+            const btn = h('button', { class: `thumb-btn${outcome.large ? ' large' : ''}`, type: 'button', 'aria-label': 'Enlarge image', onclick: () => showImage(outcome.image!) }, img);
             row.after(btn);
           }
+          if (outcome.answers) answers = outcome.answers;
           scroll();
         },
       }, running.signal, images);
@@ -268,6 +306,17 @@ export function createAssistant(app: App, openSettings: () => void) {
           },
         }, svgIcon(ICONS.undo, 14), 'Undo these changes');
         turn.append(undo);
+      }
+      if (answers) {
+        turn.append(h('div', { class: 'answers' }, answers.map((a, i) => h('button', {
+          class: `btn small${i ? '' : ' primary'}`, type: 'button',
+          onclick: () => {
+            if ('send' in a) { void send(a.send); return; }
+            input.placeholder = a.hint;
+            autosize();
+            input.focus();
+          },
+        }, a.label))));
       }
       scroll();
     }
@@ -297,10 +346,14 @@ export function createAssistant(app: App, openSettings: () => void) {
           class: 'attachment-remove', type: 'button', 'aria-label': `Remove ${img.name}`, title: 'Remove',
           onclick: () => { URL.revokeObjectURL(img.url); attached.splice(i, 1); renderAttached(); input.focus(); },
         }, svgIcon(ICONS.close, 12)))),
-      ...(preparing ? [h('div', { class: 'attachment loading' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }))] : []));
+      ...(preparing ? [h('div', { class: 'attachment loading' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }))] : []),
+      ...(attached.length ? [h('label', { class: 'sides-first', title: 'The assistant draws the sides your picture does not show and waits for you to check them. Untick it to build straight away.' },
+        h('input', { type: 'checkbox', checked: app.settings.sidesFirst, onchange: (e: Event) => { app.saveSettings({ ...app.settings, sidesFirst: (e.target as HTMLInputElement).checked }); } }),
+        'Check the missing sides before building')] : []));
     input.placeholder = attached.length
       ? 'Say what to make: all of it, or a part (like just the bracket), and any sizes you know'
       : 'Describe what to build or change';
+    autosize();
   }
 
   async function addFiles(files: Iterable<File>) {
@@ -353,7 +406,7 @@ export function createAssistant(app: App, openSettings: () => void) {
     void addFiles(e.dataTransfer!.files);
   });
 
-  sendBtn.addEventListener('click', () => (running ? running.abort() : send()));
+  sendBtn.addEventListener('click', () => (running ? running.abort() : void send()));
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {

@@ -94,7 +94,12 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const jointsOnly = input.joints !== undefined && !input.parts?.length;
   if (!store.doc.models?.[name] && !input.parts?.length) return fail('Could not build', `There is no model "${name}" yet${models.length ? ` (there is ${models.join(', ')})` : ''}: give its parts.`);
   const was = !!store.doc.models?.[name];
-  const rep = store.apply(`${was ? 'Change' : 'Build'} ${name}`, (d: Doc) => buildProgram(d, engine, name, { vars: input.vars, parts: asParts(input.parts), joints: input.joints, remove: input.remove }));
+  // outlines of the sides drawn for it, kept with the design once a part uses them
+  const text = JSON.stringify(input.parts ?? []), drawn = Object.entries(ctx.sides?.now?.outlines ?? {}).filter(([k]) => text.includes(`"@${k}"`) || text.includes(`"trace":"${k}"`));
+  const rep = store.apply(`${was ? 'Change' : 'Build'} ${name}`, (d: Doc) => {
+    if (drawn.length) d.outlines = { ...(d.outlines ?? {}), ...Object.fromEntries(drawn) };
+    return buildProgram(d, engine, name, { vars: input.vars, parts: asParts(input.parts), joints: input.joints, remove: input.remove });
+  });
   const doc = store.doc;
   const ids = rep.made.flatMap((m) => m.ids).filter((id) => doc.nodes[id]);
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];

@@ -43,10 +43,21 @@ export class DesignAssistant implements AssistantBackend {
 
   /** Pictures of this conversation, attached or made from one, by number, for the image tools. */
   private pictures: PictureRef[] = [];
+  /** The sides drawn of an object for the user to check. */
+  private sides: NonNullable<ToolContext['sides']> = { now: null };
 
   reset() {
     this.messages = [];
     this.pictures = [];
+    this.sides.now = null;
+  }
+
+  /** The design tools, with this conversation's pictures and drawn sides. */
+  private toolCtx(): ToolContext {
+    return {
+      ...this.ctx, sides: this.sides, pictures: () => this.pictures,
+      addPicture: (p, instead) => { if (!instead) return this.pictures.push(p); this.pictures[instead - 1] = p; return instead; },
+    };
   }
 
   /** The API takes many pictures a message; a few keeps each request quick. */
@@ -111,13 +122,16 @@ export class DesignAssistant implements AssistantBackend {
     const client = this.getClient();
     const shared = this.shared();
     const { store, engine } = this.ctx;
+    // whatever the user writes answers the sheet of drawn sides
+    const answered = !!this.sides.now?.waiting;
+    if (this.sides.now) this.sides.now.waiting = false;
     const note = imageNote(images, this.pictures.length + 1);
     this.pictures.push(...images.map(pictureRef));
     // each picture once more with rulers in its pixels, so its corners can be marked in the first round
     const ruled: { n: number; data: string }[] = [];
     for (let i = 0; i < Math.min(4, images.length); i++) {
       const n = this.pictures.length - images.length + 1 + i;
-      const url = await firstLook({ ...this.ctx, pictures: () => this.pictures }, n);
+      const url = await firstLook(this.toolCtx(), n);
       if (url) ruled.push({ n, data: url.slice(url.indexOf(',') + 1) });
     }
     this.messages.push({
@@ -137,7 +151,7 @@ export class DesignAssistant implements AssistantBackend {
 
     store.beginBatch('Assistant changes');
     // a reply built from a picture is compared with it before it ends
-    const check = new PictureCheck(store.doc, images.length > 0);
+    const check = new PictureCheck(store.doc, images.length > 0 || answered);
     const hasBodies = () => store.doc.order.some((id) => store.doc.nodes[id]?.visible);
     try {
       let retries = 0;
@@ -218,7 +232,7 @@ export class DesignAssistant implements AssistantBackend {
             results.push({ type: 'tool_result', tool_use_id: t.id, content: 'Not run: the user pressed Stop.', is_error: true });
             continue;
           }
-          const outcome = await executeTool({ ...this.ctx, pictures: () => this.pictures, addPicture: (p) => this.pictures.push(p) }, t.name, t.input, signal);
+          const outcome = await executeTool(this.toolCtx(), t.name, t.input, signal);
           events.onToolDone(t.id, t.name, outcome);
           check.ran(t.name, t.input, outcome, store.doc);
           results.push({ type: 'tool_result', tool_use_id: t.id, content: outcome.content, ...(outcome.isError ? { is_error: true } : {}) });

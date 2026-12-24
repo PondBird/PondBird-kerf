@@ -16,7 +16,7 @@ import { madePicture, plainPixels, type PictureRef } from './picture';
 import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
 import { cropRound, drawPanels, type Path, type Rect, type Tag } from './sheet';
 import { cleanFitted, fitShapes, type ShapeFit } from './shapefit';
-import { canDraw, meshesOf, ok, pickPicture, r, subjectNotes, withImage, type ToolContext, type ToolOutcome } from './toolkit';
+import { canDraw, defaultPicture, meshesOf, ok, pickPicture, r, subjectNotes, withImage, type ToolContext, type ToolOutcome } from './toolkit';
 import { cropPixels, findSubject, morph, regions, sideProfile, traceOutline, type Mask, type Pixels } from './vision';
 
 const Num = z.union([z.number(), z.string()]);
@@ -113,6 +113,11 @@ export async function subjectOf(pic: PictureRef, input: Look, side = 512): Promi
   if (!cache) foundCache.set(pic, (cache = new Map()));
   const known = cache.get(key);
   if (known) return known;
+  if (pic.subject && !input.region) {
+    const out = knownSubject(pic, pic.subject, side);
+    cache.set(key, out);
+    return out;
+  }
   const raw = await plainPixels(pic, side);
   if (look.ring && !input.region && !input.background) {
     const k = raw.width / pic.width, mask = fillRing(look.ring.map(([x, y]) => [x * k, y * k] as Vec2), raw.width, raw.height);
@@ -137,6 +142,18 @@ export async function subjectOf(pic: PictureRef, input: Look, side = 512): Promi
   };
   cache.set(key, out);
   return out;
+}
+
+/** The subject of a picture made here, where which pixels it covers is known. */
+function knownSubject(pic: PictureRef, m: Mask, side: number): Found {
+  const k = Math.min(1, side / Math.max(m.width, m.height)), w = Math.max(1, Math.round(m.width * k)), h = Math.max(1, Math.round(m.height * k)), data = new Uint8Array(w * h);
+  let [x0, y0, x1, y1] = [w, h, 0, 0];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (!m.data[Math.min(m.height - 1, Math.floor((y + 0.5) / k)) * m.width + Math.min(m.width - 1, Math.floor((x + 0.5) / k))]) continue;
+    data[y * w + x] = 1; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1);
+  }
+  const f = pic.width / w;
+  return { mask: { data, width: w, height: h }, box: [x0 * f, y0 * f, x1 * f, y1 * f], notes: [], clear: true };
 }
 
 /** The pixels inside an outline. */
@@ -204,7 +221,7 @@ function cameraOf(pic: PictureRef): PhotoCamera {
   return pic.camera;
 }
 
-interface Bodies { ids: string[]; meshes: DrawnMesh[]; names: string[] }
+export interface Bodies { ids: string[]; meshes: DrawnMesh[]; names: string[] }
 export function bodiesOf(ctx: ToolContext, only?: string[]): Bodies {
   const { store, engine } = ctx;
   const want = only ? new Set(only.map((id) => topLevelOf(store.doc, id))) : null;
@@ -240,10 +257,10 @@ export async function targetOf(pic: PictureRef, camera: PhotoCamera, side: numbe
 }
 
 const drawing = (ctx: ToolContext, input: { show?: boolean }) => input.show !== false && ctx.images !== false && canDraw();
-const numberFor = (ctx: ToolContext, image?: number) => image ?? (ctx.pictures?.().length ?? 1);
+const numberFor = (ctx: ToolContext, image?: number) => image ?? defaultPicture(ctx);
 
 /** The design's lines at a camera, as a wash over the picture. */
-function lineWash(v: ModelView, fade: number) {
+export function lineWash(v: ModelView, fade: number) {
   const lines = modelLines(v);
   const data = new Uint8Array(lines.length);
   for (let i = 0; i < lines.length; i++) data[i] = lines[i] ? 3 : 0;
@@ -882,10 +899,11 @@ function whereWords(x: number, y: number, box: Rect): string {
 }
 
 /** Compares the design with a picture through the picture's own camera. */
-export async function compareThrough(ctx: ToolContext, input: Record<string, any>): Promise<ToolOutcome> {
+export async function compareThrough(ctx: ToolContext, input: Record<string, any>, given?: Bodies): Promise<ToolOutcome> {
   const pic = pickPicture(ctx, input.image), cam = cameraOf(pic), n = numberFor(ctx, input.image);
-  const b = bodiesOf(ctx, input.focus_ids);
+  const b = given ?? bodiesOf(ctx, input.focus_ids);
   if (!b.ids.length) throw new Error('The design has no visible bodies to compare.');
+  const called = (k: number) => (b.ids[k] ? `${b.names[k]} (${b.ids[k]})` : b.names[k]);
   const { target: t, found } = await targetOf(pic, cam, 560, { region: input.region, background: input.background });
   const v = drawModel(b.meshes, cam, t.w, t.h);
   const score = scoreMeshes(b.meshes, t);
@@ -912,7 +930,7 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     overlap = either ? both / either : 0;
     spots.slice(0, 9).forEach((s, k) => {
       const i = s.kind === 'model' ? Math.floor(s.y) * t.w + Math.floor(s.x) : nearestPart(v, s.x, s.y);
-      const mm = r(s.thick * mmAt(i), 1), part = i >= 0 ? `${b.names[v.id[i]]} (${b.ids[v.id[i]]})` : 'the design', at = world(i, s.x, s.y);
+      const mm = r(s.thick * mmAt(i), 1), part = i >= 0 ? called(v.id[i]) : 'the design', at = world(i, s.x, s.y);
       differences.push(`${k + 1}. ${whereWords(s.x, s.y, box)}: ${s.kind === 'model' ? `${part} is outside the picture's outline by up to ${mm} mm` : `the picture has something up to ${mm} mm thick, next to ${part}, that the design lacks`}, near ${JSON.stringify(at)} (pixel [${Math.round(s.x * f)}, ${Math.round(s.y * f)}]).`);
       tags.push({ at: [s.x * f, s.y * f], label: String(k + 1), color: '#111111' });
     });
@@ -928,20 +946,20 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     if (!s) continue;
     const mm = mmAt(v.id.indexOf(s.part));
     const dirs = [Math.abs(s.dx) >= 1 ? `${r(Math.abs(s.dx) * mm, 1)} mm to the ${s.dx > 0 ? 'right' : 'left'}` : '', Math.abs(s.dy) >= 1 ? `${r(Math.abs(s.dy) * mm, 1)} mm ${s.dy > 0 ? 'lower' : 'higher'}` : ''].filter(Boolean).join(' and ');
-    inside.push(`${b.names[s.part]} (${b.ids[s.part]}): its edges are about ${dirs} in the picture.`);
+    inside.push(`${called(s.part)}: its edges are about ${dirs} in the picture.`);
   }
   const px = await pic.pixels(560);
   const cols = partColours(v, px, t.mask, b.ids.length);
-  cols.forEach((c, k) => {
+  if (!pic.drawn) cols.forEach((c, k) => {
     if (!c) return;
-    if (c.second) inside.push(`${b.names[k]} (${b.ids[k]}) covers two colours in the picture, ${c.color} and ${c.second.color} (${Math.round(100 * c.second.share)}%, round pixel [${Math.round((c.second.at % t.w) * f)}, ${Math.round(Math.floor(c.second.at / t.w) * f)}]): there may be another part or detail there.`);
+    if (c.second) inside.push(`${called(k)} covers two colours in the picture, ${c.color} and ${c.second.color} (${Math.round(100 * c.second.share)}%, round pixel [${Math.round((c.second.at % t.w) * f)}, ${Math.round(Math.floor(c.second.at / t.w) * f)}]): there may be another part or detail there.`);
     const own = colourNow(doc, b.ids[k]);
-    if (own) { const p = rgbOf(own), q = rgbOf(c.color), A = labOf(p[0], p[1], p[2]), B = labOf(q[0], q[1], q[2]); if (Math.hypot(0.6 * (A[0] - B[0]), A[1] - B[1], A[2] - B[2]) > 26) inside.push(`${b.names[k]} (${b.ids[k]}) is ${own}, and the picture shows ${c.color}: paint_from_image colours the parts.`); }
+    if (own) { const p = rgbOf(own), q = rgbOf(c.color), A = labOf(p[0], p[1], p[2]), B = labOf(q[0], q[1], q[2]); if (Math.hypot(0.6 * (A[0] - B[0]), A[1] - B[1], A[2] - B[2]) > 26) inside.push(`${called(k)} is ${own}, and the picture shows ${c.color}: paint_from_image colours the parts.`); }
   });
-  const hidden = b.ids.filter((_, k) => !v.id.includes(k)).map((id, k) => `${b.names[b.ids.indexOf(id)] ?? k} (${id})`);
+  const hidden = b.ids.flatMap((_, k) => (v.id.includes(k) ? [] : [called(k)]));
   const closer = pass ? [] : worstPlaces(v, t, wash.data, sub, f, pic);
   const data = {
-    picture: n, through: 'the picture\'s own camera', camera: cameraWords(cam),
+    picture: n, ...(pic.drawn ? { drawn: 'a side you drew, partly guessed: the user\'s own pictures count for more' } : {}), through: 'the picture\'s own camera', camera: cameraWords(cam),
     ...(t.mask ? { overlap_percent: r(100 * overlap, 1), matching_within_a_pixel_percent: r(100 * close, 1) } : {}), pass, differences,
     ...(closer.length ? { look_closer: closer.map((region) => ({ image: n, region, design: true })) } : {}),
     ...(inside.length ? { inside } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
@@ -1114,13 +1132,17 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     }
     return out;
   };
-  const targetsAt = async (side: number) => Promise.all(pics.map(async (p) => (await targetOf(p, p.camera!, side)).target));
+  // sides the assistant drew hold what the user's own pictures leave open, and never outweigh them
+  const real = pics.filter((p) => !p.drawn).length, judged = pics.flatMap((p, j) => (!real || !p.drawn ? [j] : []));
+  const weights = pics.map((p) => (p.drawn && real ? Math.min(0.4, (0.5 * real) / (pics.length - real)) : 1)), weighed = weights.reduce((a, b) => a + b, 0);
+  const targetsAt = async (side: number) => Promise.all(pics.map(async (p, j) => ({ ...(await targetOf(p, p.camera!, side)).target, weight: weights[j] })));
   const rough = await targetsAt(170), fine = await targetsAt(300);
   if (rough.every((t) => !t.mask)) throw new Error('The subject does not stand out from the background in these pictures, so sizes cannot be tuned to them. Give match_camera subject, your outline round it.');
   const before = meshesFor(knobs.map((k) => k.start));
   if (!before) throw new Error('The model does not build with its sizes as they are');
   const was = fine.map((t) => scoreMeshes(before, t));
-  const mean = (l: Score[], k: keyof Score) => l.reduce((s, q) => s + q[k], 0) / l.length;
+  const mean = (l: Score[], k: keyof Score) => judged.reduce((s, j) => s + l[j][k], 0) / judged.length;
+  const total = (l: Score[]) => l.reduce((s, q, j) => s + weights[j] * q.total, 0) / weighed;
   if (mean(was, 'overlap') < LINED_UP && rough.some((t) => t.mask)) throw new Error(`The design covers only ${r(100 * mean(was, 'overlap'), 0)}% of the subject from the camera as matched, so tuning would bend it out of shape. Match the camera again (points are surest), or build the missing main parts, then tune.`);
   // the better it matches already, the less any one size is likely to be off: a good model is not bent to small errors in the picture
   if (anything && fine.some((t) => t.mask)) {
@@ -1148,7 +1170,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   }
   const free = input.camera !== false;
   // a square-on view may only slide; a photo may also turn a little (its scale is tied to the sizes)
-  const camKeys = pics.map((p) => (!free ? [] : p.camera!.k === 0 && [0, 1, 2].some((i) => Math.abs(p.camera!.toward[i]) > 0.999) ? [3, 4] : [0, 1, 2, 3, 4]));
+  const camKeys = pics.map((p) => (!free || p.drawn ? [] : p.camera!.k === 0 && [0, 1, 2].some((i) => Math.abs(p.camera!.toward[i]) > 0.999) ? [3, 4] : [0, 1, 2, 3, 4]));
   const x0 = knobs.map((k) => k.start), step = knobs.map((k) => k.step);
   const camStep = [1.5, 1.5, 0.6, 0.005, 0.005];
   // what turning (per degree, squared) or sliding the camera must be worth, against sizes that could explain the same
@@ -1163,12 +1185,12 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     if (!m) return 5;
     const cams = camsAt(x);
     let s = 0;
-    targets.forEach((t, j) => { s += scoreMeshes(m, t, cams[j].cam).total + cams[j].pull; });
+    targets.forEach((t, j) => { s += t.weight * (scoreMeshes(m, t, cams[j].cam).total + cams[j].pull); });
     // a slight pull to where they were, for what the pictures do not show
-    knobs.forEach((k, i) => { s += SIZE_PULL * targets.length * ((x[i] - k.start) / (k.hi - k.start || 1)) ** 2; });
-    return s / targets.length;
+    knobs.forEach((k, i) => { s += SIZE_PULL * weighed * ((x[i] - k.start) / (k.hi - k.start || 1)) ** 2; });
+    return s / weighed;
   };
-  const pull = [...knobs.map((k) => (SIZE_PULL * pics.length) / Math.max(1e-6, k.hi - k.start) ** 2), ...camKeys.flatMap((keys) => keys.map((k) => camPull[k]))];
+  const pull = [...knobs.map((k) => (SIZE_PULL * weighed) / Math.max(1e-6, k.hi - k.start) ** 2), ...camKeys.flatMap((keys) => keys.map((k) => camPull[k]))];
   const effort = Math.min(1, 0.35 + knobs.length / 12);
   const costFine = makeCost(fine), costRough = makeCost(rough);
   // every size and camera together first, then one at a time to finish
@@ -1193,7 +1215,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   });
   const after = meshesFor(x)!, cams = camsAt(x);
   const now = fine.map((t, j) => scoreMeshes(after, t, cams[j].cam));
-  const better = mean(now, 'total') < mean(was, 'total') - 0.0005;
+  const better = total(now) < total(was) - 0.0005;
   const changed: Record<string, { from: number; to: number }> = {};
   let report: ModelReport | null = null;
   if (better) {
@@ -1207,7 +1229,7 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
   }
   const limits = knobs.filter((k, i) => better && (x[i] <= k.lo + 0.02 * (k.hi - k.lo) || x[i] >= k.hi - 0.02 * (k.hi - k.lo))).map((k) => k.name);
   const data = {
-    model: name, pictures: nums,
+    model: name, pictures: judged.map((j) => nums[j]), ...(judged.length < pics.length ? { held_to_your_drawn_sides: nums.filter((_, j) => !judged.includes(j)) } : {}),
     overlap_percent: { before: r(100 * mean(was, 'overlap'), 1), after: r(100 * mean(better ? now : was, 'overlap'), 1) },
     lines_match_percent: { before: r(100 * (1 - mean(was, 'lines')), 0), after: r(100 * (1 - mean(better ? now : was, 'lines')), 0) },
     changed: Object.keys(changed).length ? changed : 'nothing: the sizes already matched as well as they can',
@@ -1216,10 +1238,10 @@ async function refineToImage(ctx: ToolContext, input: Record<string, any>, signa
     ...(limits.length ? { at_their_limit: limits, note: 'Those went as far as keep_within allows: the shape itself is probably wrong there, so look closer.' } : {}),
     ...(report?.errors.length ? { errors: report.errors } : {}), tries: all.evals + one.evals + two.evals,
   };
-  const summary = better && Object.keys(changed).length ? `Tuned ${Object.keys(changed).length} size${Object.keys(changed).length === 1 ? '' : 's'} to ${pics.length === 1 ? pics[0].name : `${pics.length} pictures`}: ${r(100 * mean(now, 'overlap'), 0)}% overlap` : 'The sizes already match as well as they can';
+  const summary = better && Object.keys(changed).length ? `Tuned ${Object.keys(changed).length} size${Object.keys(changed).length === 1 ? '' : 's'} to ${judged.length === 1 ? pics[judged[0]].name : `${judged.length} pictures`}: ${r(100 * mean(now, 'overlap'), 0)}% overlap` : 'The sizes already match as well as they can';
   if (!drawing(ctx, input) || !Object.keys(changed).length) return ok(summary, data);
-  const shown = await compareThrough(ctx, { image: nums[0], show: true });
-  return shown.image ? withImage(summary, { ...data, compared: undefined }, shown.image, `The design after tuning, against picture ${nums[0]}: the picture, the design from the same camera, and the differences (red missing, blue too much).`) : ok(summary, data);
+  const shown = await compareThrough(ctx, { image: nums[judged[0]], show: true });
+  return shown.image ? withImage(summary, { ...data, compared: undefined }, shown.image, `The design after tuning, against picture ${nums[judged[0]]}: the picture, the design from the same camera, and the differences (red missing, blue too much).`) : ok(summary, data);
 }
 
 // ---------------------------------------------------------------- the commands
