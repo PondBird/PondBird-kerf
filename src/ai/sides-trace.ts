@@ -186,6 +186,39 @@ export function traceFace(all: SideShapes, side: Side, shape: SideShape, F: Face
   return ring.length < 3 ? null : [ring];
 }
 
+/** A few dozen pixels read as the plain shape they are most like: a slot with round ends, an ellipse or a rectangle, at any slant; null when they are none of these. */
+export function plainShape(pixels: number[], w: number): Vec2[] | null {
+  const n = pixels.length, at = pixels.map((i): Vec2 => [(i % w) + 0.5, Math.floor(i / w) + 0.5]), c = [0, 1].map((k) => at.reduce((s, p) => s + p[k], 0) / n) as Vec2;
+  let xx = 0, xy = 0, yy = 0;
+  for (const [x, y] of at) { xx += (x - c[0]) ** 2; xy += (x - c[0]) * (y - c[1]); yy += (y - c[1]) ** 2; }
+  const on = new Set(pixels), first = 0.5 * Math.atan2(2 * xy, xx - yy);
+  let best: { v: number; ring: Vec2[] } = { v: 0, ring: [] };
+  const spread = (t: number) => { const u: Vec2 = [Math.cos(t), Math.sin(t)], sort = (d: Vec2) => at.map((p) => (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1]).sort((a, b) => a - b), A = sort(u), B = sort([-u[1], u[0]]); return { u, a: (A[n - 1] - A[0]) / 2 + 0.5, b: (B[n - 1] - B[0]) / 2 + 0.5, ma: (A[n - 1] + A[0]) / 2, mb: (B[n - 1] + B[0]) / 2 }; };
+  for (const turn of [0, -0.09, 0.09, -0.18, 0.18]) {
+    const { u, a, b, ma, mb } = spread(first + turn), v: Vec2 = [-u[1], u[0]], m: Vec2 = [c[0] + ma * u[0] + mb * v[0], c[1] + ma * u[1] + mb * v[1]];
+    for (const fa of [1, 0.94]) for (const fb of [1, 0.88, 0.76]) {
+      const A = a * fa, B = b * fb, r = Math.min(A, B), e = Math.max(0, A - r), f = Math.max(0, B - r);
+      const shapes: Array<[(x: number, y: number) => boolean, () => Vec2[]]> = [
+        [(x, y) => Math.hypot(Math.max(0, Math.abs(x) - e), Math.max(0, Math.abs(y) - f)) <= r, () => Array.from({ length: 16 }, (_, k): Vec2 => { const t = ((k + 0.5) / 16) * 2 * Math.PI; return [Math.sign(Math.cos(t)) * e + r * Math.cos(t), Math.sign(Math.sin(t)) * f + r * Math.sin(t)]; })],
+        [(x, y) => (x / A) ** 2 + (y / B) ** 2 <= 1, () => Array.from({ length: 20 }, (_, k): Vec2 => [A * Math.cos((k / 10) * Math.PI), B * Math.sin((k / 10) * Math.PI)])],
+        [(x, y) => Math.abs(x) <= A && Math.abs(y) <= B, () => [[-A, -B], [A, -B], [A, B], [-A, B]]],
+      ];
+      for (const [inside, ring] of shapes) {
+        let both = 0, all = 0;
+        const R = Math.ceil(Math.hypot(A, B)) + 1;
+        for (let y = Math.floor(m[1]) - R; y <= m[1] + R; y++) for (let x = Math.floor(m[0]) - R; x <= m[0] + R; x++) {
+          const dx = x + 0.5 - m[0], dy = y + 0.5 - m[1], i = inside(dx * u[0] + dy * u[1], dx * v[0] + dy * v[1]), o = x >= 0 && x < w && y >= 0 && on.has(y * w + x);
+          if (i && o) both++;
+          if (i || o) all++;
+        }
+        const share = both / Math.max(1, all);
+        if (share > best.v + 0.01) best = { v: share, ring: ring().map(([x, y]) => [m[0] + x * u[0] + y * v[0], m[1] + x * u[1] + y * v[1]]) };
+      }
+    }
+  }
+  return best.v > 0.84 ? best.ring : null;
+}
+
 /** An opening the picture shows in a part's face. */
 export interface Opening { part: string; ring: Vec2[]; area: number }
 
@@ -211,7 +244,7 @@ export function openingsIn(side: Side, F: Faces, least: number): Opening[] {
       if (reg.pixels.some((i) => !core[i])) continue;
       const m: Mask = { data: new Uint8Array(c.w * c.h), width: c.w, height: c.h };
       for (const i of reg.pixels) m.data[i] = 1;
-      const line = cleanFitted(traceOutline(m), { closed: true, tol: 1.2 }).points.map(([x, y]): Vec2 => [x + c.x, y + c.y]);
+      const line = (plainShape(reg.pixels, c.w) ?? cleanFitted(traceOutline(m), { closed: true, tol: 1 }).points).map(([x, y]): Vec2 => [x + c.x, y + c.y]);
       const faces: number[][] = [];
       const ring = line.flatMap(([x, y]): Vec2[] => {
         // on the surface the drawing has there

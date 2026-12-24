@@ -93,13 +93,13 @@ function withRim(f: LineField, mask: Uint8Array, w: number, h: number): void {
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x;
     if (!mask[i] || (mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w])) continue;
-    const d = across((X, Y) => at(X, Y) === 1, x, y);
+    const d = wayAcross((X, Y) => at(X, Y) === 1, x, y);
     if (!d) continue;
     f.on[i] = 1; [f.gx[i], f.gy[i]] = d;
   }
 }
 
-export async function evidenceOf(pic: PictureRef, cam: PhotoCamera, rough: RoughSolid): Promise<Evidence> {
+export async function evidenceOf(pic: PictureRef, cam: PhotoCamera, rough: Pick<RoughSolid, 'meshes' | 'names'>): Promise<Evidence> {
   const { target: t, found } = await targetOf(pic, cam, 900);
   // lines inside the object are weaker than its edge against the background, which is added after
   const lines = lineField(t.lab, t.w, t.h, t.mask, 3.5);
@@ -109,7 +109,7 @@ export async function evidenceOf(pic: PictureRef, cam: PhotoCamera, rough: Rough
 }
 
 /** Whether a line of the picture runs through or beside a pixel, across the direction [nx, ny]. */
-function lineAt(e: Evidence, x: number, y: number, nx: number, ny: number, tol = e.tol): boolean {
+export function lineAt(e: Evidence, x: number, y: number, nx: number, ny: number, tol = e.tol): boolean {
   const R = Math.ceil(tol);
   for (let b = -R; b <= R; b++) for (let a = -R; a <= R; a++) {
     if (a * a + b * b > tol * tol) continue;
@@ -179,7 +179,7 @@ function tally(e: Evidence, side: Side, depth: (mid: Vec2) => number, line: Vec2
 }
 
 /** The way across the edge of a region at a pixel, from the pixels round it. */
-function across(inside: (x: number, y: number) => boolean, x: number, y: number): Vec2 | null {
+export function wayAcross(inside: (x: number, y: number) => boolean, x: number, y: number): Vec2 | null {
   let gx = 0, gy = 0;
   for (let b = -3; b <= 3; b++) for (let a = -3; a <= 3; a++) if (inside(x + a, y + b)) { gx += a; gy += b; }
   const l = Math.hypot(gx, gy);
@@ -194,7 +194,7 @@ export function edgeFit(e: Evidence, part: string): number {
   let n = 0, hit = 0;
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     if (!inside(x, y) || (inside(x - 1, y) && inside(x + 1, y) && inside(x, y - 1) && inside(x, y + 1))) continue;
-    const d = across(inside, x, y);
+    const d = wayAcross(inside, x, y);
     if (!d) continue;
     n++;
     if (lineAt(e, x + 0.5, y + 0.5, d[0], d[1])) hit++;

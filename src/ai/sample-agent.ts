@@ -314,9 +314,9 @@ export class SampleAssistant implements AssistantBackend {
         '[Kerf] You go on with the same message here: this is the next step of your work, not a new request.',
         own.length || drawn.length ? `Attached: ${[...own.map((_, i) => `${own.length === 1 ? 'the user\'s picture' : `the user's picture ${i + 1}`}`), ...drawn.map((d) => d.about)].map((t, i) => `(${i + 1}) ${t}`).join('; ')}.` : '',
         this.facts.length ? `Results of your steps:\n${this.facts.join('\n')}` : '',
-        differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}${last.before ? `\n${last.before}` : ''}` : '',
+        differs && last ? `The design does not match the picture yet: ${last.overlap}% overlap. Differences:\n${last.differences.join('\n')}${last.missing.length ? `\nDetails the picture shows and the design has nothing for:\n${last.missing.join('\n')}` : ''}${last.before ? `\n${last.before}` : ''}` : '',
         differs
-          ? 'Look at the picture and the design side by side. Fix wrong shapes first (rebuild a part another way if its outline differs, not only its size), then add what the picture shows and the design lacks (details, openings, edges, colours), tune sizes with refine_to_image, and end with a compare_with_image step. If what is left cannot be fixed (perspective, a hidden side), say so.'
+          ? 'Look at the picture and the design side by side. Close gaps between parts first, then fix wrong shapes (rebuild a part another way if its outline differs, not only its size), then add what the picture shows and the design lacks (details, openings, edges, colours), tune sizes with refine_to_image, and end with a compare_with_image step. If what is left cannot be fixed (perspective, a hidden side), say so.'
           : fix
             ? `${fix} Give one draw_sides step (after match_camera, if the camera was wrong), and end the reply; you then see the sheet again. Do not build, and do not ask the user anything yet.`
           : waiting

@@ -11,7 +11,9 @@ import type { GeometryEngine } from '../core/kernel';
 import { whatWorks } from '../core/powered';
 import { sayLink } from '../core/links';
 import { bodiesOf } from './picture-tools';
+import { gapsInBuild } from './built-gaps';
 import { openingsNotCut } from './sides-check';
+import { facingSide } from './sides-fit';
 import { fail, ok, r, worldBox, type ToolContext, type ToolOutcome } from './toolkit';
 import type { Doc, Joint, ModelProgram, PartSpec } from '../core/types';
 
@@ -121,6 +123,9 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
   const check = isMachine(doc, ids) && ids.length <= 400 ? checkBuild(doc, engine, ids, { skins }) : null;
   // the openings of the drawing it is built from
   const shut = ctx.sides?.now && ids.length ? openingsNotCut(ctx.sides.now.shapes, bodiesOf(ctx)) : [];
+  // parts that touch in the drawing and stand apart in the model, and parts in pieces
+  const now = ctx.sides?.now, facing = now ? (now.camera && facingSide(now.shapes, now.camera)) ?? (now.shapes.front ? 'front' : null) : null;
+  const gaps = now && facing && ids.length ? gapsInBuild(doc, engine, { shapes: now.shapes, side: facing }) : [];
   const box = (id: string) => { const b = boxes.get(id); return b ? { from: b.min.map((v) => r(v, 1)), to: b.max.map((v) => r(v, 1)) } : { error: 'no geometry' }; };
   const parts = rep.made.map((m) => ({
     ref: m.ref, ...(m.ids.length === 1 ? { id: m.ids[0], ...box(m.ids[0]) } : { ids: m.ids.length > 12 ? [...m.ids.slice(0, 11), `and ${m.ids.length - 11} more`] : m.ids, first: m.ids.length ? box(m.ids[0]) : null }),
@@ -135,11 +140,12 @@ export async function buildModel(ctx: ToolContext, input: Record<string, any>): 
     ...(rep.joints.length ? { moves: saidJoints(doc, rep.joints), ...(rep.links.length ? { drives: rep.links.map((l) => `${sayLink(doc, l)} (${l.id})`) } : {}), try_it: 'Run test_motion to see that it really moves.' } : {}),
     ...(rep.notes.length ? { laid_out: rep.notes } : {}), ...(rep.errors.length ? { failed: rep.errors } : {}),
     ...(shut.length ? { openings_missing: shut.slice(0, 12), put_right: 'The drawing the user checked has these openings. Cut them with build_model before you say that it is done.' } : {}),
+    ...(gaps.length ? { gaps_to_close: gaps.slice(0, 12), join_them: 'These parts belong together: close every gap with build_model before you say that it is done.' } : {}),
     ...(check ? saidCheck(check) : {}), ...(warnings.length ? { warnings } : {}),
   };
   const moving = rep.joints.filter((j) => j.kind !== 'fixed').length;
   const what = was && jointsOnly && !changed ? `${name}: ${moving} moving joint${moving === 1 ? '' : 's'}` : was ? `Changed ${name}: ${changed} part${changed === 1 ? '' : 's'} rebuilt` : `Built ${name}: ${ids.length} bod${ids.length === 1 ? 'y' : 'ies'}`;
-  const wrong = (check ? check.clashes.length + check.problems.length : 0) + shut.length;
+  const wrong = (check ? check.clashes.length + check.problems.length : 0) + shut.length + gaps.length;
   return ok(`${what}${rep.errors.length ? `, ${rep.errors.length} failed` : ''}${wrong ? `, ${wrong} thing${wrong === 1 ? '' : 's'} to put right` : ''}`, data);
 }
 

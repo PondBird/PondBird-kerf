@@ -63,6 +63,8 @@ export interface DrawnSides {
   changed: string[];
   /** Main parts that do not fit the picture. */
   poor: string[];
+  /** Small parts that the picture does not clearly show where they are drawn. */
+  unsure: string[];
   /** How much of it overlaps the object in the picture, in percent; null when that could not be told. */
   overlap: number | null;
   /** What was still wrong with it, for the assistant. */

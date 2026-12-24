@@ -14,7 +14,11 @@ import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPla
 import { angleFromStrokes, strokesOf, type FoundAngle } from './angle';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
 import { madePicture, plainPixels, type PictureRef } from './picture';
+import { gapsInBuild } from './built-gaps';
 import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
+import { missingDetails } from './missing';
+import { evidenceOf } from './sides-check';
+import { facingSide } from './sides-fit';
 import { cropRound, drawPanels, type Path, type Rect, type Tag } from './sheet';
 import { cleanFitted, fitShapes, type ShapeFit } from './shapefit';
 import { canDraw, defaultPicture, meshesOf, ok, pickPicture, r, subjectNotes, withImage, type ToolContext, type ToolOutcome } from './toolkit';
@@ -1028,13 +1032,20 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     const own = colourNow(doc, b.ids[k]);
     if (own) { const p = rgbOf(own), q = rgbOf(c.color), A = labOf(p[0], p[1], p[2]), B = labOf(q[0], q[1], q[2]); if (Math.hypot(0.6 * (A[0] - B[0]), A[1] - B[1], A[2] - B[2]) > 26) inside.push(`${called(k)} is ${own}, and the picture shows ${c.color}: paint_from_image colours the parts.`); }
   });
+  // what the picture has inside the outline and the design has nothing for; and daylight between parts that belong together
+  const details = pic.drawn || (input.region as unknown) || t.mask === null || overlap < 0.6 ? [] : await detailsMissing(pic, cam, { ids: b.ids, names: b.names.map((_, k) => called(k)), meshes: b.meshes });
+  const side = given || pic.drawn || input.focus_ids || !ctx.sides?.now ? null : facingSide(ctx.sides.now.shapes, cam);
+  const gaps = given || pic.drawn || input.focus_ids ? [] : gapsInBuild(doc, ctx.engine, side ? { shapes: ctx.sides!.now!.shapes, side } : null).slice(0, 8);
+  if (gaps.length) pass = false;
+  for (const [k, d] of details.entries()) tags.push({ at: d.at, label: LETTERS[k], color: '#a30d6d' });
   const hidden = b.ids.flatMap((_, k) => (v.id.includes(k) ? [] : [called(k)]));
   const closer = pass ? [] : worstPlaces(v, t, wash.data, sub, f, pic);
   const data = {
     picture: n, ...(pic.drawn ? { drawn: 'a side you drew, partly guessed: the user\'s own pictures count for more' } : {}), through: 'the picture\'s own camera', camera: cameraWords(cam),
+    ...(gaps.length ? { gaps_to_close: gaps } : {}),
     ...(t.mask ? { overlap_percent: r(100 * overlap, 1), matching_within_a_pixel_percent: r(100 * close, 1) } : {}), pass, differences,
     ...(closer.length ? { look_closer: closer.map((region) => ({ image: n, region, design: true })) } : {}),
-    ...(inside.length ? { inside } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
+    ...(inside.length ? { inside } : {}), ...(details.length ? { details_missing: details.map((d, k) => `${LETTERS[k]}. ${d.text}`), about_the_details: 'The picture has lines there that nothing in the design explains: ribs, teeth, screws, seams, mounts, vents, steps. Look at each (look_at_picture with its region and "design": true) and add what is really there, as shapes of the right kind and size; leave out only shadow, dirt and shine.' } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
     lines_match_percent: r(100 * (1 - score.lines), 0), notes, design_size_mm: r(size, 1),
   };
   const summary = `Compared with ${pic.name}: ${t.mask ? `${r(100 * overlap, 0)}% overlap` : 'side by side'}`;
@@ -1049,7 +1060,19 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     { title: 'Design, same camera', url: ctx.capture({ camera: cam, crop, width: 760 }, input.focus_ids) },
     { title: 'Red: missing, blue: too much', px: big, wash, tags },
   ], crop, pic, 1540, 640);
-  return withImage(summary, data, url, 'Left: the picture. Middle: the design from the same camera. Right: the picture with the design\'s lines over it; red is in the picture only, blue in the design only, numbered as in differences. Look for missing details and wrong shapes inside the outline too.');
+  return withImage(summary, data, url, 'Left: the picture. Middle: the design from the same camera. Right: the picture with the design\'s lines over it; red is in the picture only, blue in the design only, numbered as in differences; the letters are details_missing. Look for missing details and wrong shapes inside the outline too.');
+}
+
+const LETTERS = 'ABCDEFGHIJ';
+
+/** The details of a picture that the design has nothing for, in words, with the place of each. */
+export async function detailsMissing(pic: PictureRef, cam: PhotoCamera, b: Bodies, most = 8): Promise<Array<{ text: string; at: Vec2; region: number[] }>> {
+  const e = await evidenceOf(pic, cam, b), f = pic.width / e.w;
+  return missingDetails(e, most).map((m) => {
+    const region = m.region.map((v, k) => Math.round(v * (k % 2 ? pic.height : pic.width))), i = Math.floor(m.at[1]) * e.w + Math.floor(m.at[0]);
+    const { from, dir } = sightLine(e.cam, m.at[0], m.at[1]), Z = e.view.id[i] >= 0 ? e.view.depth[i] : 0, k = (Z - dirDot([0, 1, 2].map((q) => from[q] - e.cam.centre[q]), e.cam.toward)) / dirDot(dir, e.cam.toward), mm = (1 - e.cam.k * Z) / e.cam.s;
+    return { at: [m.at[0] * f, m.at[1] * f] as Vec2, region, text: `on ${b.names[m.part]}: about ${r(m.size[0] * mm, 0)} × ${r(m.size[1] * mm, 0)} mm of detail round ${JSON.stringify([0, 1, 2].map((q) => r(from[q] + k * dir[q], 0)))}, region ${JSON.stringify(region)}` };
+  });
 }
 
 /** Up to two parts of the picture, in its pixels, where the design differs most from it for their size: places to look at closer. */

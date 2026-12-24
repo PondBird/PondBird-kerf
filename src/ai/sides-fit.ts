@@ -6,12 +6,16 @@
  * picture's own lines, and its openings onto the dark shapes that show there.
  */
 import type { Vec2, Vec3 } from '../core/types';
-import { drawModel, project, type DrawnMesh, type ModelView, type PhotoCamera } from './camera';
+import { drawModel, project, scaleCamera, type DrawnMesh, type ModelView, type PhotoCamera } from './camera';
 import { pause, scoreMeshes, scoreView, search, type Score, type Target } from './fit';
 import type { PictureRef } from './picture';
 import { targetOf } from './picture-tools';
-import { SIDES, roughSolid, sideAxes, type RoughSolid, type Side, type SideShape, type SideShapes } from './sides';
+import { SIDES, roughSolid, sideAxes, spanAlong, type RoughSolid, type Side, type SideShape, type SideShapes } from './sides';
+import { findDetail } from './sides-detail';
+import { fitSection } from './sides-section';
+import { snapRing, withoutSteps } from './sides-snap';
 import { edgeFit, evidenceOf, lineUp, type Evidence } from './sides-check';
+import { depthGap, drawnOut, gapOn, insideRing, jointsOf, nearestOn, outlineOn, shapeOf, shared, spoilt, strain, sunk, type Joint } from './sides-join';
 import { facesOf, openingsIn, traceFace, type Faces } from './sides-trace';
 
 type Axis = 0 | 1 | 2;
@@ -73,6 +77,8 @@ const LONG: Record<Axis, [string, string]> = { 0: ['longer', 'shorter'], 1: ['de
 
 /** What a part's own edge counts beside the whole: a small detail inside the outline has little else to go by. */
 const OWN = 0.07;
+/** What parts that come away from each other cost, for a gap as large as the whole object. */
+const JOINED = 1.4;
 /** How far a part's visible edge is from lines of the picture: 0 on them, 1 well off. */
 function ownEdge(v: ModelView, i: number, t: Target): number {
   const { w, h } = t;
@@ -88,9 +94,11 @@ function ownEdge(v: ModelView, i: number, t: Target): number {
 /**
  * Moves and sizes each part until the drawing covers the subject. Only what the
  * picture shows is fitted: a size along the line of sight hardly changes. A part
- * goes along with the larger one it is drawn against.
+ * goes along with the larger one it is drawn against, and does not come away
+ * from what it touches (`joints`, seen from `side`). Those in `carry` are not
+ * looked for: they only go along with the part they sit on.
  */
-export async function placeParts(all: SideShapes, rough: RoughSolid, t: Target, limits: { ms: number; stay?: Set<string>; signal?: AbortSignal }): Promise<Placed> {
+export async function placeParts(all: SideShapes, rough: RoughSolid, t: Target, limits: { ms: number; stay?: Set<string>; signal?: AbortSignal; side?: Side; joints?: Joint[]; carry?: Set<string> }): Promise<Placed> {
   if (!t.mask || !rough.meshes.length) return { shapes: all, said: [], areas: new Map() };
   const cam = t.camera, { w, h } = t, started = Date.now();
   const boxes = rough.meshes.map(meshBox), whole = Math.max(...AXES.map((k) => Math.max(...boxes.map((b) => b[1][k])) - Math.min(...boxes.map((b) => b[0][k]))));
@@ -121,13 +129,20 @@ export async function placeParts(all: SideShapes, rough: RoughSolid, t: Target, 
     for (const k of AXES) { const m = (boxes[j][0][k] + boxes[j][1][k]) / 2, own = (boxes[i][0][k] + boxes[i][1][k]) / 2; if (!pair[i][k]) q.c[k] = m + (own - m) * Math.exp(now[j].g[k]) + now[j].c[k] - own; }
     return q;
   };
+  // the joints of each part, and its outline wherever it is put
+  const flat = limits.side ? sideAxes(limits.side) : null, rings = rough.names.map((p) => (limits.side ? outlineOn(all, limits.side, p) : []));
+  const ringsAt = (i: number, q: Now): Vec2[][] => rings[i].map((ring) => ring.map((p) => [flat!.across, flat!.up].map((k, n) => { const m = (boxes[i][0][k] + boxes[i][1][k]) / 2; return m + (p[n] - m) * Math.exp(q.g[k]) + q.c[k]; }) as Vec2));
+  const mine = rough.names.map((p) => (limits.joints ?? []).flatMap((j) => { const a = rough.names.indexOf(j.part), b = rough.names.indexOf(j.to); return (j.part === p || j.to === p) && a >= 0 && b >= 0 ? [{ j, a, b }] : []; }));
+  const loose = (i: number, q: Now) => mine[i].reduce((s, { j, a, b }) => { const A = ringsAt(a, a === i ? q : now[a]), B = ringsAt(b, b === i ? q : now[b]); return s + Math.min(0.05, (strain(j, A, B) + 0.2 * Math.max(0, sunk(j, A, B) - 0.015 * whole)) / whole); }, 0);
   const free: Array<{ k: Axis; what: 'c' | 'g' }> = AXES.flatMap((k) => (k === depth ? [{ k, what: 'g' as const }] : [{ k, what: 'c' as const }, { k, what: 'g' as const }]));
   for (let round = 0; round < 4 && left() > 0; round++) {
     let gain = 0;
-    const step = [0.03, 0.02, 0.012, 0.007][round];
+    // at first the parts find their places; then those that belong together close up
+    const step = [0.03, 0.02, 0.012, 0.007][round], bond = [0, 0.4, JOINED, JOINED][round];
     for (const i of order) {
       if (left() <= 0 || limits.signal?.aborted) break;
       if (limits.stay?.has(rough.names[i])) continue;
+      if (limits.carry?.has(rough.names[i])) { now[i] = carried(i); views[i] = drawModel([at(i, now[i])], cam, w, h); continue; }
       const rest = over(views.flatMap((v, j) => (j === i ? [] : [{ v, id: j }])), w, h);
       const own = free.filter((f) => !(f.what === 'c' && pair[i][f.k])), along = carried(i);
       let was = now[i];
@@ -138,7 +153,7 @@ export async function placeParts(all: SideShapes, rough: RoughSolid, t: Target, 
       const value = (x: number[]) => {
         const q = read(x), v = drawModel([at(i, q)], cam, w, h), all: ModelView = { width: w, height: h, id: rest.id.slice() as ModelView['id'], depth: rest.depth.slice(), normal: rest.normal.slice() };
         put(all, v, i);
-        return scoreView(all, t).total + OWN * ownEdge(all, i, t) + held(q);
+        return scoreView(all, t).total + OWN * ownEdge(all, i, t) + held(q) + bond * loose(i, q);
       };
       const zero = own.map(() => 0), first = value(zero);
       if (AXES.some((k) => Math.abs(along.c[k] - was.c[k]) > 0.01 * whole)) { const before = was; was = { c: along.c, g: [...before.g] as Vec3 }; if (value(zero) > first) was = before; }
@@ -274,6 +289,8 @@ export interface Laid {
   traced: string[];
   /** Openings drawn by the assistant that were put where the picture shows them, by part. */
   openings: string[];
+  /** Small parts that the picture does not clearly show where they are drawn, what they sit on, and where to look (0 to 1 of the picture). */
+  unsure: Array<{ part: string; on: string; region: [number, number, number, number] }>;
   /** Openings the picture shows that are not drawn. */
   more: Array<{ part: string; rings: Vec2[][] }>;
   fits: PartFit[];
@@ -294,10 +311,24 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
   const traced: string[] = [], openings: string[] = [], more: Laid['more'] = [];
   const first = await evidenceOf(pic, cam, rough), { target: large } = await targetOf(pic, cam, 900);
   const look = (r: RoughSolid): Evidence => ({ ...first, names: r.names, view: drawModel(r.meshes, cam, first.w, first.h) });
+  // what touches in the drawing touches in the object
+  const size = first.size / (cam.s * (first.w / cam.width)), joints = jointsOf(drawn, side, size), least = 0.0025 * size;
+  const rings = (a: SideShapes, part: string) => outlineOn(a, side, part);
+  const strained = (a: SideShapes) => joints.map((j) => ({ j, by: strain(j, rings(a, j.part), rings(a, j.to)) })).filter((q) => q.by > least).sort((p, q) => q.by - p.by);
+  const apartness = (a: SideShapes) => strained(a).reduce((sum, q) => sum + Math.min(0.05, q.by / size), 0);
+  // small parts on the face of another one are looked for by themselves
+  const inner = (part: string) => {
+    const { id } = first.view, i = first.names.indexOf(part);
+    let n = 0, round = 0, open = 0;
+    for (let q = first.w; q < id.length - first.w; q++) if (id[q] === i) { n++; for (const p of [q - 1, q + 1, q - first.w, q + first.w]) if (id[p] !== i) { round++; if (id[p] < 0) open++; } }
+    return n > 0 && n < 0.6 * MAIN * large.area && open < 0.15 * round;
+  };
+  const details = joints.filter((j) => j.on !== null && inner(j.part)), carry = new Set(details.map((j) => j.part));
+  const unsure: Laid['unsure'] = [];
   const slack = 0.014 * first.size, tight = (0.011 * first.size) / (cam.s * (first.w / cam.width));
   /** Places the parts, and takes back what made one fit worse. */
   const place = async (from: SideShapes, limits: { ms: number; stay?: Set<string>; signal?: AbortSignal }): Promise<Placed> => {
-    const got = await placeParts(from, roughSolid(from), small, limits);
+    const got = await placeParts(from, roughSolid(from), small, { ...limits, side, joints, carry });
     all = got.shapes; rough = roughSolid(all);
     // a part that lay on the picture's lines better where it was drawn goes back there, the smallest first
     for (const part of [...got.areas.keys()].sort((a, b) => got.areas.get(a)! - got.areas.get(b)!)) {
@@ -306,8 +337,8 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
       const back = partOf(all, from, part), solid = renewed(rough, back, part);
       await pause();
       // a small one inside the outline has only its own edges to go by: over a dark slot it makes the colours look evener, and is still wrong there
-      const need = got.areas.get(part)! < 2 * MAIN ? 0.08 : -0.01, now = scoreMeshes(rough.meshes, fine), then = scoreMeshes(solid.meshes, fine), rest = (s: Score) => s.total - 0.2 * s.colours;
-      if (edgeFit(look(rough), part) > edgeFit(look(solid), part) + need || rest(then) > rest(now) + 0.004) continue;
+      const need = got.areas.get(part)! < 2 * MAIN ? 0.08 : -0.01, now = scoreMeshes(rough.meshes, fine), then = scoreMeshes(solid.meshes, fine), rest = (s: Score) => s.total - 0.2 * s.colours, bond = JOINED * (apartness(back) - apartness(all));
+      if (edgeFit(look(rough), part) > edgeFit(look(solid), part) + need || rest(then) + bond > rest(now) + 0.004) continue;
       all = back; rough = solid;
       got.said = got.said.filter((s) => s.part !== part);
     }
@@ -331,14 +362,22 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
         // (its shape as it was drawn, whatever an earlier pass made of it)
         const as = drawn[side]!.find((q) => q.part === shape.part && q.rings.length);
         const base = as?.rings[0] ?? shape.rings[0];
-        for (const F of both) {
-          const seen = traceFace(all, side, shape, F, 0.0032 * first.size + 0.4, first.size);
-          if (!seen) continue;
-          const ring = cleaner(base, seen[0], tight), next = withOutline(all, side, shape, [ring, ...holesMoved(shape, ring)]), solid = renewed(rough, next, shape.part);
-          const now = edgeFit(look(solid), shape.part), b = scoreMeshes(solid.meshes, fine), worth = now - 4 * b.total;
+        // the outline as it was drawn, slid onto the picture's lines; and the one the picture has there, with the steps of tracing taken out
+        const e = look(rough), slid = [0.016, 0.035].map((r) => snapRing(all, side, shape, shape.rings[0], e, r * first.size)).filter((r): r is Vec2[] => !!r);
+        const taken = both.flatMap((F) => { const seen = traceFace(all, side, shape, F, 0.0032 * first.size + 0.4, first.size); return seen ? [cleaner(base, withoutSteps(seen[0], 0.02 * size), tight)] : []; });
+        for (const [from, list] of [['drawn', slid], ['traced', taken]] as const) for (let ring of list) {
+          // its end may lie on a line a little short of its neighbour: the face there is part of it all the same
+          for (const j of joints) {
+            if (j.on !== null || (j.part !== shape.part && j.to !== shape.part)) continue;
+            const to = rings(all, j.part === shape.part ? j.to : j.part), gap = strain(j, [ring], to);
+            if (gap > least && gap < 0.06 * size) ring = drawnOut(ring, to, size) ?? ring;
+          }
+          if (spoilt(ring, base, size)) continue;
+          const next = withOutline(all, side, shape, [ring, ...holesMoved(shape, ring)]), solid = renewed(rough, next, shape.part);
+          const now = edgeFit(look(solid), shape.part), b = scoreMeshes(solid.meshes, fine), worth = now - 4 * b.total - (from === 'traced' ? 0.03 + 0.003 * Math.max(0, ring.length - base.length) : 0);
           // closer to the picture's lines, and covering no less of the object: the middle face of an octagon is not the whole of it
           // (a small part shows too few pixels to be traced for a small gain)
-          if (now < was + ((got.areas.get(shape.part) ?? 0) < MAIN ? 0.12 : 0.04) || b.total > a.total + 0.008 || b.overlap < a.overlap - 0.0015) continue;
+          if (now < was + (from === 'drawn' ? 0.03 : (got.areas.get(shape.part) ?? 0) < MAIN ? 0.12 : 0.04) || b.total > a.total + 0.008 || b.overlap < a.overlap - 0.0015) continue;
           if (!best || worth > best.worth) best = { all: next, rough: solid, worth };
         }
         if (!best) continue;
@@ -353,7 +392,48 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
         for (const s of again.said) if (!parts.includes(s.part)) { parts.push(s.part); said.push(s.text); }
       }
     }
-    const F = facesOf(rough, side, large, slack / 2);
+    all = closeUp(all, { drawn, side, size, joints, least, stay: limits.stay, areas: got.areas, worth: (a, near) => { const solid = near.reduce((r, p) => renewed(r, a, p), rough), e = look(solid); return scoreMeshes(solid.meshes, fine).total + JOINED * apartness(a) - near.reduce((sum, p) => sum + 0.05 * edgeFit(e, p), 0); }, air: (p, q, j) => airBetween(p, q, side, spanAlong(all, sideAxes(side).through, j.part), large) });
+    rough = roughSolid(all);
+    // neighbours that meet have one edge between them, not two lines with a sliver of air or overlap: the one that Kerf changed takes the other's
+    for (const j of joints) {
+      if (j.on !== null) continue;
+      const changed = [j.part, j.to].filter((p) => traced.includes(p) && !limits.stay?.has(p));
+      for (const part of changed.slice(0, 1)) {
+        const shape = shapeOf(all, side, part), to = (all[side] ?? []).filter((q) => q.part === (part === j.part ? j.to : j.part) && q.rings.length).map((q) => q.rings[0]);
+        if (!shape || shape.mirrored || isRound(shape.rings[0]) || to.some(isRound)) continue;
+        const ring = shared(shape.rings[0], to, 0.007 * size);
+        if (ring.length > shape.rings[0].length || spoilt(ring, shape.rings[0], size) || !ring.some((p) => !shape.rings[0].some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6))) continue;
+        await pause();
+        const next = withOutline(all, side, shape, [ring, ...shape.rings.slice(1)]), solid = renewed(rough, next, part);
+        if (apartness(next) > apartness(all) + 1e-6 || scoreMeshes(solid.meshes, fine).total > scoreMeshes(rough.meshes, fine).total + 0.0015 || edgeFit(look(solid), part) < edgeFit(look(rough), part) - 0.03) continue;
+        all = next; rough = solid;
+      }
+    }
+    for (const part of rough.names) {
+      if (limits.stay?.has(part) || (got.areas.get(part) ?? 0) < MAIN) continue;
+      await pause();
+      const cut = fitSection(all, side, part, rough, look(rough), (r) => scoreMeshes(r.meshes, fine).total);
+      if (!cut) continue;
+      all = cut.shapes; rough = cut.rough;
+      said.push(cut.said); parts.push(part);
+    }
+    for (const j of details) {
+      if (limits.stay?.has(j.part)) continue;
+      await pause();
+      const got = findDetail(all, side, j, rough, look(rough), large.lab);
+      if (!got) continue;
+      if (!got.sure) unsure.push({ part: j.part, on: j.to, region: got.region });
+      const box = boxOf(outlineOn(all, side, j.part)), { across, up } = sideAxes(side), m: [Move | null, Move | null, Move | null] = [null, null, null];
+      ([[across, box[0], box[2], got.by[0]], [up, box[1], box[3], got.by[1]]] as const).forEach(([k, lo, hi, d]) => { const c = (lo + hi) / 2 + d, half = (got.size * (hi - lo)) / 2; m[k] = { lo, hi, to: [c - half, c + half] }; });
+      if (Math.hypot(...got.by) < 1e-6 && got.size === 1) continue;
+      all = movePart(all, j.part, m);
+      rough = renewed(rough, all, j.part);
+      if (Math.hypot(...got.by) > 0.008 * size) { said.push(`${j.part}: moved ${r0(Math.hypot(...got.by))} mm to where the picture shows it on ${j.to}`); }
+      parts.push(j.part);
+    }
+    // looked for on whole faces: a hole drawn in the wrong place has no surface to find anything on
+    const whole = { ...all, [side]: all[side]!.map((q) => (q.rings.length > 1 ? { ...q, rings: q.rings.slice(0, 1) } : q)) };
+    const F = facesOf(all[side]!.some((q) => q.rings.length > 1) ? roughSolid(whole) : rough, side, large, slack / 2);
     const found = F ? openingsIn(side, F, 0.00035 * first.size ** 2) : [];
     for (const shape of found.length ? [...(all[side] ?? [])] : []) {
       if (shape.seam || shape.mirrored || !shape.rings.length) continue;
@@ -362,13 +442,9 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
       if (!seen.length) continue;
       const left = [...seen], mid = (p: Vec2[]): Vec2 => { const b = boxOf([p]); return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; };
       if (holes.length) {
-        // each drawn one goes to the nearest the picture shows
-        const put = holes.map((h) => {
-          const m = mid(h), b = boxOf([h]), near = left.map((o) => ({ o, d: Math.hypot(mid(o.ring)[0] - m[0], mid(o.ring)[1] - m[1]) })).sort((p, q) => p.d - q.d)[0];
-          if (!near || near.d > 2.5 * Math.max(b[2] - b[0], b[3] - b[1])) return h;
-          left.splice(left.indexOf(near.o), 1);
-          return near.o.ring;
-        });
+        // each drawn one goes to the nearest the picture shows, the surest pairs first
+        const put = [...holes], pairs = holes.flatMap((h, i) => { const m = mid(h), b = boxOf([h]); return seen.map((o) => ({ i, o, d: Math.hypot(mid(o.ring)[0] - m[0], mid(o.ring)[1] - m[1]) })).filter((p) => p.d <= 2.5 * Math.max(b[2] - b[0], b[3] - b[1])); }).sort((p, q) => p.d - q.d);
+        for (const { i, o } of pairs) if (put[i] === holes[i] && left.includes(o)) { left.splice(left.indexOf(o), 1); put[i] = o.ring; }
         if (put.some((p, i) => p !== holes[i])) {
           all = { ...all, [side]: all[side]!.map((q) => (q === shape ? { ...q, said: true, rings: [q.rings[0], ...put] } : q)) };
           openings.push(shape.part);
@@ -379,7 +455,107 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
     rough = roughSolid(all);
   }
   const F = facesOf(rough, side, large, slack / 2);
-  return { shapes: all, said, parts: [...new Set([...parts, ...traced])], traced, openings, more, fits: F ? partFits(rough, F, look(rough)) : [] };
+  return { shapes: all, said, parts: [...new Set([...parts, ...traced])], traced, openings, unsure, more, fits: F ? partFits(rough, F, look(rough)) : [] };
+}
+
+interface Closing {
+  /** As it was drawn. */
+  drawn: SideShapes;
+  side: Side;
+  size: number;
+  joints: Joint[];
+  least: number;
+  stay?: Set<string>;
+  areas: Map<string, number>;
+  /** How well the picture is met with the parts named made again: lower is better. */
+  worth: (all: SideShapes, parts: string[]) => number;
+  /** Whether the picture shows the background between two points where the two parts of a joint are nearest. */
+  air: (from: Vec2, to: Vec2, j: Joint) => boolean;
+}
+
+/**
+ * Brings parts that came away from each other together again: one is drawn out to
+ * meet the other, or the smaller one moved, whichever the picture bears out best.
+ * They stay apart only where the picture shows air between them and both hold on
+ * to something else.
+ */
+function closeUp(from: SideShapes, c: Closing): SideShapes {
+  const { side, size, joints, least } = c, { across, up, through } = sideAxes(side), done = new Set<Joint>();
+  let all = from;
+  const by = (a: SideShapes, j: Joint) => strain(j, outlineOn(a, side, j.part), outlineOn(a, side, j.to));
+  const shift = (a: SideShapes, part: string, d: Vec2): SideShapes => { const m: [Move | null, Move | null, Move | null] = [null, null, null]; m[across] = { lo: 0, hi: 1, to: [d[0], 1 + d[0]] }; m[up] = { lo: 0, hi: 1, to: [d[1], 1 + d[1]] }; return movePart(a, part, m); };
+  for (let k = 0; k < 2 * joints.length; k++) {
+    const next = joints.filter((j) => !done.has(j)).map((j) => ({ j, d: by(all, j) })).filter((q) => q.d > least).sort((p, q) => q.d - p.d)[0];
+    if (!next) break;
+    const { j } = next, tries: SideShapes[] = [];
+    done.add(j);
+    if (j.on !== null) {
+      // back onto what it sits on
+      let a = all;
+      for (let n = 0; n < 5 && by(a, j) > least; n++) {
+        const to = outlineOn(a, side, j.to);
+        let far = { d: 0, by: [0, 0] as Vec2 };
+        for (const p of outlineOn(a, side, j.part).flat()) { if (to.some((r) => insideRing(p, r))) continue; const q = to.map((r) => nearestOn(p, r)).reduce((m, v) => (v.d < m.d ? v : m)); if (q.d > far.d) far = { d: q.d, by: [q.at[0] - p[0], q.at[1] - p[1]] }; }
+        const f = Math.max(0, far.d - j.on) / Math.max(1e-9, far.d);
+        a = shift(a, j.part, [f * far.by[0], f * far.by[1]]);
+      }
+      tries.push(a);
+    } else {
+      const gap = gapOn(all, side, j.part, j.to), other = (p: string) => joints.some((q) => q !== j && (q.part === p || q.to === p) && by(all, q) <= least);
+      if (next.d > 0.012 * size && c.air(gap.from, gap.to, j) && other(j.part) && other(j.to)) continue;
+      const pair = [j.part, j.to].filter((p) => !c.stay?.has(p));
+      for (const part of pair.length ? pair : [j.part]) {
+        const shape = shapeOf(all, side, part), to = outlineOn(all, side, part === j.part ? j.to : j.part);
+        if (shape && !shape.mirrored) { const ring = drawnOut(shape.rings[0], to, size); if (ring && !spoilt(ring, shape.rings[0], size)) tries.push(withOutline(all, side, shape, [ring, ...shape.rings.slice(1)])); }
+      }
+      const d: Vec2 = [gap.to[0] - gap.from[0], gap.to[1] - gap.from[1]], small = (c.areas.get(j.part) ?? 0) < MAIN;
+      if (small && !c.stay?.has(j.part)) tries.push(shift(all, j.part, d));
+    }
+    const best = tries.filter((a) => by(a, j) < 0.6 * next.d).map((a) => ({ a, w: c.worth(a, [j.part, j.to]) })).sort((p, q) => p.w - q.w)[0];
+    if (best) all = best.a;
+  }
+  // a cap still reaches past the end of what it closes, and nothing pokes out of the end it was flush with
+  const ends = (a: SideShapes, part: string) => boxOf(outlineOn(a, side, part));
+  for (const j of joints) for (const e of [0, 1, 2, 3]) {
+    const sign = e < 2 ? -1 : 1, k = e % 2 ? up : across, was = [ends(c.drawn, j.part), ends(c.drawn, j.to)], now = [ends(all, j.part), ends(all, j.to)];
+    const by0 = sign * (was[0][e] - was[1][e]), by1 = sign * (now[0][e] - now[1][e]);
+    // level, or one a little past the other
+    if (Math.abs(by0) > 0.03 * size || Math.abs(by1 - by0) < least || (Math.abs(by0) > least && by0 * by1 > 0)) continue;
+    const tries = ([[j.part, now[0], sign * (by0 - by1)], [j.to, now[1], sign * (by1 - by0)]] as const).flatMap(([part, b, d]) => {
+      if (c.stay?.has(part)) return [];
+      const lo = b[e % 2], hi = b[e % 2 + 2], m: [Move | null, Move | null, Move | null] = [null, null, null];
+      if (Math.abs(d) > 0.3 * (hi - lo) || Math.abs(d) > 0.04 * size) return [];
+      m[k] = { lo, hi, to: sign < 0 ? [lo + d, hi] : [lo, hi + d] };
+      const next = movePart(all, part, m);
+      return joints.some((q) => (q.part === part || q.to === part) && by(next, q) > Math.max(least, by(all, q))) ? [] : [{ a: next, w: c.worth(next, [part]) }];
+    }).sort((p, q) => p.w - q.w);
+    if (tries.length && tries[0].w < c.worth(all, [j.part]) + 0.004) all = tries[0].a;
+  }
+  // and through the side: a part on the face of another that was made thinner goes in with it
+  for (const j of joints) {
+    const d = depthGap(c.drawn, all, side, j, size);
+    if (!d) continue;
+    const m: [Move | null, Move | null, Move | null] = [null, null, null];
+    m[through] = { lo: 0, hi: 1, to: [d, 1 + d] };
+    all = movePart(all, j.part, m);
+  }
+  return all;
+}
+
+/** Whether the picture shows the background between two points of a side. */
+function airBetween(p: Vec2, q: Vec2, side: Side, deep: { lo: number; hi: number } | null, t: Target): boolean {
+  if (!t.mask) return false;
+  const { across, up, through, axes } = sideAxes(side), d = deep ? (Math.sign(axes.toward[through]) > 0 ? deep.hi : deep.lo) : 0, cam = scaleCamera(t.camera, t.w, t.h);
+  let out = 0, n = 0;
+  for (let k = 1; k < 12; k++) {
+    const at: Vec3 = [0, 0, 0];
+    at[across] = p[0] + ((q[0] - p[0]) * k) / 12; at[up] = p[1] + ((q[1] - p[1]) * k) / 12; at[through] = d;
+    const [x, y] = project(cam, at).map(Math.floor);
+    if (x < 0 || y < 0 || x >= t.w || y >= t.h) continue;
+    n++;
+    if (!t.mask[y * t.w + x]) out++;
+  }
+  return n > 0 && out > 0.6 * n;
 }
 
 /** The drawn outline at the size and place of the traced one when they are the same shape but for the wobble of tracing; else the traced one. */
