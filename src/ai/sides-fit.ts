@@ -16,6 +16,7 @@ import { fitSection } from './sides-section';
 import { snapRing, withoutSteps } from './sides-snap';
 import { edgeFit, evidenceOf, lineUp, type Evidence } from './sides-check';
 import { depthGap, drawnOut, gapOn, insideRing, jointsOf, nearestOn, outlineOn, shapeOf, shared, spoilt, strain, sunk, type Joint } from './sides-join';
+import { fitThin, isThin } from './sides-thin';
 import { facesOf, openingsIn, traceFace, type Faces } from './sides-trace';
 
 type Axis = 0 | 1 | 2;
@@ -204,7 +205,9 @@ const boxOf = (rings: Vec2[][]): [number, number, number, number] => {
 /** A circle: it is moved and sized to the picture, but stays a circle. */
 const isRound = (ring: Vec2[]) => {
   if (ring.length < 16) return false;
-  const c = [0, 1].map((k) => ring.reduce((s, q) => s + q[k], 0) / ring.length), d = ring.map((q) => Math.hypot(q[0] - c[0], q[1] - c[1]));
+  // between its points too: those of a rounded rectangle are all in its corners, as far from the middle as each other
+  const on = ring.flatMap((p, i): Vec2[] => { const q = ring[(i + 1) % ring.length]; return [p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]]; }), xs = ring.map((q) => q[0]), ys = ring.map((q) => q[1]);
+  const c = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2], d = on.map((q) => Math.hypot(q[0] - c[0], q[1] - c[1]));
   return Math.max(...d) < 1.35 * Math.min(...d);
 };
 
@@ -392,6 +395,27 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
         for (const s of again.said) if (!parts.includes(s.part)) { parts.push(s.part); said.push(s.text); }
       }
     }
+    // a thin part at the edge of the object leans, which moving and stretching never finds
+    for (const part of rough.names) {
+      const shape = shapeOf(all, side, part), as = shapeOf(drawn, side, part), share = got.areas.get(part) ?? 0;
+      if (!shape || !as || limits.stay?.has(part) || carry.has(part) || shape.seam || shape.mirrored || as.rings.length > 1 || isRound(as.rings[0]) || !isThin(as.rings[0]) || share < 0.02 || share > 0.25 || !atRim(first, part)) continue;
+      await pause();
+      const depth = sideAxes(side).through, at = spanAlong(all, depth, part), was = spanAlong(drawn, depth, part);
+      if (!at) continue;
+      const mid = (at.lo + at.hi) / 2, half = (at.hi - at.lo) / 2;
+      const thin = await fitThin({
+        all, side, part, from: as.rings[0], deep: was ? was.hi - was.lo : at.hi - at.lo, rough, e: look(rough), lab: large.lab, joints, size, ms: 2500, signal: limits.signal,
+        remake: (ring, deep) => { const m: [Move | null, Move | null, Move | null] = [null, null, null]; m[depth] = { lo: at.lo, hi: at.hi, to: [mid - half * deep, mid + half * deep] }; return movePart(withOutline(all, side, shape, [ring]), part, m); },
+        solid: (a) => roughSolid(a, part).meshes[0] ?? null,
+      });
+      if (!thin) continue;
+      const solid = renewed(rough, thin.shapes, part);
+      if (scoreMeshes(solid.meshes, fine).total > scoreMeshes(rough.meshes, fine).total + 0.003) continue;
+      all = thin.shapes; rough = solid;
+      said = said.filter((s) => !s.startsWith(`${part}: `));
+      said.unshift(thin.said);
+      if (!parts.includes(part)) parts.push(part);
+    }
     all = closeUp(all, { drawn, side, size, joints, least, stay: limits.stay, areas: got.areas, worth: (a, near) => { const solid = near.reduce((r, p) => renewed(r, a, p), rough), e = look(solid); return scoreMeshes(solid.meshes, fine).total + JOINED * apartness(a) - near.reduce((sum, p) => sum + 0.05 * edgeFit(e, p), 0); }, air: (p, q, j) => airBetween(p, q, side, spanAlong(all, sideAxes(side).through, j.part), large) });
     rough = roughSolid(all);
     // neighbours that meet have one edge between them, not two lines with a sliver of air or overlap: the one that Kerf changed takes the other's
@@ -456,6 +480,14 @@ export async function layOnPicture(pic: PictureRef, cam: PhotoCamera, drawn: Sid
   }
   const F = facesOf(rough, side, large, slack / 2);
   return { shapes: all, said, parts: [...new Set([...parts, ...traced])], traced, openings, unsure, more, fits: F ? partFits(rough, F, look(rough)) : [] };
+}
+
+/** Whether a good part of the edge a part shows has nothing behind it: the end of the object, not something on its face. */
+function atRim(e: Evidence, part: string): boolean {
+  const { id } = e.view, own = e.names.indexOf(part);
+  let round = 0, open = 0;
+  for (let q = e.w; q < id.length - e.w; q++) if (id[q] === own) for (const p of [q - 1, q + 1, q - e.w, q + e.w]) if (id[p] !== own) { round++; if (id[p] < 0) open++; }
+  return round > 0 && open > 0.4 * round;
 }
 
 interface Closing {

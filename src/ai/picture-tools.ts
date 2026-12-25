@@ -10,7 +10,7 @@ import { createDoc, topLevelOf, visibleBodies } from '../core/doc';
 import { evalWith } from '../core/expr';
 import { asBuilt, buildProgram, laidOn, makePart, resolvePart, resolveVars, withoutInlays, type Concrete, type ModelReport } from '../core/program';
 import type { Doc, ModelProgram, PartSpec, Vec2, Vec3 } from '../core/types';
-import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
+import { axesFor, cameraWords, drawModel, flattenFace, modelLines, onLine, onPlane, project, scaleCamera, sightLine, sizesAt, snapCorner, solveRobust, type DrawnMesh, type Mark, type ModelView, type PhotoCamera } from './camera';
 import { angleFromStrokes, strokesOf, type FoundAngle } from './angle';
 import { centreCamera, distanceTo, fitCamera, labOf, makeTarget, nudgeCamera, scoreMeshes, search, together, toLab, type Score, type Target } from './fit';
 import { madePicture, plainPixels, type PictureRef } from './picture';
@@ -19,7 +19,7 @@ import { everyPart, knobsOf, wayTo, type Knob } from './knobs';
 import { missingDetails } from './missing';
 import { evidenceOf } from './sides-check';
 import { facingSide } from './sides-fit';
-import { cropRound, drawPanels, type Path, type Rect, type Tag } from './sheet';
+import { cropRound, drawPanels, gathered, type Path, type Rect, type Tag } from './sheet';
 import { cleanFitted, fitShapes, type ShapeFit } from './shapefit';
 import { canDraw, defaultPicture, meshesOf, ok, pickPicture, r, subjectNotes, withImage, type ToolContext, type ToolOutcome } from './toolkit';
 import { cropPixels, findSubject, morph, regions, sideProfile, traceOutline, type Mask, type Pixels } from './vision';
@@ -38,6 +38,7 @@ export const pictureSchemas = {
     design: z.boolean().describe('Also show the design there: its lines over the picture, and beside it a render from the same camera (needs match_camera first)').optional(),
     face: Plane.describe('Straighten a flat face instead of zooming: the plane it lies on, e.g. {"y": -20} or {"z": 30}. It is shown square on and becomes a new numbered picture with a known scale').optional(),
     rect: z.array(z.number()).length(4).describe('face: how much of the plane, in mm: [across from, up from, across to, up to] in world x and z (for y), y and z (for x) or x and y (for z)').optional(),
+    details: z.boolean().describe('Show every place of details_missing from the last comparison large, the picture beside the design, with their letters').optional(),
   }),
   match_camera: z.object({
     image: Image,
@@ -291,6 +292,7 @@ function axisPaths(cam: PhotoCamera, reach: number): { paths: Path[]; tags: Tag[
 async function lookAtPicture(ctx: ToolContext, input: Record<string, any>): Promise<ToolOutcome> {
   const pic = pickPicture(ctx, input.image), n = numberFor(ctx, input.image);
   if (input.face) return straighten(ctx, pic, n, input);
+  if (input.details) return lookAtDetails(ctx, pic, n);
   const region = regionOf(input.region, pic) ?? [0, 0, 1, 1];
   const crop: Rect = [region[0] * pic.width, region[1] * pic.height, region[2] * pic.width, region[3] * pic.height];
   if (crop[2] - crop[0] < 8 || crop[3] - crop[1] < 8) throw new Error('That region is only a few pixels across: give a larger one');
@@ -309,6 +311,23 @@ async function lookAtPicture(ctx: ToolContext, input: Record<string, any>): Prom
   }
   const url = await drawPanels(panels, crop, pic, input.design ? 1540 : 1100, input.design ? 620 : 860);
   return withImage(`Looked closer at ${pic.name}`, data, url, `Picture ${n}${input.region ? ', closer' : ''}, with rulers in its pixels.`);
+}
+
+/** Every detail that the last comparison found missing, large: the picture beside the design. */
+async function lookAtDetails(ctx: ToolContext, pic: PictureRef, n: number): Promise<ToolOutcome> {
+  const list = foundDetails.get(pic)?.now ?? [];
+  if (!list.length) throw new Error('No details are missing by the last comparison of this picture. Run compare_with_image first, or give a region.');
+  const data = { picture: n, details_missing: list.map((d) => `${d.letter}. ${d.text}`) };
+  if (ctx.images === false || !canDraw()) return ok(`Looked at the details of ${pic.name}`, { ...data, note: 'Pictures cannot be shown here.' });
+  const cam = cameraOf(pic), px = await pic.pixels(3000), cells: string[] = [];
+  for (const d of list) {
+    // each about square, so that long ones and small ones can be read alike
+    const box = d.region as Rect, w = box[2] - box[0], h = box[3] - box[1], least = Math.max(w, h, 0.045 * Math.max(pic.width, pic.height)), mx = (box[0] + box[2]) / 2, my = (box[1] + box[3]) / 2;
+    const wide = Math.max(w, 0.8 * least), high = Math.max(h, 0.62 * least);
+    const crop: Rect = [Math.max(0, mx - wide / 2), Math.max(0, my - high / 2), Math.min(pic.width, mx + wide / 2), Math.min(pic.height, my + high / 2)];
+    cells.push(await drawPanels([{ title: `${d.letter}. Picture`, px }, { title: 'The design there', url: ctx.capture({ camera: cam, crop, width: 420 }) }], crop, pic, 760, 300));
+  }
+  return withImage(`Looked at ${list.length} details of ${pic.name}`, data, await gathered(cells, list.length > 3 ? 2 : 1), 'Each place where the picture has detail and the design has none: left the picture, right the design, lettered as in details_missing.');
 }
 
 /** A picture as it is first shown to the assistant beside the user's own copy: the subject large, with rulers, so corners can be read off at once. */
@@ -414,6 +433,38 @@ function atLines(cam: PhotoCamera, lines: { turn: number; above: number; roll: n
   return c;
 }
 
+/** How far marked corners may turn the camera away from the picture's own straight lines, in degrees. */
+const LINES_APART = 4;
+
+interface Corrected { camera: PhotoCamera; places: Vec3[]; off: number[]; rms: number; sizes: Record<string, number>; wrong: string[] }
+
+/**
+ * Marked points at the angle the picture's lines give: the sizes given with
+ * them are what was guessed, so every named size and every number in the points
+ * is found again there. A number used twice, or as + and − on one axis, stays
+ * one size.
+ */
+function correctedSizes(cam: PhotoCamera, lines: { turn: number; above: number; roll: number; lens_deg: number }, raw: Array<{ px: Vec2; at: unknown[] }>, sizes: Record<string, number>, names: string[]): Corrected {
+  const vars: Array<{ name?: string; axis?: number; value: number }> = names.map((name) => ({ name, value: sizes[name] }));
+  const plain = (v: unknown): number | null => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+  const slot = (axis: number, v: number) => {
+    let i = vars.findIndex((q) => q.axis === axis && Math.abs(q.value - Math.abs(v)) < 1e-6);
+    if (i < 0) i = vars.push({ axis, value: Math.abs(v) }) - 1;
+    return i;
+  };
+  const read = raw.map((p, i) => p.at.map((v, axis) => {
+    const c = plain(v);
+    // nothing is the middle or the ground: it stays
+    if (c !== null) { if (!c) return () => 0; const at = slot(axis, c), sign = Math.sign(c); return (q: number[]) => sign * q[at]; }
+    return (q: number[]) => numberOf(v, { ...sizes, ...Object.fromEntries(names.map((k, j) => [k, q[j]])) }, `points[${i}].at[${axis}]`);
+  }));
+  const given = vars.map((q) => q.value), at = (i: number) => (q: number[]) => read[i].map((f) => f(q)) as Vec3;
+  const start = atLines(cam, lines, raw.map((p, i) => ({ px: p.px, at: at(i)(given) })));
+  const got = sizesAt(start, raw.map((p, i) => ({ px: p.px, at: at(i) })), given);
+  const wrong = vars.flatMap((q, i) => (Math.abs(got.sizes[i] - q.value) > Math.max(0.08 * Math.abs(q.value), 0.01 * span(raw.map((_, k) => at(k)(given)))) ? [`${q.name ?? `${AXIS[q.axis!]} ${r(q.value, 1)}`} is about ${r(got.sizes[i], 1)}${q.name ? `, not ${r(q.value, 1)}` : ''}`] : []));
+  return { camera: got.camera, places: raw.map((_, i) => at(i)(got.sizes)), off: got.off, rms: got.rms, sizes: Object.fromEntries(names.map((k, i) => [k, got.sizes[i]])), wrong };
+}
+
 /** Below this overlap a camera and a design do not belong together yet. */
 const LINED_UP = 0.55;
 
@@ -450,6 +501,7 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     const far = 0.012 * Math.max(pic.width, pic.height);
     const snapped = raw.map((p) => { const q = snapCorner(px, [p.px[0] * f, p.px[1] * f], far * f); return [q[0] / f, q[1] / f] as Vec2; });
     let got = plain, moved = 0;
+    let fixed: (Corrected & { used: number[] }) | null = null;
     try {
       const s = solveRobust(raw.map((p, i) => read(p, i, snapped[i])), pic, { sizes: guess });
       if (s.left.length < plain.left.length || (s.left.length === plain.left.length && s.rms < plain.rms)) { got = s; moved = snapped.filter((q, i) => Math.hypot(q[0] - raw[i].px[0], q[1] - raw[i].px[1]) > 0.3).length; }
@@ -476,32 +528,47 @@ async function matchCamera(ctx: ToolContext, input: Record<string, any>, signal?
     pic.known = undefined;
     {
       const w = cameraWords(got.camera), lines = await angleOf(pic, { turn: w.turned_deg, above: w.from_above_deg });
-      if (lines?.sure && !pic.exact && raw.length - got.left.length >= 4) {
-        // the lines agree with each other and the points do not: their angle, over the points
-        got.camera = pic.camera = atLines(got.camera, lines, raw.flatMap((p, i) => (got.left.includes(i) ? [] : [{ px: p.px, at: read(p, i, p.px).at(got.sizes) }])));
-        pic.exact = true;
-        notes.push(`The points do not agree well enough with each other to give the angle, so it was measured from the straight lines in the picture instead: turned ${r(lines.turn, 1)}°, ${r(lines.above, 1)}° from above. It stays so whatever you draw or build; draw_sides then finds the exact place and size.`);
-      } else if (lines?.sure && Math.max(Math.abs(lines.turn - w.turned_deg), Math.abs(lines.above - w.from_above_deg)) > 5) notes.push(`These points give an angle of ${w.turned_deg}° turned, ${w.from_above_deg}° from above, but the picture's own straight lines run as from ${r(lines.turn, 1)}°, ${r(lines.above, 1)}°: check that no point is on the wrong corner.`);
+      const apart = lines?.sure ? Math.max(Math.abs(lines.turn - w.turned_deg), Math.abs(lines.above - w.from_above_deg)) : 0, used = raw.flatMap((_, i) => (got.left.includes(i) ? [] : [i]));
+      // corners that all lie to the pixel are right with their sizes; otherwise the sizes given with them are guesses, and wrong ones turn the camera
+      const sound = pic.exact && used.length >= 7 && got.rms <= 0.001 * Math.max(pic.width, pic.height);
+      if (lines?.sure && used.length >= 4 && (!pic.exact || (!sound && apart > Math.max(LINES_APART, lines.unsure)))) {
+        const guessed = { ...sizes };
+        solve.forEach((k, i) => { guessed[k] = got.sizes[i]; });
+        const named = Object.keys(input.sizes ?? {});
+        const at = (from: Vec2[]) => correctedSizes(got.camera, lines, used.map((i) => ({ px: from[i], at: raw[i].at })), guessed, named);
+        const one = at(raw.map((p) => p.px)), two = at(snapped), best = two.rms < one.rms ? two : one;
+        if (!pic.exact || best.rms <= 0.01 * Math.max(pic.width, pic.height)) {
+          fixed = { ...best, used };
+          Object.assign(sizes, best.sizes);
+          got = { ...got, camera: best.camera, sizes: solve.map((k) => best.sizes[k] ?? guessed[k]), off: best.off, rms: best.rms, other: undefined, unsure: solve.map(() => 0) };
+          pic.camera = best.camera;
+          notes.push(`${pic.exact ? `These points agree with each other only from an angle the picture was not taken from (turned ${w.turned_deg}°, ${w.from_above_deg}° from above)` : 'The points do not agree well enough with each other to give the angle'}, so it was measured from the straight lines in the picture instead: turned ${r(lines.turn, 1)}°, ${r(lines.above, 1)}° from above. It stays so whatever you draw or build; draw_sides then finds the exact place and size.`);
+          if (best.wrong.length) notes.push(`Sizes given with the points that the picture does not have: ${best.wrong.slice(0, 10).join('; ')}. Draw and build with these measured sizes, not with the ones you gave: points_at says where every point really is.`);
+          pic.exact = true; pic.marked = false;
+        } else notes.push(`These points give an angle of ${w.turned_deg}° turned, ${w.from_above_deg}° from above, but the picture's own straight lines run as from ${r(lines.turn, 1)}°, ${r(lines.above, 1)}°: check that no point is on the wrong corner.`);
+      }
     }
     keepOutlines(ctx, n, got.camera);
     const vars = { ...sizes };
     solve.forEach((k, i) => { vars[k] = got.sizes[i]; });
+    const place = (i: number): Vec3 => fixed?.places[fixed.used.indexOf(i)] ?? read(raw[i], i, raw[i].px).at(got.sizes);
     for (const i of got.left) {
-      const q = project(got.camera, read(raw[i], i, raw[i].px).at(got.sizes));
+      const q = project(got.camera, place(i));
       notes.push(`Point ${i + 1} at [${raw[i].px.map((v) => Math.round(v)).join(', ')}] does not agree with the others, which put it at [${Math.round(q[0])}, ${Math.round(q[1])}]. It was left out: check it was read off the rulers and is that corner.`);
     }
-    const worst = [...got.off.keys()].filter((i) => !got.left.includes(i)).sort((a, b) => got.off[b] - got.off[a])[0];
+    const offs = raw.map((p, i) => { const q = project(got.camera, place(i)); return Math.hypot(q[0] - p.px[0], q[1] - p.px[1]); });
+    const worst = [...offs.keys()].filter((i) => !got.left.includes(i)).sort((a, b) => offs[b] - offs[a])[0];
     const big = 0.012 * Math.max(pic.width, pic.height);
-    if (got.rms > big && !pic.exact) notes.push(`The points do not agree well (${r(got.rms, 1)} px off on average, point ${worst + 1} by ${r(got.off[worst], 1)}): one is likely placed on the wrong corner, or a size is wrong. Look closer and correct it.`);
+    if (got.rms > big && !pic.exact) notes.push(`The points do not agree well (${r(got.rms, 1)} px off on average, point ${worst + 1} by ${r(offs[worst], 1)}): one is likely placed on the wrong corner, or a size is wrong. Look closer and correct it.`);
     if (got.other) notes.push(`It could also be read as turned ${got.other.turned_deg}°, ${got.other.from_above_deg}° from above. Add a point off the plane of the others if this looks wrong.`);
-    raw.forEach((p, i) => tags.push({ at: [project(got.camera, read(p, i, p.px).at(got.sizes))[0], project(got.camera, read(p, i, p.px).at(got.sizes))[1]], label: String(i + 1) }));
-    const all = raw.map((p, i) => read(p, i, p.px).at(got.sizes));
+    const all = raw.map((_, i) => place(i));
+    all.forEach((at, i) => { const q = project(got.camera, at); tags.push({ at: [q[0], q[1]], label: String(i + 1) }); });
     const vague = solve.flatMap((k, i) => (got.unsure[i] === Infinity ? [`${k} (nothing here shows it)`] : got.unsure[i] > 0.12 * Math.max(Math.abs(got.sizes[i]), 0.1 * span(all)) ? [`${k} (±${r(got.unsure[i], 1)})`] : []));
     if (vague.length) notes.push(`Known only roughly from these points: ${vague.join(', ')}. Add a point that depends on it, or judge it from its proportions.`);
     reach = span(all);
     data = {
-      ...(solve.length ? { sizes: Object.fromEntries(solve.map((k, i) => [k, r(got.sizes[i], 1)])) } : {}),
-      average_off_px: r(got.rms, 1), points_off_px: got.off.map((v) => r(v, 1)), ...(got.left.length ? { left_out: got.left.map((i) => i + 1) } : {}), ...(moved ? { snapped_to_corners: moved } : {}),
+      ...(fixed ? { sizes: Object.fromEntries(Object.entries(fixed.sizes).map(([k, v]) => [k, r(v, 1)])), points_at: all.map((p) => p.map((v) => r(v, 1))) } : solve.length ? { sizes: Object.fromEntries(solve.map((k, i) => [k, r(got.sizes[i], 1)])) } : {}),
+      average_off_px: r(got.rms, 1), points_off_px: (fixed ? offs : got.off).map((v) => r(v, 1)), ...(got.left.length ? { left_out: got.left.map((i) => i + 1) } : {}), ...(moved ? { snapped_to_corners: moved } : {}),
     };
   } else {
     const found = await subjectOf(pic, input);
@@ -1033,7 +1100,11 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     if (own) { const p = rgbOf(own), q = rgbOf(c.color), A = labOf(p[0], p[1], p[2]), B = labOf(q[0], q[1], q[2]); if (Math.hypot(0.6 * (A[0] - B[0]), A[1] - B[1], A[2] - B[2]) > 26) inside.push(`${called(k)} is ${own}, and the picture shows ${c.color}: paint_from_image colours the parts.`); }
   });
   // what the picture has inside the outline and the design has nothing for; and daylight between parts that belong together
-  const details = pic.drawn || (input.region as unknown) || t.mask === null || overlap < 0.6 ? [] : await detailsMissing(pic, cam, { ids: b.ids, names: b.names.map((_, k) => called(k)), meshes: b.meshes });
+  if (input.leave_out?.length) notes.push(...leaveOut(pic, input.leave_out));
+  // the largest are listed; the rest are counted, so that working through the list shows
+  const unbuilt = pic.drawn || (input.region as unknown) || t.mask === null || overlap < 0.6 ? [] : (await detailsMissing(pic, cam, { ids: b.ids, names: b.names.map((_, k) => called(k)), meshes: b.meshes }, 40)).filter((d) => !isLeft(pic, d.region)), details = unbuilt.slice(0, 8);
+  if (!given && !input.region && !input.focus_ids) foundDetails.set(pic, { now: details.map((d, k) => ({ ...d, letter: LETTERS[k] })), left: foundDetails.get(pic)?.left ?? [] });
+  const leftOut = pic.drawn ? [] : foundDetails.get(pic)?.left ?? [];
   const side = given || pic.drawn || input.focus_ids || !ctx.sides?.now ? null : facingSide(ctx.sides.now.shapes, cam);
   const gaps = given || pic.drawn || input.focus_ids ? [] : gapsInBuild(doc, ctx.engine, side ? { shapes: ctx.sides!.now!.shapes, side } : null).slice(0, 8);
   if (gaps.length) pass = false;
@@ -1045,7 +1116,7 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
     ...(gaps.length ? { gaps_to_close: gaps } : {}),
     ...(t.mask ? { overlap_percent: r(100 * overlap, 1), matching_within_a_pixel_percent: r(100 * close, 1) } : {}), pass, differences,
     ...(closer.length ? { look_closer: closer.map((region) => ({ image: n, region, design: true })) } : {}),
-    ...(inside.length ? { inside } : {}), ...(details.length ? { details_missing: details.map((d, k) => `${LETTERS[k]}. ${d.text}`), about_the_details: 'The picture has lines there that nothing in the design explains: ribs, teeth, screws, seams, mounts, vents, steps. Look at each (look_at_picture with its region and "design": true) and add what is really there, as shapes of the right kind and size; leave out only shadow, dirt and shine.' } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
+    ...(inside.length ? { inside } : {}), ...(details.length ? { details_missing: details.map((d, k) => `${LETTERS[k]}. ${d.text}`), ...(unbuilt.length > details.length ? { smaller_details_not_listed: unbuilt.length - details.length } : {}), about_the_details: 'The picture has lines there that nothing in the design explains: ribs, teeth, screws, seams, mounts, vents, steps. Look at them all (look_at_picture with "details": true) and add what is really there, as shapes of the right kind and size. What is only shadow, dirt or shine goes in leave_out of the next compare_with_image, with its letter and why.' } : {}), ...(leftOut.length ? { left_out: leftOut.map((q) => q.why) } : {}), ...(hidden.length ? { not_seen_from_here: hidden.slice(0, 12) } : {}),
     lines_match_percent: r(100 * (1 - score.lines), 0), notes, design_size_mm: r(size, 1),
   };
   const summary = `Compared with ${pic.name}: ${t.mask ? `${r(100 * overlap, 0)}% overlap` : 'side by side'}`;
@@ -1064,6 +1135,29 @@ export async function compareThrough(ctx: ToolContext, input: Record<string, any
 }
 
 const LETTERS = 'ABCDEFGHIJ';
+
+/** For each picture, the details its last comparison found missing, and those the assistant looked at and left out, with why. */
+interface FoundDetail { letter: string; text: string; at: Vec2; region: number[] }
+const foundDetails = new WeakMap<PictureRef, { now: FoundDetail[]; left: Array<{ region: number[]; why: string }> }>();
+
+/** Puts away the details that the assistant says are nothing to build; returns a word on letters that were not there. */
+function leaveOut(pic: PictureRef, list: Array<{ detail: string; why: string }>): string[] {
+  const at = foundDetails.get(pic) ?? { now: [], left: [] }, notes: string[] = [];
+  for (const { detail, why } of list) {
+    const letter = detail.trim().charAt(0).toUpperCase(), d = at.now.find((q) => q.letter === letter);
+    if (!d) notes.push(`There was no detail ${letter} in the last comparison, so leave_out did nothing for it.`);
+    else at.left.push({ region: d.region, why });
+  }
+  foundDetails.set(pic, at);
+  return notes;
+}
+
+/** Whether a detail lies in a place that was looked at and left out. */
+const isLeft = (pic: PictureRef, region: number[]) => (foundDetails.get(pic)?.left ?? []).some((q) => {
+  const [a, b, c, d] = region, w = Math.min(c, q.region[2]) - Math.max(a, q.region[0]), h = Math.min(d, q.region[3]) - Math.max(b, q.region[1]);
+  // the same place and about the same size: one inside a larger one is another detail
+  return w > 0 && h > 0 && w * h > 0.45 * ((c - a) * (d - b) + (q.region[2] - q.region[0]) * (q.region[3] - q.region[1]) - w * h);
+});
 
 /** The details of a picture that the design has nothing for, in words, with the place of each. */
 export async function detailsMissing(pic: PictureRef, cam: PhotoCamera, b: Bodies, most = 8): Promise<Array<{ text: string; at: Vec2; region: number[] }>> {

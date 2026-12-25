@@ -354,6 +354,37 @@ export function solveRobust(marks: Mark[], picture: { width: number; height: num
 }
 
 /**
+ * The sizes that marked points really have, for a camera whose angle and lens
+ * are known from elsewhere: only where it stands and how large it shows things
+ * are found with them. Each size stays near what was given unless the picture
+ * says otherwise.
+ */
+export function sizesAt(cam: PhotoCamera, marks: Mark[], given: number[]): { camera: PhotoCamera; sizes: number[]; off: number[]; rms: number } {
+  const per = cam.k / Math.max(1e-12, cam.s), n = given.length, all = n + 3, reach = Math.max(1e-3, ...given.map(Math.abs));
+  const camOf = (q: number[]): PhotoCamera => { const s = cam.s * Math.exp(q[n + 2]); return { ...cam, u: cam.u + q[n], v: cam.v + q[n + 1], s, k: s * per }; };
+  const places = (q: number[]) => { const c = camOf(q), v = q.slice(0, n); return marks.flatMap((m) => { const p = project(c, m.at(v)); return [p[0] - m.px[0], p[1] - m.px[1]]; }); };
+  // a gentle pull toward what was given: a twentieth of a pixel for each pixel moved
+  const pulls = (q: number[]) => given.map((g, i) => 0.05 * cam.s * (q[i] - g));
+  const errors = (q: number[]) => [...places(q), ...pulls(q)], cost = (e: number[]) => e.reduce((a, v) => a + v * v, 0);
+  let q = [...given, 0, 0, 0], e = errors(q), c = cost(e), lam = 1e-3;
+  const h = [...given.map(() => 1e-4 * reach), 1e-3, 1e-3, 1e-6];
+  for (let round = 0; round < 40; round++) {
+    const J = Array.from({ length: all }, (_, j) => { const p = [...q]; p[j] += h[j]; return errors(p).map((v, i) => (v - e[i]) / h[j]); });
+    const A = J.map((a) => J.map((b) => a.reduce((t, v, i) => t + v * b[i], 0))), g = J.map((a) => -a.reduce((t, v, i) => t + v * e[i], 0));
+    let gain = 0;
+    for (let tries = 0; tries < 8; tries++, lam *= 6) {
+      const d = solveLinear(A.map((row, i) => row.map((v, j) => (i === j ? v * (1 + lam) + 1e-9 : v))), g);
+      if (!d) continue;
+      const p = q.map((v, i) => v + d[i]), e2 = errors(p), c2 = cost(e2);
+      if (c2 < c) { gain = c - c2; q = p; e = e2; c = c2; lam = Math.max(1e-9, lam / 5); break; }
+    }
+    if (gain <= 1e-7 * (1 + c)) break;
+  }
+  const o = places(q), off = marks.map((_, i) => Math.hypot(o[2 * i], o[2 * i + 1]));
+  return { camera: camOf(q), sizes: q.slice(0, n), off, rms: Math.sqrt(off.reduce((t, v) => t + v * v, 0) / off.length) };
+}
+
+/**
  * A marked corner moved to the exact corner of the edges beside it: the point
  * every edge near it runs through (each gradient square on to the line from it).
  */

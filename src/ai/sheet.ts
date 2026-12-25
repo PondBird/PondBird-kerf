@@ -137,3 +137,16 @@ export async function drawQuad(list: Array<{ title: string; url: string }>, side
   });
   return toDataUrl(el);
 }
+
+/** Finished pictures set side by side in rows of `across`, as one. */
+export async function gathered(urls: string[], across: number): Promise<string> {
+  const pics = await Promise.all(urls.map((u) => loadImage(u))), gap = 18, rows: typeof pics[] = [];
+  for (let i = 0; i < pics.length; i += across) rows.push(pics.slice(i, i + across));
+  const wide = Array.from({ length: across }, (_, k) => Math.max(0, ...rows.map((row) => row[k]?.width ?? 0))), tall = rows.map((row) => Math.max(...row.map((p) => p.height)));
+  const { el, g } = canvas(wide.reduce((a, b) => a + b, 0) + gap * (across - 1), tall.reduce((a, b) => a + b, 0) + gap * (rows.length - 1));
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, el.width, el.height);
+  let y = 0;
+  rows.forEach((row, i) => { let x = 0; row.forEach((p, k) => { g.drawImage(p, x, y); x += wide[k] + gap; p.close(); }); y += tall[i] + gap; });
+  return toDataUrl(el);
+}

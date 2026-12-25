@@ -42,7 +42,7 @@ const HISTORY_LIMIT = 120_000;
 export const TIER_LABEL: Record<ModelTier, string> = { default: 'Balanced', complex: 'Most capable', quick: 'Quick' };
 
 /** Calls to Claude for one message, at most: it sees its pictures and comparisons between them. */
-const MOST_CALLS = 7;
+const MOST_CALLS = 10;
 
 const RULES = buildPrompt('sample');
 
@@ -299,11 +299,15 @@ export class SampleAssistant implements AssistantBackend {
       const waiting = !!this.sides.now?.waiting;
       // a drawing that does not line up yet goes back to be corrected, even when the reply ended without seeing it
       const fix = drawnToFix(this.toolCtx());
-      if (signal.aborted || (!looked && !differs && !(fix && nudges < 2))) break;
+      // then what the picture shows inside the outline: every detail is added, or left out for a reason
+      const owes = !differs && !waiting && !fix && check.owesDetails(store.doc);
+      if (signal.aborted || (!looked && !differs && !owes && !(fix && nudges < 2))) break;
       if (fix && !looked) nudges++;
       if (waiting && !fix) sheets++;
       if (fix && maxImages > 0 && this.sides.now?.sheet && !this.unseen.some((p) => p.op === 'draw_sides')) this.unseen.push({ op: 'draw_sides', about: 'draw_sides: the sheet of sides as you drew it last, not shown to the user yet', url: this.sides.now.sheet });
       if (differs) { check.sentBack(); await this.closeUps(check.last!.closer, maxImages, signal); }
+      let large = false;
+      if (owes) { check.askedDetails(); large = await this.showDetails(check.last!.input, maxImages, signal); }
 
       // the user's own pictures first, then the newest of what was drawn
       const own = this.latestImages.slice(0, Math.max(1, maxImages - 1));
@@ -321,7 +325,9 @@ export class SampleAssistant implements AssistantBackend {
             ? `${fix} Give one draw_sides step (after match_camera, if the camera was wrong), and end the reply; you then see the sheet again. Do not build, and do not ask the user anything yet.`
           : waiting
             ? `You see the sheet of sides you drew. Hold every side up against the user's picture: parts missing, shapes too plain, a depth such an object would not have, and whatever the result says does not add up or differs. ${sheets < 3 ? 'If something is wrong, correct it with one draw_sides step that gives only the parts that change, and end the reply; you then see the sheet again. If it is right, do' : 'You have corrected it enough: draw no more, and do'} not build: write two or three short sentences saying which guesses matter most, and ask the user to check the sheet and tell you what to change.`
-            : 'Use what you see, and carry on with run_steps until the request is done.',
+            : owes
+              ? check.detailWords(large)
+              : 'Use what you see, and carry on with run_steps until the request is done.',
         `The user has read what you wrote so far. While you still work, write one short sentence about what you are doing${waiting ? '' : '; when nothing is left to do, write the closing summary'}.`,
         modelState(store.doc, engine, store.selection),
       ].filter(Boolean).join('\n\n');
@@ -382,6 +388,15 @@ export class SampleAssistant implements AssistantBackend {
       const o = await executeTool(this.toolCtx(), 'look_at_picture', input, signal);
       if (!o.isError && o.image) this.unseen.push({ op: 'look_at_picture', about: 'a close-up where the design differs most: the picture, the picture with the design\'s lines, and the design from there', url: o.image });
     }
+  }
+
+  /** All details the design still lacks, large, in place of the other pictures; whether there was one to show. */
+  private async showDetails(asked: Record<string, unknown>, maxImages: number, signal: AbortSignal): Promise<boolean> {
+    if (!this.canShow || maxImages < 2) return false;
+    const o = await executeTool(this.toolCtx(), 'look_at_picture', { ...(asked.image ? { image: asked.image } : {}), details: true }, signal);
+    if (o.isError || !o.image) return false;
+    this.unseen = [...this.unseen.filter((p) => p.op === 'compare_with_image'), { op: 'look_at_picture', about: 'every place where the picture has detail and the design has none, lettered: left the picture, right the design', url: o.image }];
+    return true;
   }
 
   /** Keeps what a step found and drew for the next call. */
