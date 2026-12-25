@@ -394,16 +394,26 @@ export function createAssistant(app: App, openSettings: () => void) {
     e.preventDefault();
     void addFiles(files);
   });
-  let dragDepth = 0;
+  // The sign that a picture can be dropped stays up only while the browser keeps saying that one is held over the
+  // panel. Counting enters and leaves does not do: a cancelled drag, or a message drawn again under it, loses one.
+  let dropTimer: ReturnType<typeof setTimeout> | undefined;
+  const dropSign = (ms: number) => {
+    clearTimeout(dropTimer);
+    el.classList.toggle('dropping', ms > 0);
+    if (ms > 0) dropTimer = setTimeout(() => el.classList.remove('dropping'), ms);
+  };
   const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-  el.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; el.classList.add('dropping'); });
-  el.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer!.dropEffect = 'copy'; });
-  el.addEventListener('dragleave', () => { if (dragDepth && --dragDepth === 0) el.classList.remove('dropping'); });
+  el.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dropSign(1000); });
+  el.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer!.dropEffect = 'copy'; dropSign(1000); });
+  el.addEventListener('dragleave', (e) => {
+    // only on to another part of the panel: it stays
+    const to = e.relatedTarget;
+    if (el.classList.contains('dropping') && !(to instanceof Node && el.contains(to))) dropSign(120);
+  });
   el.addEventListener('drop', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
-    dragDepth = 0;
-    el.classList.remove('dropping');
+    dropSign(0);
     void addFiles(e.dataTransfer!.files);
   });
 
