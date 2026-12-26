@@ -311,8 +311,8 @@ export function makeDevice(sim: string, c: Ctx): Device | null {
         const out = c.world?.speed;
         if (out !== undefined && out !== null) return { z: m.R + m.L / dt, e: m.Ke * out };
         // the shaft's own speeding up is worked into the step, so a light rotor cannot make it unstable
-        const drag = (m.friction + load()) * Math.tanh(w / (m.w0 * 0.01)), J = spec.inertia;
-        return { z: m.R + m.L / dt + (m.Ke * m.Ke * dt) / J, e: m.Ke * (w - (drag * dt) / J) };
+        const J = spec.inertia, slow = ((m.friction + load()) * dt) / J;
+        return { z: m.R + m.L / dt + (m.Ke * m.Ke * dt) / J, e: m.Ke * (w - Math.max(-slow, Math.min(slow, w))) };
       };
       return {
         stamp: (s) => { const { z, e } = coef(s.dt); s.g(a, b, 1 / z); s.i(b, a, (e - (m.L / s.dt) * i) / z); },
@@ -320,7 +320,11 @@ export function makeDevice(sim: string, c: Ctx): Device | null {
           const { z, e } = coef(s.dt); i = a < 0 || b < 0 ? 0 : (s.d(a, b) - e + (m.L / s.dt) * i) / z;
           const out = c.world?.speed;
           if (out !== undefined && out !== null) w = out;
-          else { const T = m.Ke * i, drag = m.friction + load(); if (Math.abs(w) < m.w0 * 0.002 && Math.abs(T) < drag) w = 0; else w += ((T - drag * Math.tanh(w / (m.w0 * 0.01) || Math.sign(T))) / spec.inertia) * s.dt; if (Math.abs(w) > m.w0 * 6) w = Math.sign(w) * m.w0 * 6; }
+          else {
+            // friction only ever slows it: what is left once it has stopped holds it against the coil's pull
+            const slow = ((m.friction + load()) * s.dt) / spec.inertia, took = Math.max(-slow, Math.min(slow, w)), left = slow - Math.abs(took), push = (m.Ke * i * s.dt) / spec.inertia;
+            w = w - took + Math.sign(push) * Math.max(0, Math.abs(push) - left); if (Math.abs(w) > m.w0 * 6) w = Math.sign(w) * m.w0 * 6;
+          }
           turn += w * s.dt; sum += i * s.dt;
         },
         end: (t, s) => {
@@ -363,7 +367,7 @@ export function makeDevice(sim: string, c: Ctx): Device | null {
     }
     case 'l298n': {
       const vs = n('VS'), g = n('GND'), v5 = n('5V'), always = /^On/.test(o.jumpers), hs = [1, 2, 3, 4].map((i) => new Half(n(`OUT${i}`), vs, g, 0.75, 0.55)), ins = [1, 2, 3, 4].map((i) => new Input(n(`IN${i}`))), en = ['ENA', 'ENB'].map((p) => new Input(n(p))), reg = new Reg(vs, g, v5, 5, 1.6, 0.5, 0, 0.02);
-      return halfBridge(c, hs, vs, g, 2.2, (s) => { const on = s.d(vs, g) > 4.6 && s.d(v5, g) > 3.8; return hs.map((_, i) => (on && (always || en[i >> 1].read(s, 5, s.V(g))) ? ins[i].read(s, 5, s.V(g)) : (ins[i].read(s, 5, s.V(g)), 2))); }, (s) => { if (s.d(vs, g) > 6.5) reg.stamp(s); else s.g(v5, g, 0.004); }, (s) => { if (!always && (en[0].node < 0 || en[1].node < 0) && s.d(vs, g) > 5 && ins.some((x) => x.level)) c.warn(`${c.ref}: ${en[0].node < 0 ? 'ENA' : 'ENB'} is not connected, so that motor stays off. Wire it to a PWM pin, or set the jumpers to On.`); });
+      return halfBridge(c, hs, vs, g, 2.2, (s) => { const on = s.d(vs, g) > 4.6 && (v5 < 0 ? s.d(vs, g) > 6.5 : s.d(v5, g) > 3.8); return hs.map((_, i) => (on && (always || en[i >> 1].read(s, 5, s.V(g))) ? ins[i].read(s, 5, s.V(g)) : (ins[i].read(s, 5, s.V(g)), 2))); }, (s) => { if (s.d(vs, g) > 6.5) reg.stamp(s); else s.g(v5, g, 0.004); }, (s) => { if (!always && (en[0].node < 0 || en[1].node < 0) && s.d(vs, g) > 5 && ins.some((x) => x.level)) c.warn(`${c.ref}: ${en[0].node < 0 ? 'ENA' : 'ENB'} is not connected, so that motor stays off. Wire it to a PWM pin, or set the jumpers to On.`); });
     }
     case 'tb6612': {
       const vm = n('VM'), g = n('GND'), vcc = n('VCC'), hs = ['AO1', 'AO2', 'BO1', 'BO2'].map((p) => new Half(n(p), vm, g, 0.3, 0.02)), I = Object.fromEntries(['AIN1', 'AIN2', 'BIN1', 'BIN2', 'PWMA', 'PWMB', 'STBY'].map((p) => [p, new Input(n(p))]));

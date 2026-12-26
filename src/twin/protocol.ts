@@ -75,6 +75,8 @@ export interface PinReport {
   servo?: number;
   /** A tone on this pin, Hz. */
   tone?: number;
+  /** An input pulled to ground inside the chip. */
+  pull?: 'down';
 }
 
 export interface SliceOutput {

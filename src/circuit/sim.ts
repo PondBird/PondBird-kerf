@@ -21,7 +21,7 @@ export const SLICE = 10;
 const PWM_CYCLES = 4;
 
 /** Something that sets a node high or low: a board's pin. */
-interface Drive { node: number; hi: number; lo: number; ohms: number; mode: 'z' | 'out' | 'up'; level: 0 | 1; duty?: number; events: [number, 0 | 1][]; amps: number; servo?: number; tone?: number }
+interface Drive { node: number; hi: number; lo: number; ohms: number; mode: 'z' | 'out' | 'up' | 'down'; level: 0 | 1; duty?: number; events: [number, 0 | 1][]; amps: number; servo?: number; tone?: number }
 
 export const firmwareOf = (p: Program, board: string): Firmware => (p.language === 'hex' ? { kind: 'hex', hex: p.code } : p.language === 'python' ? { kind: 'python', code: p.code, board } : p.language === 'verilog' ? { kind: 'verilog', code: p.code, board } : { kind: 'sketch', code: p.code, board });
 
@@ -148,7 +148,7 @@ class Unit {
       }
       const stamp = () => {
         for (const b of this.boards) b.stamp(s);
-        for (const d of drives) { if (d.mode === 'out') s.g(at.get(d) ? d.hi : d.lo, d.node, 1 / d.ohms); else { if (d.mode === 'up') s.g(d.hi, d.node, 1 / 35e3); s.source(d.node, d.lo, 0.42 * Math.max(0, s.d(d.hi, d.lo)), 1e8); } }
+        for (const d of drives) { if (d.mode === 'out') s.g(at.get(d) ? d.hi : d.lo, d.node, 1 / d.ohms); else { if (d.mode === 'up') s.g(d.hi, d.node, 1 / 35e3); else if (d.mode === 'down') s.g(d.node, d.lo, 1 / 45e3); s.source(d.node, d.lo, 0.42 * Math.max(0, s.d(d.hi, d.lo)), 1e8); } }
         for (const p of this.parts) p.dev.stamp(s);
       };
       let ok = s.solve(stamp);
@@ -291,10 +291,10 @@ class BoardSim {
       const r: PinReport | undefined = out.pins[num];
       d.events = [];
       if (!r) { d.mode = 'z'; continue; }
-      d.mode = r.mode === 'output' ? 'out' : r.mode === 'pullup' ? 'up' : 'z';
+      d.mode = r.mode === 'output' ? 'out' : r.mode === 'pullup' ? 'up' : r.pull === 'down' ? 'down' : 'z';
       d.servo = r.servo; d.tone = r.tone;
       d.level = r.level;
-      d.duty = r.servo !== undefined ? 0 : r.tone !== undefined ? 0.5 : r.pwm !== undefined ? r.avg : undefined;
+      d.duty = r.pwm !== undefined ? r.avg : r.servo !== undefined ? 0 : r.tone !== undefined ? 0.5 : undefined;
     }
     for (const [t, num, l] of out.edges ?? []) this.drives.get(num)?.events.push([Math.max(0, (t - from) / 1000), l]);
     const led = out.pins[p.led];
