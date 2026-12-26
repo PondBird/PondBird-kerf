@@ -37,7 +37,7 @@ export function pinsOf(part: Pick<CircuitPart, 'type' | 'opts'>): PinDef[] {
 export const sizeOf = (part: Pick<CircuitPart, 'type' | 'opts'>): Vec3 => { const d = partDef(part.type); return typeof d.size === 'function' ? d.size(optsOf(part)) : d.size; };
 export const valueOf = (part: Pick<CircuitPart, 'type' | 'opts'>): string => partDef(part.type).value?.(optsOf(part)) ?? '';
 
-/** A pin by its id or any other name it goes by, whatever the case. */
+/** A pin by its id or any other name it goes by, whatever the case. A number that is on no pin is never counted out: makers number the same part differently. */
 export function findPin(part: Pick<CircuitPart, 'type' | 'opts'>, name: string): PinDef | null {
   const pins = pinsOf(part), runs = partDef(part.type).runs;
   let n = name.trim().toUpperCase().replace(/^(GPIO|GP|IO|D|P)_(\d+)$/, '$1$2');
@@ -46,7 +46,7 @@ export function findPin(part: Pick<CircuitPart, 'type' | 'opts'>, name: string):
   const hit = (test: (p: PinDef) => boolean) => pins.find(test) ?? null;
   return hit((p) => p.id.toUpperCase() === n) ?? hit((p) => (p.also ?? []).some((a) => a.toUpperCase() === n)) ??
     hit((p) => /^\d+$/.test(n) && p.id.toUpperCase() === `D${n}`) ?? hit((p) => /^(GPIO|GP|IO|D|P)\d+$/.test(n) && [p.id, ...(p.also ?? [])].some((a) => new RegExp(`^(GPIO|GP|IO|D|P)${n.replace(/\D/g, '')}$`, 'i').test(a))) ??
-    hit((p) => /^(GROUND|G|-|0V)$/.test(n) && p.type === 'ground') ?? (/^\d+$/.test(n) && !runs ? pins[Number(n) - 1] ?? null : null);
+    hit((p) => /^(GROUND|G|-|0V)$/.test(n) && p.type === 'ground');
 }
 
 /** Pins joined inside the part: GND with GND.2, the two sides of a button. */

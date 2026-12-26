@@ -50,6 +50,9 @@ describe('circuit tools of the assistant', () => {
     expect(made.said.not_done.join(' ')).toContain('no circuit part "flux-capacitor". The nearest is capacitor');
     expect(made.said.not_done.join(' ')).toContain('no pin D99');
     expect(made.said.look_at.join(' ')).toMatch(/U1 line 1/);
+    // a dial's pins have names, and a number could mean either end or the middle
+    const dial = await call('build_circuit', { circuit: 'Lamp', parts: [{ ref: 'RV1', type: 'potentiometer' }], wires: ['RV1.W U1.A0', 'RV1.2 U1.5V'] });
+    expect(dial.said.not_done).toEqual([expect.stringMatching(/no pin 2\. Its pins: A, W, B/)]);
     const fixed = await call('write_code', { part: 'U1', replace: [{ old: 'digitalWrite(9, HIGH)', new: 'digitalWrite(9, HIGH);' }] });
     expect(fixed.said.errors).toBeUndefined();
     // an LED with no resistor is found out by running it

@@ -37,7 +37,7 @@ describe('circuit data', () => {
   });
   it('lays a circuit on a breadboard without changing what is joined to what', () => {
     const c = build([['breadboard', 'BB1'], ['arduino-uno', 'U1'], ['resistor', 'R1'], ['led', 'D1'], ['button', 'SW1'], ['potentiometer', 'RV1'], ['ultrasonic', 'S1'], ['npn', 'Q1'], ['resistor', 'R2']],
-      ['U1.D13 R1.1', 'R1.2 D1.A', 'D1.K U1.GND', 'U1.D2 SW1.1', 'SW1.2 U1.GND', 'RV1.1 U1.5V', 'RV1.3 U1.GND', 'RV1.2 U1.A0', 'S1.VCC U1.5V', 'S1.GND U1.GND', 'S1.TRIG U1.D7', 'S1.ECHO U1.D8', 'U1.D5 R2.1', 'R2.2 Q1.B', 'Q1.E U1.GND']);
+      ['U1.D13 R1.1', 'R1.2 D1.A', 'D1.K U1.GND', 'U1.D2 SW1.1', 'SW1.2 U1.GND', 'RV1.A U1.5V', 'RV1.B U1.GND', 'RV1.W U1.A0', 'S1.VCC U1.5V', 'S1.GND U1.GND', 'S1.TRIG U1.D7', 'S1.ECHO U1.D8', 'U1.D5 R2.1', 'R2.2 Q1.B', 'Q1.E U1.GND']);
     const before = netKey(c);
     layOutBench(c);
     expect(netKey(c)).toEqual(before);

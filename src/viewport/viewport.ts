@@ -1806,7 +1806,8 @@ export class Viewport {
     const b = box.isEmpty() ? new Box3(new Vector3(-50, -50, 0), new Vector3(50, 50, 40)) : box;
     const center = b.getCenter(new Vector3());
     const radius = Math.max(b.getSize(new Vector3()).length() / 2, 5);
-    const aspect = this.renderer.domElement.clientWidth / Math.max(1, this.renderer.domElement.clientHeight);
+    // the shape it last had: while another workspace covers the view it has no size, and nothing would fit in it
+    const aspect = this.persp.aspect;
     const fov = MathUtils.degToRad(this.persp.fov);
     const fitH = radius / Math.sin(fov / 2);
     const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
@@ -1922,7 +1923,7 @@ export class Viewport {
     // as near as shows it all, with room for the bars at the top and bottom
     const back2 = this.camera.position.clone().sub(this.controls.target).normalize(), f = this.framing(back2, box);
     const right = this.camera.up.clone().cross(back2).normalize(), up = back2.clone().cross(right);
-    const v2 = Math.tan(MathUtils.degToRad(this.persp.fov / 2)), w = v2 * (this.renderer.domElement.clientWidth / Math.max(1, this.renderer.domElement.clientHeight));
+    const v2 = Math.tan(MathUtils.degToRad(this.persp.fov / 2)), w = v2 * this.persp.aspect;
     const dist = Math.max(...at.map((c) => { const r = c.clone().sub(f.target); return r.dot(back2) + Math.max(Math.abs(r.dot(right)) / (0.92 * w), Math.abs(r.dot(up)) / (0.8 * v2)); }));
     this.moveCamera(f.target.clone().addScaledVector(back2, Math.min(dist, f.dist)), f.target, this.camera.up.clone(), true, f.radius);
   }
