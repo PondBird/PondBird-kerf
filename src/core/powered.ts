@@ -32,6 +32,13 @@ export interface Working {
   held: Map<string, string>;
 }
 
+/** The motors of a design that a circuit in it works, by body: what they are in which circuit. */
+export function wiredMotors(doc: Doc): Map<string, { circuit: string; ref: string }> {
+  const out = new Map<string, { circuit: string; ref: string }>();
+  for (const c of doc.circuits ?? []) if (c.placed) for (const p of c.parts) if (p.body && doc.nodes[p.body]?.component) out.set(p.body, { circuit: c.id, ref: p.ref });
+  return out;
+}
+
 /** Whether a design moves without the parts that would move it. */
 export const pretends = (doc: Doc) => !!doc.physics?.pretend;
 
@@ -135,7 +142,7 @@ const hasBattery = (doc: Doc) => Object.values(doc.nodes).some((n) => n.visible 
 export function strip(doc: Doc): { doc: Doc; dropped: Joint[]; still: Joint[]; drives: Record<string, DriveSetting>; moved: Map<string, string>; /** Drawn motors with no battery. */ flat: string[] } {
   const dropped: Joint[] = [], still: Joint[] = [], drives: Record<string, DriveSetting> = {}, moved = new Map<string, string>(), flat: string[] = [];
   if (pretends(doc) || !doc.joints?.some((j) => j.drive || j.steer)) return { doc, dropped, still, drives, moved, flat };
-  const all = shafts(doc), hand = steersWith(doc);
+  const all = shafts(doc), hand = steersWith(doc), wired = wiredMotors(doc);
   const joints = doc.joints.map((j): Joint => {
     let out = j;
     if (j.steer && !hand) {
@@ -149,6 +156,8 @@ export function strip(doc: Doc): { doc: Doc; dropped: Joint[]; still: Joint[]; d
       .sort((a, b) => a.at.distanceTo(line.at) - b.at.distanceTo(line.at)) : [];
     // a servo on what it steers turns it as the wheel is turned, not to and fro by itself
     const servo = out.steer ? onLine.find((s) => s.kind === 'servo') : undefined;
+    // what a circuit works turns its joint as its code says
+    if (onLine[0] && wired.has(onLine[0].id)) { const { drive: d, steer: _, ...rest } = out, way = j.way ?? (d?.rolls ? (Math.sign(d.speed) as 1 | -1) : undefined); return { ...rest, ...(way ? { way } : {}) }; }
     if (servo) moved.set(j.id, servo.id);
     const d = out.drive;
     if (!d) return out;
@@ -216,11 +225,12 @@ function weaker(m: { rpm: number; torque: number; watts?: number }, k: Share, jo
 /** Which battery runs each motor, where nobody said, and the motors that have none. */
 function powers(doc: Doc, mech: Mechanism, more: Record<string, DriveSetting>): { run: RunSettings; lacks: Lack[]; share: Map<string, Share> } {
   const run: RunSettings = { ...(doc.run ?? {}), drives: { ...(doc.run?.drives ?? {}) }, loads: doc.run?.loads ?? {} };
-  const flat: Driver[] = [], share = new Map<string, Share>();
+  const flat: Driver[] = [], share = new Map<string, Share>(), wired = wiredMotors(doc);
   const needs = (d: Driver) => d.spec.volts ?? 0, electric = (d: Driver) => !(d.spec.kind === 'engine' && d.spec.petrol);
   for (const d of mech.drivers) {
     const s = { ...(run.drives[d.id] ?? {}), ...(more[d.id] ?? {}) };
-    if (s.power === undefined && electric(d)) {
+    if (wired.has(d.id)) s.power = 'off';
+    else if (s.power === undefined && electric(d)) {
       // a pack of about the volts it is made for, if there is one
       const far = (v: number) => Math.abs(Math.log(v / (needs(d) || v)));
       const pack = [...mech.packs].sort((a, b) => far(a.volts) - far(b.volts))[0];

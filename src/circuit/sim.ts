@@ -193,7 +193,7 @@ class BoardSim {
     this.power = BOARD_POWER[runs];
     const n = (p: string) => unit.node(part, p);
     this.gnd = n('GND'); this.core = n(this.power.core); this.usb = n(this.power.usb);
-    this.plugged = optsOf(part).usb !== 'Not plugged in' && !unit.sim.untethered;
+    this.plugged = optsOf(part).usb !== 'Not plugged in' && !unit.sim.untethered(unit.circuit);
     this.regs = this.power.regs.map(([a, b, v, drop, max, eff]) => new Reg(n(a), this.gnd, n(b), v, drop, max, eff));
     for (const q of pinsOf(part)) {
       const num = pinNumber(this.profile, [q.id, ...(q.also ?? [])]), node = unit.node(part, q.id);
@@ -310,7 +310,7 @@ class BoardSim {
 export interface SimOptions {
   makeBoard: () => Board;
   /** Set for circuits in a design being tested: nobody holds a USB cable to it. */
-  untethered?: boolean;
+  untethered?: (c: Circuit) => boolean;
   controls?: Record<string, Record<string, number>>;
 }
 
@@ -322,9 +322,8 @@ export class CircuitSim {
   /** What the world does to each part, by 'circuit/part'. */
   readonly controls: Record<string, Record<string, number>>;
   /** Motors that turn something outside: the speed it turns at, and the torque they give. */
-  readonly world = new Map<string, { speed: number | null; torque: number }>();
+  readonly world = new Map<string, { speed: number | null; amps: number; tied: number }>();
   readonly problems: SimProblem[] = [];
-  readonly untethered: boolean;
   unsettled = 0;
   /** What reached a phone paired by Bluetooth, by the module's key. */
   readonly phone = new Map<string, string>();
@@ -333,10 +332,10 @@ export class CircuitSim {
   private air: { packets: { from: string; to: string; ch: number; bytes: number[] }[] } = { packets: [] };
 
   constructor(readonly circuits: Circuit[], private readonly opts: SimOptions) {
-    this.untethered = !!opts.untethered;
     this.controls = opts.controls ?? {};
     for (const c of circuits) this.units.push(new Unit(c, this));
   }
+  untethered(c: Circuit) { return !!this.opts.untethered?.(c); }
   async load() {
     await Promise.all(this.boards.map((b) => b.load(b.unit.circuit.code[b.part.ref], this.opts.makeBoard)));
   }
@@ -366,8 +365,9 @@ export class CircuitSim {
 
   /** Runs `ms` more, in slices. */
   async step(ms = SLICE) {
-    for (let left = ms; left > 0.01; left -= SLICE) {
-      const T = Math.min(SLICE, left);
+    // equal pieces: a motor's current is its average over a whole one
+    const pieces = Math.max(1, Math.round(ms / SLICE)), T = ms / pieces;
+    for (let k = 0; k < pieces; k++) {
       await Promise.all(this.units.flatMap((u) => { const j = u.joined(); return u.boards.map((b) => b.run(T, j)); }));
       for (const u of this.units) u.electricity(T / 1000);
       this.time += T;

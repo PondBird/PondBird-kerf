@@ -16,7 +16,7 @@
  */
 import { Matrix4, Quaternion, Vector3 } from 'three';
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
-import { gearLink, trainSpeeds, type CoilRun, type PhysicsModel, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
+import { gearLink, trainSpeeds, type CoilRun, type PhysicsModel, type PhysMotor, type PhysBelt, type PhysBody, type PhysDrive, type PhysJoint, type PhysPiece } from './model';
 import { aboutAxis, principal, quatOf, type V3 } from './mass';
 import { motorPull } from '../core/mechanism';
 import { AIR, type Environment, type Prop } from './environments';
@@ -96,6 +96,22 @@ interface MotorRun {
   pull?: number;
   /** Servos that sweep: which end they are heading for. */
   sweepTo: number;
+  /** How far it has turned in its housing, rad, for motors a circuit works. */
+  turned?: number;
+}
+
+/** What a circuit gives a motor for the next piece of time. */
+export interface MotorFeed {
+  /** DC motors: the current, A, at the speed it was worked out for (rad/s), and the share of the time its coil was joined to something. */
+  amps?: number;
+  at?: number;
+  tied?: number;
+  /** Fans: the volts it gets. */
+  volts?: number;
+  /** Servos and steppers: whether it has power, where the shaft should be (rad from the start), and how fast it goes there (rad/s). */
+  on?: boolean;
+  shaft?: number;
+  speed?: number;
 }
 
 /** The hinge and slide joints of the engine can be driven and stopped at limits. */
@@ -327,7 +343,7 @@ export class PhysicsWorld {
       const ahead = new Vector3(...axis).cross(new Vector3(0, 0, 1)).multiplyScalar(way).normalize(), right = ahead.cross(new Vector3(0, 0, 1));
       all.push({ key, side: right.dot(new Vector3(at[0] - main[0], at[1] - main[1], 0)) });
     };
-    model.motors.forEach((m, i) => { if (m.way) add(`m${i}`, m.rotor, m.axis, m.way); });
+    model.motors.forEach((m, i) => { if (m.way && !m.wired) add(`m${i}`, m.rotor, m.axis, m.way); });
     model.joints.forEach((j, i) => { if (j.drive?.rolls && j.drive.mode === 'run') add(`j${i}`, j.a, j.axis, Math.sign(j.drive.speed)); });
     const far = Math.max(0, ...all.map((x) => Math.abs(x.side)));
     if (!all.some((x) => x.side > 0.3 * far) || !all.some((x) => x.side < -0.3 * far)) return;
@@ -481,9 +497,10 @@ export class PhysicsWorld {
       return Math.max(0, hi[0] - lo[0]) * Math.max(0, hi[1] - lo[1]) * Math.max(0, hi[2] - lo[2]);
     };
     const whole = b.pieces.length > 4 ? span(b.pieces) : 0;
-    const hulls: Float32Array[] = [];
+    const hulls: Float32Array[] = [], easy: { hull: Float32Array; slip: number }[] = [];
     for (const piece of b.pieces) {
       if (piece.ghost) continue;
+      if (piece.hulls && !b.fixed) { for (const h of piece.hulls) hulls.push(h.map((v, i) => v - (i % 3 === 0 ? com.x : i % 3 === 1 ? com.y : com.z))); continue; }
       const local = new Float32Array(piece.mesh.positions.length);
       for (let i = 0; i < local.length; i += 3) {
         local[i] = piece.mesh.positions[i] - com.x;
@@ -492,10 +509,12 @@ export class PhysicsWorld {
       }
       if (b.fixed) this.addShape(R.ColliderDesc.trimesh(local, piece.mesh.indices), rb, b);
       else if (b.round) continue;
+      else if (piece.slip !== undefined) for (const hull of this.chunks(local, piece.mesh.indices)) easy.push({ hull, slip: piece.slip });
       else if (piece.convex || b.whirls || span([piece]) < 0.02 * whole) hulls.push(local);
       else hulls.push(...this.chunks(local, piece.mesh.indices));
     }
     this.addHulls(hulls, rb, b);
+    for (const e of easy) { const cd = R.ColliderDesc.convexHull(e.hull); if (cd) this.addShape(cd, rb, b, e.slip); }
     if (b.round && !b.fixed) {
       // round about its axle: smooth discs, which roll without the bumps of a many-sided shape
       const axis = new Vector3(...b.round.axis).normalize();
@@ -513,10 +532,11 @@ export class PhysicsWorld {
     return [{ rb, p0: com.clone(), q0: new Quaternion() }];
   }
 
-  private addShape(cd: InstanceType<Rapier['ColliderDesc']>, rb: RigidBody, b: PhysBody) {
+  private addShape(cd: InstanceType<Rapier['ColliderDesc']>, rb: RigidBody, b: PhysBody, slip?: number) {
     // the body has its mass already
     cd.setMassProperties(0, ORIGIN, ORIGIN, { x: 0, y: 0, z: 0, w: 1 });
     cd.setFriction(b.friction).setRestitution(b.restitution).setActiveHooks(this.R.ActiveHooks.FILTER_CONTACT_PAIRS);
+    if (slip !== undefined) cd.setFriction(slip).setFrictionCombineRule(this.R.CoefficientCombineRule.Min);
     this.world.createCollider(cd, rb);
   }
 
@@ -1250,10 +1270,74 @@ export class PhysicsWorld {
     return this.motorRuns[i]?.pull ?? 0;
   }
 
+  /** What circuits give the motors they work, by index into the model's motors. Set again after every piece of time. */
+  readonly feeds = new Map<number, MotorFeed>();
+
+  /** A motor worked by a circuit: it pulls with the current it is given, or goes where it is told. */
+  private feedMotor(run: MotorRun, m: PhysMotor, dt: number) {
+    const feed = this.feeds.get(run.index);
+    const axis = this.axisOf(run.housing, run.axis0, new Vector3()), w = this.spinAbout(run.rotor, axis) - this.spinAbout(run.housing, axis);
+    run.turned = (run.turned ?? 0) + w * dt;
+    if (m.dc) {
+      const { R, ke, kt, friction, air = 0 } = m.dc;
+      // between two looks at the circuit, a motor that turns faster draws less
+      const amps = feed?.volts !== undefined ? (feed.volts - ke * w) / R : (feed?.amps ?? 0) - (feed?.tied ?? 0) * (ke / R) * (w - (feed?.at ?? w));
+      const tau = kt * amps - friction * Math.max(-1, Math.min(1, w / 2)) - air * w * Math.abs(w);
+      run.pull = tau;
+      const J = axis.clone().multiplyScalar(tau * NM * dt);
+      run.rotor.applyTorqueImpulse({ x: J.x, y: J.y, z: J.z }, true);
+      run.housing.applyTorqueImpulse({ x: -J.x, y: -J.y, z: -J.z }, true);
+      if (m.wind) {
+        const F = axis.multiplyScalar(m.wind * (this.model.env.air / AIR) * w * Math.abs(w) * dt);
+        run.housing.applyImpulseAtPoint({ x: F.x, y: F.y, z: F.z }, run.rotor.translation(), true);
+      }
+      return;
+    }
+    if (!run.joint) return;
+    const joint = run.joint as never as UnitJoint & { setMotorMaxForce(f: number): void };
+    if (m.stepper) {
+      // each step pulls the rotor to the next tooth, as long as its coils have current
+      const on = feed?.on ?? false, tau = m.stepper.torque * NM * (on ? 1 : 0.03);
+      joint.setMotorMaxForce(tau);
+      joint.configureMotorVelocity(on ? (feed!.speed ?? 0) + 12 * ((feed!.shaft ?? 0) - run.turned) : 0, tau / 0.2);
+    } else if (m.servo) {
+      const on = feed?.on ?? false;
+      joint.setMotorMaxForce(m.servo.torque * NM * (on ? 1 : 0.05));
+      if (on) run.command = feed!.shaft ?? run.command;
+      const k = (m.servo.torque * NM * (on ? 1 : 0.05)) / 0.05, I = Math.max(aboutAxis(this.model.bodies[m.rotor].mass.inertia, m.axis), 1e-6);
+      if (on) joint.configureMotor(run.command, 0, k, 2 * Math.sqrt(k * I)); else joint.configureMotorVelocity(0, k * 0.05);
+    }
+  }
+
+  /**
+   * What is in a direction from a point that goes with a body: how far, or null for nothing within `far`.
+   * The machine it is on does not count, nor does a surface so slanted that nothing comes back from it.
+   */
+  look(body: number, from: Vector3, way: Vector3, far: number, graze = 0): number | null {
+    const mine = new Set(this.model.machines.find((m) => m.includes(body)) ?? [body]), M = this.moved(body);
+    const o = from.clone().applyMatrix4(M), d = way.clone().transformDirection(M);
+    const hit = this.world.castRayAndGetNormal(new this.R.Ray({ x: o.x, y: o.y, z: o.z }, { x: d.x, y: d.y, z: d.z }), far, true, undefined, undefined, undefined, undefined, (c) => { const i = this.owner.get(c.parent()?.handle ?? -1); return i === undefined || !mine.has(i); });
+    if (!hit || (graze && Math.abs(hit.normal.x * d.x + hit.normal.y * d.y + hit.normal.z * d.z) < graze)) return null;
+    return hit.timeOfImpact;
+  }
+
+  /** Whether anything off its own body is within `r` of a point that goes with it. */
+  near(body: number, at: Vector3, r: number): boolean {
+    const p = at.clone().applyMatrix4(this.moved(body));
+    return !!this.world.intersectionWithShape({ x: p.x, y: p.y, z: p.z }, { x: 0, y: 0, z: 0, w: 1 }, new this.R.Ball(r), undefined, undefined, undefined, undefined, (c) => this.owner.get(c.parent()?.handle ?? -1) !== body);
+  }
+
+  /** How fast a body goes and turns now, in the world: mm/s and rad/s. */
+  motion(body: number): { v: Vector3; w: Vector3 } {
+    const rb = this.segs[body][0].rb, v = rb.linvel(), w = rb.angvel();
+    return { v: new Vector3(v.x, v.y, v.z), w: new Vector3(w.x, w.y, w.z) };
+  }
+
   private driveMotors(dt: number) {
     const throttle = this.throttle();
     for (const run of this.motorRuns) {
       const m = this.model.motors[run.index];
+      if (m.wired) { this.feedMotor(run, m, dt); continue; }
       if (m.dc || m.engine) {
         const axis = this.axisOf(run.housing, run.axis0, new Vector3());
         const w = this.spinAbout(run.rotor, axis) - this.spinAbout(run.housing, axis);

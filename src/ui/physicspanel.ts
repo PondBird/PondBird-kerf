@@ -10,6 +10,11 @@ import { environmentInfo } from '../physics/environments';
 import { ICONS } from './icons';
 import { lackNotice } from './lacks';
 import { placePicker } from './places';
+import { createControls } from './circuit/controls';
+import { partDef } from '../circuit/parts';
+import { isPlaced } from '../circuit/placed';
+import { SENSED } from '../circuit/rig';
+import type { Circuit } from '../circuit/types';
 import { h, svgIcon } from './dom';
 
 /** What a spring is held by, and how stiff it is. */
@@ -53,6 +58,43 @@ export function createPhysicsPanel(app: App) {
   /** The "make it move" form being filled in, for one part. */
   let making: { id: string; how: 'turns_on' | 'slides_on' | 'fixed_to'; on: string; axis: string; at: string } | null = null;
   let lastTick = 0;
+  // ---- the circuits in the design, while their code runs
+  const keyOf = (c: Circuit, ref: string) => `${c.id}/${ref}`;
+  const around = createControls({
+    get: (c, p, key, d) => app.physics.rig?.controls[keyOf(c, p.ref)]?.[key] ?? d, set: (c, p, key, v) => app.physics.rig?.sim.setControl(keyOf(c, p.ref), key, v),
+    live: (c, p) => app.physics.rig?.sim.live.get(keyOf(c, p.ref)), phone: (c, p) => app.physics.rig?.sim.phone.get(keyOf(c, p.ref)) ?? '', send: (c, p, text) => app.physics.rig?.sim.phoneSend(keyOf(c, p.ref), text),
+  });
+  let boards: { key: string; el: HTMLElement; log: HTMLElement }[] = [], faults: HTMLElement | null = null, said = 0;
+  function circuitCards(): HTMLElement[] {
+    around.clear(); boards = []; faults = null;
+    const rig = app.physics.rig, doc = app.store.doc;
+    if (!rig) return [];
+    const cards = (doc.circuits ?? []).map((c) => {
+      const here = isPlaced(doc, c), rows = around.rows(c, (p, key) => (here && (SENSED[partDef(p.type).sim] ?? []).includes(key)) || (here && key === 'load'));
+      const runs = c.parts.filter((p) => partDef(p.type).runs).map((p) => {
+        const state = h('span', { class: 'rn-kind' }), log = h('pre', { class: 'ph-serial', 'aria-label': `Messages from ${p.ref}`, hidden: true });
+        boards.push({ key: keyOf(c, p.ref), el: state, log });
+        return h('div', { class: 'ph-board' }, h('div', { class: 'rn-card-head' }, h('span', { class: 'rn-name' }, `${partDef(p.type).name.replace(/ \(.*\)$/, '')} ${p.ref}`), state), log);
+      });
+      return h('article', { class: 'rn-card ph-circuit' }, h('div', { class: 'rn-card-head' }, h('span', { class: 'rn-name' }, c.name), h('button', { class: 'btn small ghost', type: 'button', onclick: () => { app.circuits.open(c.id); app.setMode('circuit'); } }, 'Open')),
+        here ? null : h('p', { class: 'muted small' }, 'Not in the design: held in your hand.'), ...runs, ...rows);
+    });
+    faults = h('div', { 'aria-live': 'polite' });
+    return [h('h3', { class: 'rn-sub' }, 'Circuits'), ...(rig.stick ? [h('p', { class: 'muted small' }, 'The arrow keys move the joystick.')] : []), faults, ...cards];
+  }
+  function circuitTick() {
+    const rig = app.physics.rig;
+    if (!rig) return;
+    around.tick();
+    for (const b of boards) {
+      const s = rig.sim.boards.find((x) => x.key === b.key)?.status, text = app.physics.said?.get(b.key) ?? '';
+      b.el.textContent = !rig.loaded ? 'Starting' : s?.state === 'running' ? 'Running' : s?.state === 'no code' ? 'No code' : s?.state === 'no power' ? 'No power' : 'Stopped';
+      b.el.title = s?.error?.message ?? s?.errors?.[0]?.message ?? '';
+      const tail = text.split('\n').slice(-5).join('\n').trimEnd();
+      b.log.hidden = !tail; if (b.log.textContent !== tail) b.log.textContent = tail;
+    }
+    if (faults && said !== rig.problems.length) { said = rig.problems.length; faults.replaceChildren(...[checks([...new Set(rig.problems.map((x) => x.text))])].filter((x): x is HTMLUListElement => !!x)); }
+  }
 
   const fig = (label: string, value: HTMLElement | string) => h('div', { class: 'rn-fig' }, h('dt', {}, label), h('dd', {}, value));
 
@@ -182,6 +224,8 @@ export function createPhysicsPanel(app: App) {
     liveJoints.push({ id: j.id, turn, driven: d?.mode === 'run' || !d, ...(j.pedal ? { pedal: j.pedal.does } : {}), el: now, ...(d?.motor ? { motor: { most: d.motor.torque, el: pull } } : {}) });
     // turned by another part, through gears, a chain or a belt
     const pm = app.physics.model, at = pm?.joints.find((x) => x.id === j.id)?.a;
+    // turned by a motor that a circuit's code works
+    const coded = !d && at !== undefined ? pm!.motors.find((m) => m.rotor === at && m.wired)?.wired : undefined;
     const geared = !d && at !== undefined && !!pm!.links.some((l) => l.terms.some((t) => t.body === at));
     const unit = turn ? 'rpm' : 'mm/s', place = turn ? '°' : 'mm';
     const span: [number, number] = turn ? [-45, 45] : [0, 50];
@@ -200,7 +244,7 @@ export function createPhysicsPanel(app: App) {
         if (m === 'swing') x.range ??= [...span];
       }),
     },
-    ([['free', geared ? 'What it is connected to' : j.steer ? 'The steering' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
+    ([['free', coded ? `Motor ${coded.ref}, by the circuit` : geared ? 'What it is connected to' : j.steer ? 'The steering' : 'Nothing: it moves freely'], ...(turn ? [['motor', 'A motor or engine']] : []), ['run', j.way ? 'A set speed, or the arrow keys' : 'A set speed, all the time'], ['swing', 'Goes back and forth'], ['to', 'Goes to a place and stays'], ['keys', 'Keys you hold down']] as [string, string][])
       .map(([v, label]) => h('option', { value: v, selected: (d?.motor ? 'motor' : d?.mode ?? 'free') === v }, label)));
     const pedal = h('select', {
       id: `ph-pedal-${i}`,
@@ -409,6 +453,8 @@ export function createPhysicsPanel(app: App) {
     parts.push(
       h('p', { class: 'rn-intro' }, 'Parts fall, roll, bounce, spin and knock into each other as real ones would, each with its own material\'s weight, grip and bounce. Air slows them and water holds them up. What has a motor and a battery drives or flies. Drag a part to pull it about.'),
       placePicker(app), lackNotice(app, p.world?.lacks ?? []), flightCard(), checks(p.world?.remarks ?? []));
+    said = -1;
+    parts.push(...circuitCards());
     const groups = jointGroups();
     const world = [gravityField(), ...worldFields(), behind];
     // a machine is worked by its moving parts, so they come before the world they are in
@@ -436,6 +482,7 @@ export function createPhysicsPanel(app: App) {
     lastTick = t;
     const w = app.physics.world;
     clock.textContent = w ? `${w.time.toFixed(1)} s` : '';
+    circuitTick();
     if (behind) {
       const slow = !!w && app.physics.playing && w.keptUp < 0.9;
       behind.hidden = !slow;

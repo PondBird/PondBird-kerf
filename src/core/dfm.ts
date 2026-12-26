@@ -89,7 +89,7 @@ const SEVERITY_ORDER: Record<Severity, number> = { error: 0, warning: 1, info: 2
 
 /** How a body is made when nobody has said: bought parts and glass are not checked, plastics are printed, the rest machined. */
 export function defaultProcess(n: DocNode): Process {
-  if (n.component || n.cover || n.hardware || n.route || n.clip || (n.kind === 'part' && n.params.chain) || isCable(n)) return 'none';
+  if (n.component || n.cover || n.hardware || n.route || n.clip || (n.kind === 'part' && (n.params.chain || n.shape === 'electronics')) || isCable(n)) return 'none';
   const m = getMaterial(n.material);
   // blown, pressed or cut by a glazier
   if (m.group === 'Glass') return 'none';

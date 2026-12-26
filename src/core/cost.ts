@@ -27,6 +27,7 @@ import { massProperties } from './analysis';
 import { CHAINS } from './chain';
 import { getComponent, knownKg } from './components';
 import { cableType, pathLength } from './route';
+import { elecKg, elecPrice } from '../circuit/electronics';
 
 /** Batch sizes the estimate can be made for. */
 export const QUANTITIES = [1, 10, 100, 1000] as const;
@@ -211,6 +212,11 @@ function componentPrice(id: string, o: Record<string, string>, fallbackName: str
   switch (id) {
     case 'dc-motor-130': return { name: '130 size DC motor', price: 1.2, mass: 18, co2: 0.25, search: '130 DC motor' };
     case 'n20-gear-motor': return { name: `N20 gear motor, ${o.speed ?? '100'} rpm`, price: 4.5, mass: 10, co2: 0.15, search: `N20 gear motor ${o.speed ?? '100'} rpm` };
+    case 'tt-gear-motor': return { name: 'TT gear motor', price: 2, mass: 30, co2: 0.35, search: 'TT gear motor 1:48' };
+    case 'tt-wheel': return { name: 'Robot wheel, 65 mm', price: 1.2, mass: 38, co2: 0.2, search: 'TT motor wheel 65mm' };
+    case 'ball-caster': return { name: 'Ball caster', price: 1.8, mass: 12, co2: 0.08, search: 'ball caster robot' };
+    case 'mg996r-servo': return { name: 'MG996R servo', price: 7, mass: 55, co2: 0.9, search: 'MG996R servo' };
+    case 'stepper-28byj-48': return { name: '28BYJ-48 geared stepper', price: 3, mass: 34, co2: 0.5, search: '28BYJ-48 5V stepper' };
     case 'dc-motor-540': return { name: '540 size DC motor', price: 6, mass: 160, co2: 1.8, search: 'RS-540 DC motor' };
     case 'dc-motor-775': return { name: '775 size DC motor', price: 9, mass: 330, co2: 3.6, search: '775 DC motor' };
     case 'sg90-servo': return { name: 'SG90 micro servo', price: 2.5, mass: 9, co2: 0.2, search: 'SG90 servo' };
@@ -566,6 +572,11 @@ export function estimateCost(doc: Doc, engine: GeometryEngine, quantity = 1, opt
       const o = from.component.options ?? {};
       const b = componentPrice(from.component.id, o, def?.name ?? n.name);
       buy(`comp:${from.component.id}:${JSON.stringify(Object.entries(o).sort())}`, id, b, 1, def?.category === 'Frame' ? 'Bought, cut to length' : 'Bought');
+      continue;
+    }
+    if (from.kind === 'part' && from.shape === 'electronics') {
+      const p = from.params, price = elecPrice(p), g = elecKg(p) * 1000;
+      buy(`elec:${JSON.stringify([p.board, p.parts])}`, id, { name: n.name, price, mass: g, co2: 0.3 + g * 0.03, search: '', detail: `${p.board ? 'the board and ' : ''}${p.parts!.length} part${p.parts!.length === 1 ? '' : 's'}` }, 1);
       continue;
     }
     const solid = opts.solids?.get(id) ?? engine.localSolid(doc, id);

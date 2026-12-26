@@ -1,6 +1,5 @@
 /** The left side of the Circuit workspace: parts to add, the settings of what is selected, the board's settings, and the world around a running circuit. */
 import { startCode } from '../../circuit/code-starts';
-import { CONTROLS, KEYPAD_KEYS, REMOTE_KEYS, type ControlDef } from '../../circuit/devices';
 import { gerberZip, bomCsv, partsCost, partsList } from '../../circuit/gerber';
 import { addPart, benchSpot, cleanOptions, disconnect, freeSpot, getPart, onBench, placeOf, renamePart, WIRE_COLORS } from '../../circuit/model';
 import { CIRCUIT_PARTS, optsOf, partDef, pinsOf } from '../../circuit/parts';
@@ -12,11 +11,11 @@ import type { Vec2 } from '../../core/types';
 import { download, safeName } from '../../core/export';
 import { h, svgIcon } from '../dom';
 import { ICONS } from '../icons';
+import { createControls } from './controls';
 import { placeOnPcb } from './pcb-view';
 import { topView } from './top-view';
 import { amps } from './view3d';
 
-export const partTitle = (p: CircuitPart) => p.name ?? partDef(p.type).name.replace(/ \(.*\)$/, '');
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const POPULAR = ['arduino-nano', 'esp32', 'pi-pico', 'resistor', 'led', 'button', 'potentiometer', 'battery', 'dc-motor', 'servo', 'breadboard'];
 
@@ -44,7 +43,7 @@ export function turnSelected(session: CircuitSession, pcb: boolean, flat: boolea
 export interface CircuitPanel { el: HTMLElement; render(): void; tick(): void; focusSearch(): void }
 export function createCircuitPanel(session: CircuitSession, where: () => { flat?: Vec2; bench?: Vec2 }): CircuitPanel {
   const top = h('section', { class: 'ckt-top' }), props = h('section', { class: 'ckt-props' }), el = h('div', { class: 'ckt-panel' }, top, props);
-  let category: PartCategory | 'Common' = 'Common', query = '', stampTop = '', stampProps = '', readouts: (() => void)[] = [], controls: (() => void)[] = [];
+  let category: PartCategory | 'Common' = 'Common', query = '', stampTop = '', stampProps = '', readouts: (() => void)[] = [];
 
   // ------------------------------------------------------------ parts to add
   const search = h('input', { type: 'search', class: 'lib-search', placeholder: 'Search parts, such as "sonar" or "5V"', 'aria-label': 'Search circuit parts', autocomplete: 'off' });
@@ -66,24 +65,12 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
   renderList();
 
   // ------------------------------------------------------------ the world around it, while it runs
-  function control(c: Circuit, p: CircuitPart, d: ControlDef): HTMLElement {
-    const get = () => session.control(p.ref, d.key, d.default), set = (v: number) => session.setControl(p.ref, d.key, v), id = `ckt-${c.id}-${p.ref}-${d.key}`;
-    if (d.kind === 'press') { const b = h('button', { class: 'btn small', type: 'button' }, d.key === 'sw' ? 'Press the stick' : 'Press'); const go = (on: boolean) => (e: Event) => { if ('key' in e && ![' ', 'Enter'].includes((e as KeyboardEvent).key)) return; e.preventDefault(); set(on ? 1 : 0); }; b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); set(1); }); b.addEventListener('pointerup', go(false)); b.addEventListener('pointercancel', go(false)); b.addEventListener('keydown', go(true)); b.addEventListener('keyup', go(false)); controls.push(() => b.classList.toggle('active', !!get())); return b; }
-    if (d.kind === 'toggle') { const box = h('input', { type: 'checkbox', id, checked: !!get(), onchange: () => set(box.checked ? 1 : 0) }); controls.push(() => { box.checked = !!get(); }); return h('label', { class: 'ckt-check' }, box, d.label); }
-    if (d.kind === 'keys') { const keys = partDef(p.type).sim === 'keypad' ? KEYPAD_KEYS.map((k, i) => [k, i] as const) : REMOTE_KEYS.map(([k], i) => [k, i] as const); return h('div', { class: `ckt-keys${keys.length > 16 ? ' remote' : ''}`, role: 'group', 'aria-label': d.label }, keys.map(([k, i]) => { const b = h('button', { class: 'btn small', type: 'button' }, k); b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); set(i); }); for (const n of ['pointerup', 'pointercancel']) b.addEventListener(n, () => set(-1)); b.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); set(i); } }); b.addEventListener('keyup', () => set(-1)); return b; })); }
-    const out = h('output', { for: id }), slide = h('input', { type: 'range', id, min: String(d.min), max: String(d.max), step: String(d.step), oninput: () => { set(Number(slide.value)); say(); } }), say = () => { const v = get(); if (document.activeElement !== slide || Number(slide.value) !== v) slide.value = String(v); out.textContent = `${v}${d.unit && !/^[%°]/.test(d.unit) ? ' ' : ''}${d.unit ?? ''}`; };
-    say(); controls.push(say); const back = d.key === 'x' || d.key === 'y'; if (back) for (const n of ['pointerup', 'keyup']) slide.addEventListener(n, () => { if (n === 'pointerup') { set(0); say(); } });
-    return h('div', { class: 'ckt-slide' }, h('label', { for: id }, d.label), slide, out);
-  }
-  function screen(p: CircuitPart): HTMLElement | null {
-    const sim = partDef(p.type).sim;
-    if (sim === 'lcd' || sim === 'lcd-i2c') { const pre = h('pre', { class: `ckt-lcd${sim === 'lcd-i2c' ? ' blue' : ''}` }); readouts.push(() => { const t = (session.live(p.ref)?.text ?? '').split('\n'); pre.textContent = `${(t[0] ?? '').padEnd(16)}\n${(t[1] ?? '').padEnd(16)}`; }); return pre; }
-    if (sim === 'oled') { const cv = h('canvas', { class: 'ckt-oled', width: 128, height: 64, role: 'img', 'aria-label': `What ${p.ref} shows` }); let had = '-'; readouts.push(() => { const b = session.live(p.ref)?.bitmap ?? ''; if (b === had) return; had = b; const g = cv.getContext('2d')!; g.fillStyle = '#05080c'; g.fillRect(0, 0, 128, 64); g.fillStyle = '#cfe9ff'; for (let i = 0; i < b.length; i++) { const v = parseInt(b[i], 16); for (let k = 0; k < 4; k++) if (v & (8 >> k)) g.fillRect(((i % 32) * 4) + k, Math.floor(i / 32), 1, 1); } }); return cv; }
-    if (sim === 'hc05') { const log = h('pre', { class: 'ckt-phone', 'aria-label': 'Received on the phone' }), text = h('input', { type: 'text', placeholder: 'Send from a phone', 'aria-label': `Send to ${p.ref} from a phone` }); readouts.push(() => { log.textContent = session.sim?.phone.get(session.key(p.ref)) ?? ''; }); return h('form', { class: 'ckt-send', onsubmit: (e: Event) => { e.preventDefault(); session.sim?.phoneSend(session.key(p.ref), text.value); text.value = ''; } }, log, h('div', { class: 'ckt-send-row' }, text, h('button', { class: 'btn small', type: 'submit' }, 'Send'))); }
-    return null;
-  }
+  const world = createControls({
+    get: (_c, p, key, d) => session.control(p.ref, key, d), set: (_c, p, key, v) => session.setControl(p.ref, key, v), live: (_c, p) => session.live(p.ref),
+    phone: (_c, p) => session.sim?.phone.get(session.key(p.ref)) ?? '', send: (_c, p, text) => session.sim?.phoneSend(session.key(p.ref), text),
+  });
   function around(c: Circuit): HTMLElement {
-    const rows = c.parts.map((p) => { const defs = CONTROLS[partDef(p.type).sim] ?? [], s = screen(p); return defs.length || s ? h('div', { class: 'ckt-control' }, h('div', { class: 'ckt-control-name' }, h('strong', {}, p.ref), h('span', {}, partTitle(p))), s, defs.map((d) => control(c, p, d))) : null; }).filter(Boolean) as HTMLElement[];
+    const rows = world.rows(c);
     return h('div', { class: 'ckt-library' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Controls')), h('div', { class: 'ckt-controls' }, rows.length ? rows : h('p', { class: 'hint' }, 'Nothing here to press or turn. Add a button, a knob or a sensor to give the circuit something to react to.')));
   }
 
@@ -141,13 +128,13 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
   function render() {
     const c = session.current, mode = session.running ? 'run' : session.view === 'pcb' && c?.pcb ? 'pcb' : 'parts';
     const now = JSON.stringify([mode, c?.id, mode === 'run' ? c?.parts.map((p) => [p.ref, p.type, p.name]) : mode === 'pcb' ? [c?.pcb, c?.parts.map((p) => [p.type, p.opts])] : '']);
-    if (now !== stampTop) { stampTop = now; controls = []; readoutsTop = []; const keep = readouts; readouts = []; top.replaceChildren(mode === 'run' ? around(c!) : mode === 'pcb' ? boardSettings(c!) : library); readoutsTop = readouts; readouts = keep; }
+    if (now !== stampTop) { stampTop = now; world.clear(); readoutsTop = []; const keep = readouts; readouts = []; top.replaceChildren(mode === 'run' ? around(c!) : mode === 'pcb' ? boardSettings(c!) : library); readoutsTop = readouts; readouts = keep; }
     const at = JSON.stringify([c?.id, session.view, session.selected, session.parts.map((r) => c?.parts.find((p) => p.ref === r)), session.wire, c?.wires.length, c?.parts.length, session.look, session.parts.length === 1 ? [c?.pcb?.places[session.parts[0]], c?.pcb?.off, [...session.nets.list.map((q) => q.pins.length)]] : 0]);
     if (at !== stampProps) { stampProps = at; readouts = []; const scroll = props.scrollTop; props.replaceChildren(...selected(c)); props.scrollTop = scroll; }
     tick();
   }
   let readoutsTop: (() => void)[] = [];
-  function tick() { for (const f of readoutsTop) f(); for (const f of readouts) f(); for (const f of controls) f(); }
+  function tick() { for (const f of readoutsTop) f(); for (const f of readouts) f(); world.tick(); }
   return { el, render, tick, focusSearch: () => { search.focus(); search.select(); } };
 }
 

@@ -8,6 +8,7 @@ import type { Doc } from '../core/types';
 import { makeBoard } from '../twin/board';
 import { addPart, cleanCircuit, connect, getPart, layOutBench, netsOf, newCircuit, removePart, type Nets } from './model';
 import { route } from './pcb';
+import { refreshPlaced, takeOut } from './placed';
 import { drawing, type Drawing } from './schematic';
 import { CircuitSim, SLICE } from './sim';
 import type { Circuit, PinRef } from './types';
@@ -82,14 +83,14 @@ export class CircuitSession {
   freeName(base: string): string { const had = new Set(this.list.map((c) => c.name)); if (!had.has(base)) return base; for (let i = 2; ; i++) if (!had.has(`${base} ${i}`)) return `${base} ${i}`; }
   remove() {
     const c = this.current; if (!c) return;
-    this.host.store.apply('Delete circuit', (d) => { d.circuits = d.circuits?.filter((q) => q.id !== c.id); if (!d.circuits?.length) delete d.circuits; });
+    this.host.store.apply('Delete circuit', (d) => { const gone = d.circuits?.find((q) => q.id === c.id); if (gone?.placed) takeOut(d, gone); d.circuits = d.circuits?.filter((q) => q.id !== c.id); if (!d.circuits?.length) delete d.circuits; });
     this.id = null; this.selected = null; this.view = 'circuit'; this.host.emit();
   }
 
   /** Changes the open circuit as one step of undo. Says what is wrong when it cannot be done. */
   edit<T>(label: string, fn: (c: Circuit) => T): T | undefined {
     const id = this.ensure().id;
-    return this.host.tryApply(label, (d) => { const c = d.circuits!.find((q) => q.id === id)!, r = fn(c); layOutBench(c); return r; });
+    return this.host.tryApply(label, (d) => { const c = d.circuits!.find((q) => q.id === id)!, r = fn(c); layOutBench(c); refreshPlaced(d, c); return r; });
   }
 
   deleteParts(refs: string[]) {

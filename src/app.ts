@@ -7,6 +7,9 @@ import {
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
 import { CircuitSession } from './circuit/session';
+import { CircuitRig, hasCircuits } from './circuit/rig';
+import { makeBoard } from './twin/board';
+import { placeDialog } from './ui/circuit/place-dialog';
 import { addJointsTo, removeJoints } from './core/jointing';
 import { isLink } from './core/links';
 import { checkBuild, isMachine } from './core/clashes';
@@ -82,6 +85,10 @@ interface PhysicsView {
   loading: boolean;
   model: PhysicsModel | null;
   world: PhysicsWorld | null;
+  /** The circuits in the design, running their code. */
+  rig?: CircuitRig | null;
+  /** What each of their boards has sent over serial, by 'circuit/part'. */
+  said?: Map<string, string>;
   /** Keys and pad buttons held down to work the machine: up, down, left, right and letters. */
   held: Set<string>;
   /** The arrow keys have been used, so the wheels do what they say instead of running by themselves. */
@@ -536,7 +543,7 @@ export class App {
   // ------------------------------------------------------------------ modes
 
   /** Puts the open circuit, or its board, in the 3D design. */
-  placeCircuit() { toast('Not built yet'); }
+  placeCircuit() { placeDialog(this); }
 
   setMode(mode: Mode) {
     if (this.mode === mode) return;
@@ -752,6 +759,8 @@ export class App {
     const p = this.physics;
     if (this.mode !== 'physics') {
       this.viewport.setPhysicsMode(false);
+      p.rig?.dispose();
+      p.rig = null;
       p.world?.dispose();
       p.world = null;
       p.model = null;
@@ -783,7 +792,7 @@ export class App {
     }
     const doc = this.store.doc;
     const set = physicsSettings(doc);
-    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null, doc.links ?? null, pretends(doc), set.environment ?? 'grid', set.air ?? true, set.wind ?? null]);
+    const stamp = JSON.stringify([doc.order, doc.nodes, doc.run ?? null, set.floor, set.bodies, doc.joints ?? null, doc.links ?? null, pretends(doc), set.environment ?? 'grid', set.air ?? true, set.wind ?? null, hasCircuits(doc) ? doc.circuits!.map((c) => [c.id, c.parts, c.wires, c.code]) : 0]);
     if (!p.world || stamp !== p.stamp) this.buildPhysics(stamp);
     p.world?.setGravity(set.gravity);
     this.viewport.setPhysicsPlayback(p.playing, set.speed ?? 1);
@@ -798,6 +807,8 @@ export class App {
     p.world = null;
     p.model = null;
     p.stamp = stamp;
+    p.rig?.dispose();
+    p.rig = null;
     if (!p.engine || !p.World) return;
     try {
       p.model = buildPhysicsModel(this.store.doc, this.engine);
@@ -806,7 +817,8 @@ export class App {
       p.error = null;
       // the camera goes along with what flies or is blown along too
       p.model.driven ??= p.world.leader;
-      this.viewport.showPhysics(p.model, p.world);
+      p.rig = this.startCircuits(p.model, p.world);
+      this.viewport.showPhysics(p.model, p.world, p.rig);
       // a machine with a throttle pedal waits for a foot on it
       if (this.pedals().up && !p.byItself) p.driving = true;
       this.viewport.setPhysicsFollow(p.follow);
@@ -815,6 +827,16 @@ export class App {
       p.error = `This design could not be set up for physics: ${e instanceof Error ? e.message : String(e)}`;
       console.error(e);
     }
+  }
+
+  /** Switches on the circuits that are in the design, so their code works its motors. */
+  private startCircuits(model: PhysicsModel, world: PhysicsWorld): CircuitRig | null {
+    const doc = this.store.doc;
+    if (!hasCircuits(doc)) return null;
+    const said = this.physics.said = new Map<string, string>();
+    const rig = new CircuitRig(doc, model, world, { makeBoard, controls: this.circuits.controls, onSerial: (key, text) => { said.set(key, ((said.get(key) ?? '') + text).slice(-4000)); } });
+    rig.load().then(() => { if (!rig.disposed) this.emit(); }).catch((e) => { console.error(e); this.physics.error = `The circuits could not start: ${e instanceof Error ? e.message : String(e)}`; this.emit(); });
+    return rig;
   }
 
   /** The arrow key that presses a pedal of the machine, and what each pedal does. */
@@ -843,8 +865,9 @@ export class App {
     const joints = this.physics.model?.joints ?? [], world = this.physics.world;
     if (world?.flight.crafts.length && FLY_KEYS.has(key)) return true;
     if (world?.flight.thrusters.length && (key === 'up' || key === 'down')) return true;
+    if (this.physics.rig?.stick && ['up', 'down', 'left', 'right'].includes(key)) return true;
     if (key === 'left' || key === 'right') { if (world?.turnsBySides) return true; }
-    if (key === 'up' || key === 'down') return this.pedals()[key] || joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way);
+    if (key === 'up' || key === 'down') return this.pedals()[key] || joints.some((j) => j.drive?.rolls) || !!this.physics.model?.motors.some((m) => m.way && !m.wired);
     if (key === 'left' || key === 'right') return joints.some((j) => j.steer || j.knuckle);
     return joints.some((j) => j.drive?.keys?.includes(key));
   }
@@ -875,6 +898,7 @@ export class App {
     const on = (k: string) => (p.held.has(k) ? 1 : 0);
     c.drive = p.driving ? on('up') - on('down') : null;
     c.steer = on('right') - on('left');
+    p.rig?.push(c.steer, on('up') - on('down'));
     c.keys.clear();
     for (const k of p.held) c.keys.add(k);
   }

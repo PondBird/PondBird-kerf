@@ -1,5 +1,6 @@
 /** The board layout: copper on both sides, pads, printed names and what is not joined yet. Parts are dragged about and the tracks laid again. */
-import { boardOutline, silkLines } from '../../circuit/gerber';
+import { silkLines } from '../../circuit/gerber';
+import { boardOutline } from '../../circuit/outline';
 import { airwires, checkPcb, footprint, padsOf, route, type PcbIssue } from '../../circuit/pcb';
 import { partDef } from '../../circuit/parts';
 import type { CircuitSession } from '../../circuit/session';

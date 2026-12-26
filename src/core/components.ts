@@ -15,6 +15,7 @@ import { pitchRadius } from './chain';
 import { holeSpec } from './holes';
 import { AIR_COMPONENTS } from './air-components';
 import { DRIVE_COMPONENTS } from './drive-components';
+import { CIRCUIT_COMPONENTS } from './circuit-components';
 import { SCREW, SPRING } from './screw-spring';
 import { STEEL, block, body, cut, cyl, finish, hexagon, join, part, rotor, round } from './component-kit';
 
@@ -1005,6 +1006,7 @@ export const COMPONENTS: ComponentDef[] = [
   },
   ...DRIVE_COMPONENTS,
   ...AIR_COMPONENTS,
+  ...CIRCUIT_COMPONENTS,
 ];
 
 const byId = new Map(COMPONENTS.map((c) => [c.id, c]));

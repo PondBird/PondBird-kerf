@@ -6,6 +6,7 @@ import { buildProgram } from './core/program';
 import type { Doc } from './core/types';
 import { airboatDoc, quadcopterDoc } from './flyers';
 import { KART } from './kart';
+import { robotCarDoc } from './robot-car';
 
 /**
  * NEMA 17 stepper motor mount: a base plate with adjustment slots, an upright
@@ -194,7 +195,7 @@ export interface Template {
   id: string;
   name: string;
   summary: string;
-  icon: 'box' | 'gear' | 'stress' | 'belt' | 'orbit' | 'propeller';
+  icon: 'box' | 'gear' | 'stress' | 'belt' | 'orbit' | 'propeller' | 'circuit';
   build: () => Doc;
 }
 
@@ -204,6 +205,7 @@ export const TEMPLATES: Template[] = [
   { id: 'gear-drive', name: 'Battery gear drive', summary: 'A small DC motor on two AA cells turns a 12:36 gear pair. Open Run to watch it go.', icon: 'gear', build: gearDriveDoc },
   { id: 'belt-conveyor', name: 'Belt conveyor', summary: 'A gear motor drives a belt round two rollers. Open Simulate to watch it carry two parcels.', icon: 'belt', build: beltConveyorDoc },
   { id: 'model-car', name: 'Car you can drive', summary: 'Two gear motors on four AA cells turn the back wheels and a servo steers the front. Open Simulate and drive it with the arrow keys.', icon: 'orbit', build: modelCarDoc },
+  { id: 'robot-car', name: 'Robot car with its own code', summary: 'A circuit board with an Arduino, a motor driver and a distance sensor drives two gear motors. Open Simulate: it runs its code and turns away from what is in front.', icon: 'circuit', build: robotCarDoc },
   { id: 'go-kart', name: 'Go-kart with an engine', summary: 'Built from parts you can buy: a 212 cc engine, clutch and chain turn the rear axle, 12 to 60 teeth. Open Simulate and drive it.', icon: 'orbit', build: goKartDoc },
   { id: 'quadcopter', name: 'Quadcopter drone', summary: 'Four brushless motors, 10 inch propellers and a flight controller. Open Simulate: it takes off, hovers, and you fly it.', icon: 'propeller', build: quadcopterDoc },
   { id: 'airboat', name: 'Airboat', summary: 'A hollow hull that floats, pushed by a propeller and steered by a rudder. Open Simulate and drive it on the water.', icon: 'propeller', build: airboatDoc },

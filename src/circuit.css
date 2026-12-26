@@ -233,3 +233,20 @@
 }
 @media (pointer: coarse) { .ckt-item { padding: 9px 8px; } .ckt-grip { height: 16px; top: -8px; } }
 @media (prefers-reduced-motion: reduce) { .ckt-dock-head > .icon-btn .icon { transition: none; } }
+
+/* ------------------------------------------------------------------ circuits in a design: the dialog, and Simulate */
+.dialog.place-circuit form { width: min(480px, 92vw); }
+.place-ways { display: grid; gap: 8px; }
+.place-as { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); cursor: pointer; }
+.place-as:has(input:checked) { border-color: var(--blue-line); background: var(--blue-wash); }
+.place-as input { margin: 3px 0 0; accent-color: var(--blue); }
+.place-as span { display: grid; gap: 1px; }
+.place-as strong { font-weight: 600; }
+.place-as small { color: var(--text-2); font-size: 12px; }
+.place-list { list-style: none; margin: 0; padding: 0; display: grid; max-height: 34vh; overflow: auto; border-top: 1px solid var(--line); }
+.place-list li { display: flex; justify-content: space-between; gap: 12px; padding: 7px 2px; border-bottom: 1px solid var(--line); }
+.place-list label { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex: 1; }
+.place-list select { max-width: 55%; }
+.ph-board { display: grid; gap: 5px; }
+.ph-serial { margin: 0; padding: 6px 8px; max-height: 92px; overflow: auto; font: 11.5px/1.45 var(--mono, ui-monospace, monospace); background: #10151d; color: #cfe3f5; border-radius: 6px; white-space: pre-wrap; }
+.ph-circuit .ckt-control { border-top: 1px solid var(--line); border-bottom: 0; padding: 9px 0 0; }

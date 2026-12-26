@@ -10,6 +10,7 @@ import { cornerRadii, sheetOf } from './bends';
 import { textStrokes } from './font';
 import { applyEdgeMods } from './edges';
 import { sculptSolid } from './sculpt';
+import { elecSolid } from '../circuit/electronics';
 import {
   alignOutline, centreLine, cleanOutline, cross3, dot3, extendPath, pathFrames, resampleOutline, sharpestTurn, smoothProfile, trimPath, unit3,
 } from './curves';
@@ -502,6 +503,8 @@ export function buildPart(node: PartNode): Manifold {
         return loftSolid(p, keep);
       case 'sculpt':
         return sculptSolid(kernel(), p.items!, p.blend ?? 0, p.detail ?? 0);
+      case 'electronics':
+        return elecSolid(kernel(), p);
       case 'thread': {
         // wound longer than it is, then turned down to its length, its far end tapered so it finds the hole
         const d = p.diameter!, L = p.length!, taper = Math.min(THREAD_DEPTH * p.pitch! * 1.15, d / 4, L / 3);

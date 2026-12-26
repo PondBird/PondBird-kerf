@@ -31,16 +31,23 @@ export type ShapeType =
   | 'sculpt'
   | 'thread'
   | 'spring'
-  | 'sheet';
+  | 'sheet'
+  | 'electronics';
 
 /**
  * Shapes that can be added directly. A sweep (a cable) is made by Route, along the path it
- * finds; a belt by Belt, round the pulleys it wraps; a thread and a spring come with their components.
+ * finds; a belt by Belt, round the pulleys it wraps; a thread and a spring come with their components;
+ * electronics from Circuit Build.
  */
 export const SHAPE_TYPES: ShapeType[] = [
   'box', 'cylinder', 'tube', 'cone', 'sphere', 'torus', 'slot', 'hole', 'gear', 'extrude', 'revolve',
   'wedge', 'pyramid', 'polygon', 'star', 'text', 'section', 'pipe', 'loft', 'profile_sweep', 'sculpt', 'sheet',
 ];
+
+/** A circuit part in an electronics body: a type of the parts catalogue, its choices, and where its middle stands in the body. */
+export interface ElecPart { ref: string; type: string; opts?: Record<string, string>; at: Vec3; turn?: 0 | 90 | 180 | 270 }
+/** A printed circuit board, centred on the body's origin with its underside at z 0. Holes are [x, y, diameter]. */
+export interface ElecBoard { width: number; height: number; corner: number; color: string; holes: Vec3[] }
 
 /** A pipe's ends: open, sealed flat, or domed. */
 export type PipeEnds = 'open' | 'closed' | 'round';
@@ -203,6 +210,10 @@ export interface ShapeParams {
   blend?: number;
   /** Sculpt: the size of its grid, mm (0: a ninetieth of its length). Finer shows smaller things and takes longer. */
   detail?: number;
+  /** Electronics: the circuit it comes from, what is on it, and its circuit board if it has one (see circuit/electronics). */
+  circuit?: string;
+  parts?: ElecPart[];
+  board?: ElecBoard;
 }
 
 export type CombineOp = 'union' | 'subtract' | 'intersect';

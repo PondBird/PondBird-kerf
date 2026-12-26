@@ -26,7 +26,8 @@ import { getMaterial, SOFT_E, surfaceOf } from '../core/materials';
 import { componentOf, CONVEYOR_TOP, knownKg } from '../core/components';
 import { topLevelOf, worldMatrix } from '../core/doc';
 import { dcModel, stepperTorque, withoutRotors, TOUCH, type DcModel } from '../core/mechanism';
-import { whatWorks, type Lack, type Working } from '../core/powered';
+import { whatWorks, wiredMotors, type Lack, type Working } from '../core/powered';
+import { elecHulls } from '../circuit/electronics';
 import { pinPairs } from '../core/linkage';
 import { pressed } from '../core/jointmotion';
 import { rigidSets } from '../core/joints';
@@ -64,6 +65,10 @@ export interface PhysPiece {
   convex: boolean;
   /** Weighs but does not collide: a belt, whose moving runs do the touching. */
   ghost?: boolean;
+  /** The plain shapes it knocks against, by their corners, when those are known without working them out. */
+  hulls?: Float32Array[];
+  /** How much it grips what it slides on, when that is less than its material would. */
+  slip?: number;
 }
 
 /** A coil spring: it squashes between its two ends, each held by the body it touches. */
@@ -189,6 +194,8 @@ export interface PhysMotor {
   way?: 1 | -1;
   /** A fan: how hard the air it moves pushes it along its axis, kg·mm/s² per (rad/s)². */
   wind?: number;
+  /** Worked by a circuit in the design: which part it is there, and the volts it is made for. */
+  wired?: { circuit: string; ref: string; volts: number };
 }
 
 export interface PhysGear {
@@ -640,6 +647,9 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
         const solid = solids.get(id)!;
         const piece: PhysPiece = { id, role: 'body', node: id, mesh: meshOf(solid, moved), convex: isBeltPart(id) || isConvex(solid) };
         if (isBeltPart(id)) piece.ghost = true;
+        if (n.kind === 'part' && n.shape === 'electronics') piece.hulls = elecHulls(n.params, moved ? moved.clone().multiply(worldMatrix(doc, id)) : worldMatrix(doc, id));
+        // its ball turns every way in its cup, so it slides over the ground
+        if (n.component?.id === 'ball-caster') piece.slip = 0.03;
         const real = set(id).mass ?? knownKg(doc, id);
         const density = real ? (real / Math.max(1e-9, solid.volume())) * 1e6 : densityOf(doc, id, n);
         addPiece(piece, density, n.material);
@@ -748,7 +758,7 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
     };
 
     // ---------------------------------------------------------------- motors
-    const motors: PhysMotor[] = [];
+    const motors: PhysMotor[] = [], wired = wiredMotors(design);
     let maxOmega = 0;
     /** How fast each motor may turn something. */
     const fast = new Map<PhysMotor, number>();
@@ -763,7 +773,8 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
       const powered = !!st && st.status !== 'off' && st.volts > 0;
       const volts = powered ? st.volts * (drive.reverse ? -1 : 1) : 0;
       const m: PhysMotor = { driver: d.id, name: d.name, kind: d.spec.kind, rotor, housing, axis: v3(d.axis.dir), at: v3(d.axis.origin), volts };
-      const spec = d.spec;
+      const spec = d.spec, own = wired.get(d.id);
+      if (own) m.wired = { ...own, volts: spec.volts ?? 0 };
       if (spec.kind === 'engine') {
         if (design.run?.drives[d.id]?.power === 'off') notes.push(`${d.name} is switched off in Run, so it turns nothing.`);
         // a joint on its shaft has what it gives already
@@ -775,7 +786,7 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
         upTo(m, spec.rpm * RPM);
       } else if (spec.kind === 'dc') {
         m.dc = dcModel(spec);
-        upTo(m, spec.rpm * RPM * Math.abs(volts) / spec.volts);
+        upTo(m, own ? spec.rpm * RPM * 1.4 : spec.rpm * RPM * Math.abs(volts) / spec.volts);
       } else if (spec.kind === 'fan') {
         // a fan's speed follows the supply: a stiff motor with the fan's rated speed and current
         const w0 = spec.rpm * RPM, k = (spec.volts * 0.75) / w0;
@@ -788,11 +799,11 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
         upTo(m, w0);
       } else if (spec.kind === 'stepper') {
         const rpm = powered ? drive.rpm ?? 60 : 0;
-        m.stepper = { omega: rpm * RPM, torque: stepperTorque(spec, Math.abs(rpm), st?.volts ?? 0) };
-        upTo(m, Math.abs(rpm) * RPM);
+        m.stepper = { omega: rpm * RPM, torque: own ? 0.85 * spec.holdingTorque : stepperTorque(spec, Math.abs(rpm), st?.volts ?? 0) };
+        upTo(m, own ? 30 : Math.abs(rpm) * RPM);
       } else if (spec.kind === 'servo') {
         const target = ((drive.angle ?? 90) - 90) * (Math.PI / 180);
-        m.servo = { target, sweep: !!drive.sweep, torque: powered ? spec.stallTorque : 0, omega: spec.rpm * RPM };
+        m.servo = { target, sweep: !!drive.sweep, torque: powered || own ? spec.stallTorque : 0, omega: spec.rpm * RPM };
       }
       motors.push(m);
     }
@@ -895,7 +906,7 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
       const g = mech.groups[d.group];
       const t = g && mech.trains[g.train];
       if (!t) continue;
-      const w = m.engine ? Math.abs(m.engine.speed) : m.dc ? Math.abs(m.volts) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
+      const w = m.engine ? Math.abs(m.engine.speed) : m.dc ? (m.wired ? 1.4 * m.wired.volts : Math.abs(m.volts)) / Math.max(m.dc.ke, 1e-9) : m.stepper ? Math.abs(m.stepper.omega) : m.servo ? m.servo.omega : 0;
       for (const gi of t.groups) upTo(m, w * Math.abs(mech.groups[gi].ratio / (g.ratio || 1)));
     }
     for (const b of bodies) if (b.spin) maxOmega = Math.max(maxOmega, Math.abs(b.spin.omega));
@@ -991,7 +1002,7 @@ export function buildPhysicsModel(design: Doc, engine: GeometryEngine, works: Wo
     const gravity = Math.max(0, settings.gravity);
     if (gravity > 0 && !bodies.some((b) => b.fixed) && floor === null) notes.push('Nothing holds the design and there is no floor, so it falls. Turn the floor on, or select a part and choose Fixed in place.');
     for (const t of mech.trains) if (t.jammed) notes.push(t.jammed);
-    for (const m of motors) if (m.volts === 0 && (m.kind === 'dc' || m.kind === 'fan') && design.run?.drives[m.driver]?.power !== undefined) notes.push(`${m.name} has no power. Wire it in Run.`);
+    for (const m of motors) if (m.volts === 0 && !m.wired && (m.kind === 'dc' || m.kind === 'fan') && design.run?.drives[m.driver]?.power !== undefined) notes.push(`${m.name} has no power. Wire it in Run.`);
 
     const rolls = joints.find((j) => j.drive?.rolls || j.steer)?.a ?? motors.find((m) => m.way)?.rotor;
     const goes = rolls !== undefined ? machines.find((m) => m.includes(rolls)) : undefined;

@@ -25,6 +25,8 @@ import { Scenery } from './scenery';
 import { GroundGrid } from './groundgrid';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
+import { Leads, dressKey, makeDress, type Dress } from './dress';
+import type { CircuitRig } from '../circuit/rig';
 import { PhysicsView } from './physicsview';
 import { ExplodeView } from './explodeview';
 import type { PhysicsModel } from '../physics/model';
@@ -76,6 +78,8 @@ interface BodyObj {
   isCutter: boolean;
   /** See-through mode: a depth-only copy (so front edges are drawn strong) and the hidden edges, drawn faint. */
   see?: { depth: Mesh; hidden: LineSegments };
+  /** Electronics in their own colours, drawn in place of the plain solid. */
+  dress?: Dress;
 }
 
 /** How solid a body looks in see-through mode. */
@@ -209,7 +213,7 @@ export class Viewport {
     this.ground.receiveShadow = true;
     this.scene.add(this.ground);
 
-    this.scene.add(this.grid, this.world, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup);
+    this.scene.add(this.grid, this.world, this.leads.root, this.dims, this.measureGroup, this.highlightGroup, this.dfmGroup, this.toolLayer, this.gridGroup);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -379,6 +383,7 @@ export class Viewport {
           if (m.opacity) mat.userData.clear = m.opacity;
         }
       }
+      this.dressBody(n, b);
       b.group.visible = n.visible;
       this.styleBody(id, b);
       this.placeGroup(b.group, n);
@@ -392,6 +397,7 @@ export class Viewport {
         (b.see.depth.material as Material).dispose();
         (b.see.hidden.material as Material).dispose();
       }
+      b.dress?.dispose();
       this.bodies.delete(id);
     }
     for (const [k, e] of this.geoCache) {
@@ -401,6 +407,7 @@ export class Viewport {
         this.geoCache.delete(k);
       }
     }
+    this.leads.build(doc, (id) => this.bodies.get(id)?.group.matrixWorld ?? null, (id) => topLevelOf(doc, id));
     this.explodeView?.afterSync();
     this.updateGround();
     this.runView?.afterSync();
@@ -408,10 +415,29 @@ export class Viewport {
     this.refreshSelection();
   }
 
+  /** The wires of circuits that are in the design. */
+  private leads = new Leads();
+  /** A body of electronics gets its own colours, and a circuit board its tracks. */
+  private dressBody(n: DocNode, b: BodyObj) {
+    const c = n.kind === 'part' && n.shape === 'electronics' ? this.store.doc.circuits?.find((q) => q.id === n.params.circuit) ?? null : undefined;
+    if (n.kind !== 'part' || c === undefined) { b.dress?.dispose(); b.dress = undefined; return; }
+    if (b.dress?.key === dressKey(n.params, c)) return;
+    b.dress?.dispose();
+    b.dress = makeDress(n.params, c);
+    b.group.add(b.dress.group);
+  }
+
   private placeGroup(g: Object3D, n: DocNode) {
     g.position.set(...n.position);
     g.rotation.set(n.rotation[0] * MathUtils.DEG2RAD, n.rotation[1] * MathUtils.DEG2RAD, n.rotation[2] * MathUtils.DEG2RAD, 'XYZ');
     g.updateMatrixWorld(true);
+  }
+
+  private hangLeads() {
+    if (!this.leads.any) return;
+    this.world.updateMatrixWorld();
+    this.leads.root.visible = this.visualStyle !== 'wireframe' && !this.simMode;
+    this.leads.hang((id) => (this.physicsMode && this.physicsView?.active ? this.physicsView.where(id) : this.store.doc.nodes[id]?.visible ? this.bodies.get(id)?.group.matrixWorld ?? null : null));
   }
 
   private updateGround() {
@@ -460,7 +486,10 @@ export class Viewport {
       line.opacity = 0.85;
       if (!this.simMode) m.emissiveIntensity = 0;
       back.push(() => { line.color.copy(color); line.opacity = opacity; m.emissiveIntensity = glow; });
+      if (b.dress?.group.visible) { const seen = b.edges.visible; b.edges.visible = false; back.push(() => { b.edges.visible = seen; }); }
     }
+    // pictures show the design as drawn, its wires too
+    if (this.leads.any) this.leads.hang((id) => (this.store.doc.nodes[id]?.visible ? this.bodies.get(id)?.group.matrixWorld ?? null : null));
     if (this.ghost) { const g = this.ghost, was = g.visible; g.visible = false; back.push(() => { g.visible = was; }); }
     return () => back.forEach((f) => f());
   }
@@ -473,6 +502,7 @@ export class Viewport {
       const mat = b.edges.material as LineBasicMaterial;
       mat.color.copy(b.isCutter ? COLORS.cut : selected ? COLORS.dykem : this.hovered === id ? COLORS.dykemSoft : COLORS.ink);
       mat.opacity = selected || this.hovered === id ? 1 : 0.85;
+      if (b.dress?.group.visible) b.edges.visible = selected || this.hovered === id;
       if (!b.isCutter) {
         const m = b.mesh.material as MeshStandardMaterial;
         m.emissive.copy(selected ? COLORS.dykem : COLORS.ink);
@@ -838,6 +868,7 @@ export class Viewport {
       if (b.isCutter || this.store.selection.includes(bid)) continue;
       const mat = b.edges.material as LineBasicMaterial;
       mat.color.copy(bid === id ? COLORS.dykemSoft : COLORS.ink);
+      if (b.dress?.group.visible) b.edges.visible = bid === id;
     }
     this.invalidate();
   }
@@ -1442,7 +1473,7 @@ export class Viewport {
     this.refreshSelection();
   }
 
-  showPhysics(model: PhysicsModel, world: PhysicsWorld) {
+  showPhysics(model: PhysicsModel, world: PhysicsWorld, rig: CircuitRig | null = null) {
     if (!this.physicsView) {
       this.physicsView = new PhysicsView({
         doc: () => this.store.doc,
@@ -1458,7 +1489,7 @@ export class Viewport {
       };
       this.scene.add(this.physicsView.root);
     }
-    this.physicsView.show(model, world);
+    this.physicsView.show(model, world, rig);
     this.scenery.show(model.env, model.size);
     this.updateGround();
     this.invalidate();
@@ -2239,15 +2270,17 @@ export class Viewport {
     }
     m.opacity = dim ? 0.18 : see ? SEE_THROUGH_OPACITY : clear ?? 1;
     // a wireframe body still answers clicks: its faces are there, just not drawn
-    m.colorWrite = !wire;
-    m.depthWrite = !wire && (!transparent || dark);
+    const dressed = !!b.dress && !wire && !see && !dim;
+    if (b.dress) b.dress.group.visible = dressed;
+    m.colorWrite = !wire && !dressed;
+    m.depthWrite = !wire && !dressed && (!transparent || dark);
     // see-through surfaces show every layer, the inside walls too
     m.depthTest = !see;
     b.mesh.renderOrder = see || clear ? 1 : 0;
-    b.mesh.castShadow = !wire && (!transparent || dark);
+    b.mesh.castShadow = !wire && !dressed && (!transparent || dark);
     const edgeMat = b.edges.material as LineBasicMaterial;
     if (dim) edgeMat.opacity = 0.18;
-    b.edges.visible = see || this.visualStyle !== 'shaded';
+    b.edges.visible = see || (dressed ? this.store.selection.includes(id) || this.hovered === id : this.visualStyle !== 'shaded');
     b.edges.renderOrder = see ? 3 : clear ? 2 : 0;
     if (see && !b.see) {
       const depth = new Mesh(b.mesh.geometry, new MeshBasicMaterial({
@@ -2396,6 +2429,7 @@ export class Viewport {
       if (c instanceof Mesh) c.scale.setScalar(this.worldPerPixel(c.position) * 5);
     }
     this.fitGrid(this.controls.target);
+    this.hangLeads();
     this.renderer.render(this.scene, this.camera);
     this.labels.render(this.scene, this.camera);
     this.updateTriad();

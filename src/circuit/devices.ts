@@ -59,8 +59,8 @@ export interface Ctx {
   warn: (text: string, serious?: boolean) => void;
   /** The tone or servo signal a board puts on a node, seen through small resistors. */
   signal: (node: number) => { servo?: number; tone?: number } | null;
-  /** Speed an outside world gives this part's shaft, rad/s, and the torque it is asked for back. */
-  world?: { speed: number | null; torque: number };
+  /** Speed an outside world gives this part's shaft, rad/s, and what it is given back: the current, and the share of the time its coil was joined to something. */
+  world?: { speed: number | null; amps: number; tied: number };
 }
 export interface Device {
   stamp(s: Solver): void;
@@ -305,7 +305,7 @@ export function makeDevice(sim: string, c: Ctx): Device | null {
     case 'seven': { const k = n('COM'), names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'DP'], ls = names.map((p) => new Led(n(p), k, 'Red', c, `segment ${p}`)); return { stamp: (s) => ls.forEach((l) => l.stamp(s)), done: (s) => ls.forEach((l) => l.done(s)), end: (t) => { ls.forEach((l) => l.end(t)); live.glow = Object.fromEntries(ls.map((l, i) => [`seg-${names[i]}`, { c: '#ff3b30', a: l.burnt ? 0 : l.glow }])); } }; }
     case 'buzzer': { const a = n('+'), b = n('-'), active = o.type === 'Active'; let vv = 0; return { stamp: (s) => s.g(a, b, active ? 1 / 200 : 1 / 3000), done: (s) => { vv += Math.abs(s.d(a, b)) * s.dt; }, end: (t) => { const v = vv / t; vv = 0; const sig = c.signal(a) ?? c.signal(b); live.tone = active ? (v > 2 ? 2300 : undefined) : sig?.tone && v > 0.4 ? sig.tone : undefined; live.on = !!live.tone; } }; }
     case 'motor': {
-      const a = n('1'), b = n('2'), spec = DC_MOTORS[o.type] ?? Object.values(DC_MOTORS)[0], m = motorModel(spec); let i = 0, w = 0, turn = 0, sum = 0, hot = 0;
+      const a = n('1'), b = n('2'), spec = DC_MOTORS[o.type] ?? Object.values(DC_MOTORS)[0], m = motorModel(spec); let i = 0, w = 0, turn = 0, sum = 0, hot = 0, joined = 0, was = 0;
       const load = () => (ctl.load / 100) * spec.stallTorque * 0.8;
       const coef = (dt: number) => {
         const out = c.world?.speed;
@@ -325,10 +325,10 @@ export function makeDevice(sim: string, c: Ctx): Device | null {
             const slow = ((m.friction + load()) * s.dt) / spec.inertia, took = Math.max(-slow, Math.min(slow, w)), left = slow - Math.abs(took), push = (m.Ke * i * s.dt) / spec.inertia;
             w = w - took + Math.sign(push) * Math.max(0, Math.abs(push) - left); if (Math.abs(w) > m.w0 * 6) w = Math.sign(w) * m.w0 * 6;
           }
-          turn += w * s.dt; sum += i * s.dt;
+          turn += w * s.dt; sum += i * s.dt; if (Math.abs(i) > 0.004 * spec.stallAmps || Math.abs(s.d(a, b) - m.Ke * w) > 0.05) joined += s.dt;
         },
         end: (t, s) => {
-          const avg = sum / t; sum = 0; live.amps = avg; live.volts = s.d(a, b); live.shaft = turn; live.rpm = (w * 30) / Math.PI; live.on = Math.abs(w) > 0.5; if (c.world) c.world.torque = m.Ke * avg;
+          const avg = sum / t; sum = 0; live.amps = avg; live.volts = s.d(a, b); live.shaft = turn; live.rpm = (((turn - was) / t) * 30) / Math.PI; was = turn; live.on = Math.abs(live.rpm) > 5; if (c.world) { c.world.amps = avg; c.world.tied = joined / t; } joined = 0;
           hot = Math.abs(avg) > spec.stallAmps * 1.6 ? hot + t : Math.max(0, hot - t); if (hot > 2) c.warn(`${c.ref} takes ${si(avg, 'A')}: far more volts than this motor is made for (${spec.volts} V).`);
         },
         moving: () => Math.abs(w) > 1e-3 || Math.abs(i) > 1e-4,

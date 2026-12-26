@@ -1,15 +1,18 @@
 import { BufferAttribute, BufferGeometry, EdgesGeometry, Group, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshStandardMaterial, Vector3 } from 'three';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Doc } from '../core/types';
+import { worldMatrix } from '../core/doc';
 import { coilShare } from '../core/helix';
 import type { MeshData, PhysicsModel } from '../physics/model';
 import type { PhysicsWorld } from '../physics/world';
+import { RIG_SLICE, type CircuitRig } from '../circuit/rig';
 import { CHAINS } from '../core/chain';
 import { chainMover, type ChainMover } from './chainmover';
+import { makeDress, type Dress, type LiveOf } from './dress';
 
 export interface PhysicsHost {
   doc(): Doc;
-  body(id: string): { group: Group; mesh: Mesh; edges: LineSegments } | undefined;
+  body(id: string): { group: Group; mesh: Mesh; edges: LineSegments; dress?: Dress } | undefined;
   invalidate(): void;
 }
 
@@ -19,6 +22,8 @@ interface Rigid {
   seg: number;
   group: Group;
   id: string;
+  /** Electronics in their colours, with lights and screens that work. */
+  dress?: Dress;
 }
 
 /** A soft part, bent smoothly between its pieces. */
@@ -62,6 +67,10 @@ export class PhysicsView {
   private skins: Skin[] = [];
   /** Chains, drawn going round: by index into the model's belts. */
   private chains: { belt: number; pitch: number; mover: ChainMover }[] = [];
+  /** The circuits in the design, run together with the physics. */
+  rig: CircuitRig | null = null;
+  private busy = false;
+  private owed = 0;
   playing = true;
   /** The fraction of real time it runs at. */
   speed = 1;
@@ -81,9 +90,11 @@ export class PhysicsView {
     this.root.matrixAutoUpdate = false;
   }
 
-  show(model: PhysicsModel, world: PhysicsWorld) {
+  show(model: PhysicsModel, world: PhysicsWorld, rig: CircuitRig | null = null) {
     this.comeBack();
     this.clearDrawn();
+    this.rig = rig;
+    this.owed = 0;
     this.active = true;
     this.model = model;
     this.world = world;
@@ -106,8 +117,16 @@ export class PhysicsView {
         const edges = new LineSegments(new EdgesGeometry(geometry, 24), EDGE_MAT);
         group.add(mesh, edges);
         this.root.add(group);
-        this.rigid.push({ body: i, seg: 0, group, id: piece.id });
-        const belt = model.belts.findIndex((t) => t.id === piece.node || t.id === piece.id), doc = this.host.doc();
+        const doc = this.host.doc(), node = doc.nodes[piece.node ?? piece.id];
+        let dress: Dress | undefined;
+        if (node?.kind === 'part' && node.shape === 'electronics' && !node.parent) {
+          dress = makeDress(node.params, doc.circuits?.find((c) => c.id === node.params.circuit) ?? null);
+          // the piece is in world coordinates as drawn, the dress in the body's own
+          dress.group.matrixAutoUpdate = false; dress.group.matrix.copy(worldMatrix(doc, node.id));
+          group.add(dress.group);
+        }
+        this.rigid.push({ body: i, seg: 0, group, id: piece.id, dress });
+        const belt = model.belts.findIndex((t) => t.id === piece.node || t.id === piece.id);
         const mover = belt >= 0 ? chainMover(doc, model.belts[belt].id, mesh, edges) : null, n = mover && doc.nodes[model.belts[belt].id];
         if (mover && n?.kind === 'part') this.chains.push({ belt, pitch: CHAINS[n.params.chain!].pitch, mover });
       }
@@ -122,6 +141,7 @@ export class PhysicsView {
     this.active = false;
     this.model = null;
     this.world = null;
+    this.rig = null;
     this.grab = null;
     this.host.invalidate();
   }
@@ -142,7 +162,11 @@ export class PhysicsView {
       // glass is drawn over what is in it, and lets the light through, as in the design
       if (hb) { mesh.castShadow = hb.mesh.castShadow; mesh.renderOrder = hb.mesh.renderOrder; edges.renderOrder = hb.edges.renderOrder; }
     };
-    for (const r of this.rigid) share(r.id, r.group.children[0] as Mesh, r.group.children[1] as LineSegments);
+    for (const r of this.rigid) {
+      share(r.id, r.group.children[0] as Mesh, r.group.children[1] as LineSegments);
+      const hb = r.dress && this.host.body(r.id);
+      if (hb) { r.dress!.group.visible = !!hb.dress?.group.visible; r.group.children[1].visible = hb.edges.visible; }
+    }
     for (const s of this.skins) share(s.id, s.mesh, s.edges);
     this.apply();
   }
@@ -163,11 +187,30 @@ export class PhysicsView {
       world.beforeStep = () => world.pull(g.body, g.seg, g.local, g.target, step);
     } else world.beforeStep = null;
     // up to half of a slow frame may go on the physics
-    world.advance(seconds, Math.max(12, Math.min(30, 500 * dt)));
+    const budget = Math.max(12, Math.min(30, 500 * dt));
+    if (this.rig) {
+      this.owed = Math.min(this.owed + 1000 * seconds, 4 * RIG_SLICE);
+      if (!this.busy) { this.busy = true; void this.together(this.rig, world, budget).finally(() => { this.busy = false; }); }
+    } else world.advance(seconds, budget);
     this.apply();
     this.goAlong();
     this.onStep?.();
     return true;
+  }
+
+  /** Runs the circuits and the physics turn by turn, for as much time as has gone by or as there is to spare. */
+  private async together(rig: CircuitRig, world: PhysicsWorld, budget: number) {
+    const n = Math.max(1, Math.round(RIG_SLICE / 1000 / world.dt)), ms = n * world.dt * 1000, t0 = performance.now(), asked = this.owed;
+    let done = 0;
+    if (!rig.loaded) return;
+    while (this.owed >= ms && performance.now() - t0 < budget) {
+      await rig.slice(ms);
+      if (rig.disposed || this.world !== world) return;
+      for (let i = 0; i < n; i++) world.step();
+      this.owed -= ms; done += ms;
+    }
+    if (asked >= ms) world.keptUp = Math.min(1, done / (Math.floor(asked / ms) * ms));
+    this.light((c, ref) => ({ live: rig.sim.live.get(`${c}/${ref}`), set: rig.controls[`${c}/${ref}`] ?? {} }));
   }
 
   /** Moves the view by as much as the followed machine went. */
@@ -208,6 +251,18 @@ export class PhysicsView {
       if (g) { shown.push(g); g.visible = doc.nodes[id]?.visible ?? true; }
     }
     return () => { this.root.visible = true; for (const g of shown) g.visible = false; };
+  }
+
+  /** Where a body of the design is now; null for one that is not in the simulation. */
+  where(id: string): Matrix4 | null {
+    const i = this.model?.bodies.findIndex((b) => b.bodies.includes(id)) ?? -1, hb = this.host.body(id);
+    if (i < 0 || !this.world || !hb || this.model!.bodies[i].soft) return null;
+    return this.world.moved(i).multiply(hb.group.matrixWorld);
+  }
+
+  /** Shows what the circuits are doing: lights, screens, knobs. */
+  light(of: LiveOf) {
+    for (const r of this.rigid) r.dress?.show(of);
   }
 
   // ------------------------------------------------------------------ internals
@@ -300,6 +355,7 @@ export class PhysicsView {
       }
     }
     for (const r of this.rigid) {
+      r.dress?.dispose();
       r.group.removeFromParent();
       for (const c of r.group.children) (c as Mesh | LineSegments).geometry.dispose();
     }

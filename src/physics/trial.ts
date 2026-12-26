@@ -9,6 +9,7 @@ import { Vector3 } from 'three';
 import { liveJoints } from '../core/joints';
 import { gearLink, mainOf, trainSpeeds, type PhysicsModel } from './model';
 import type { PhysicsWorld } from './world';
+import { RIG_SLICE, type CircuitRig } from '../circuit/rig';
 
 /** What the controls do from a moment on. */
 export interface TrialStep {
@@ -28,12 +29,14 @@ export interface TrialReport {
   flying?: Record<string, unknown>[];
   /** On water: how it lies in it. */
   floating?: Record<string, unknown>[];
+  /** The circuits that ran: their messages, and what each part was doing at the end. */
+  circuits?: Record<string, unknown>[];
   problems: string[];
 }
 
 const r = (v: number, d = 1) => Number(v.toFixed(d)) + 0;
 
-export async function tryOut(model: PhysicsModel, world: PhysicsWorld, seconds: number, steps: TrialStep[] = [], signal?: AbortSignal): Promise<TrialReport> {
+export async function tryOut(model: PhysicsModel, world: PhysicsWorld, seconds: number, steps: TrialStep[] = [], signal?: AbortSignal, rig?: CircuitRig | null): Promise<TrialReport> {
   const doc = model.doc, problems = world.lacks.map((l) => l.text);
   const told = model.joints.filter((j) => j.id);
   const by = new Map((doc.joints ?? []).map((j) => [j.id, j]));
@@ -44,7 +47,7 @@ export async function tryOut(model: PhysicsModel, world: PhysicsWorld, seconds: 
   const radius = (j: (typeof told)[number]) => Math.max(0, ...(model.bodies[j.a].round?.discs ?? []).map((d) => d.r));
   const motors = [
     ...told.filter((j) => j.drive?.motor).map((j) => ({ name: j.name ?? 'Motor', body: j.a, axis: j.axis, top: Math.abs(j.drive!.speed), sign: Math.sign(j.drive!.speed), most: j.drive!.motor!.torque, rolls: j.drive!.rolls, now: () => { const q = world.jointReadout(j.id!); return { w: (q?.speed ?? 0) / 9.5493, pull: q?.pull ?? 0 }; } })),
-    ...model.motors.flatMap((m, i) => (m.dc && m.kind === 'dc' ? [{ name: m.name, body: m.rotor, axis: m.axis, top: Math.abs(m.volts) / m.dc.ke, sign: Math.sign(m.volts), most: (m.dc.kt * Math.abs(m.volts)) / m.dc.R, rolls: !!m.way, now: () => ({ w: world.motorSpeed(i), pull: world.motorPull(i) }) }] : [])),
+    ...model.motors.flatMap((m, i) => (m.dc && m.kind === 'dc' ? [{ name: m.name, body: m.rotor, axis: m.axis, top: Math.abs(m.wired?.volts ?? m.volts) / m.dc.ke, sign: m.wired ? 1 : Math.sign(m.volts), most: (m.dc.kt * Math.abs(m.wired?.volts ?? m.volts)) / m.dc.R, rolls: !!m.way, now: () => ({ w: world.motorSpeed(i), pull: world.motorPull(i) }) }] : [])),
   ].map((m) => {
     const train = trainSpeeds(links, m.body, m.axis);
     const wheel = model.joints.find((j) => j.way && train.has(j.a));
@@ -52,16 +55,23 @@ export async function tryOut(model: PhysicsModel, world: PhysicsWorld, seconds: 
   });
   const down = new Map(wheels.map((j) => [j.a, 0]));
   const scrape = new Map<number, number>();
-  const wheelBodies = new Set([...wheels.map((j) => j.a), ...told.filter((j) => j.kind === 'hinge' && model.bodies[j.a].round).map((j) => j.a)]);
+  // what slides on a ball is meant to touch the ground
+  const wheelBodies = new Set([...model.bodies.flatMap((b, i) => (b.pieces.some((p) => p.slip !== undefined) ? [i] : [])), ...wheels.map((j) => j.a), ...told.filter((j) => j.kind === 'hinge' && model.bodies[j.a].round).map((j) => j.a)]);
   const total = Math.max(1, Math.round(seconds / world.dt)), every = Math.max(1, Math.round(1 / 60 / world.dt));
   const queue = [...steps].sort((a, b) => a.from - b.from);
   let samples = 0, clock = performance.now(), jumped = false;
+  const turn = Math.max(1, Math.round(RIG_SLICE / 1000 / world.dt));
   for (let i = 0; i < total; i++) {
     while (queue.length && queue[0].from <= world.time + 1e-9) {
       const s = queue.shift()!;
       if (s.drive !== undefined) world.controls.drive = s.drive;
       if (s.steer !== undefined) world.controls.steer = s.steer;
       if (s.keys) { world.controls.keys.clear(); for (const k of s.keys) world.controls.keys.add(k.toLowerCase()); }
+    }
+    if (rig && i % turn === 0) {
+      rig.push(world.controls.steer, world.controls.drive ?? 0);
+      await rig.slice(turn * world.dt * 1000);
+      if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
     }
     world.step();
     if (i % every && i !== total - 1) continue;

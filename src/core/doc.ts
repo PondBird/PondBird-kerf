@@ -10,6 +10,7 @@ import { CHAINS, CHAIN_SIZES } from './chain';
 import { coilProblem } from './helix';
 import { CUSTOM_HOLE, HOLE_SIZES, holeGeometry } from './holes';
 import { missingGlyphs } from './font';
+import { cleanElec, elecName } from '../circuit/electronics';
 
 // ---------------------------------------------------------------------------
 // Shapes: defaults, labels and validation
@@ -20,7 +21,7 @@ export const SHAPE_LABEL: Record<ShapeType, string> = {
   slot: 'Slot', hole: 'Hole', gear: 'Spur gear', extrude: 'Extrusion', revolve: 'Revolve', sweep: 'Cable',
   wedge: 'Wedge', pyramid: 'Pyramid', polygon: 'Polygon', star: 'Star', text: 'Text', section: 'Section', belt: 'Belt',
   pipe: 'Pipe', loft: 'Loft', profile_sweep: 'Sweep', sculpt: 'Sculpt',
-  thread: 'Screw thread', spring: 'Spring', sheet: 'Bent sheet',
+  thread: 'Screw thread', spring: 'Spring', sheet: 'Bent sheet', electronics: 'Electronics',
 };
 
 export const SECTION_LABEL: Record<string, string> = {
@@ -50,6 +51,7 @@ export function defaultParams(shape: ShapeType): ShapeParams {
     case 'thread': return { diameter: 6, pitch: 1, length: 20 };
     case 'sheet': return { line: [[0, 0], [60, 0], [60, 40]], thickness: 3, width: 40, bend_radius: 5, side: 'left' };
     case 'spring': return { outer_diameter: 15, wire_diameter: 1.5, length: 40, turns: 8 };
+    case 'electronics': return { parts: [{ ref: 'U1', type: 'arduino-uno', at: [0, 0, 0] }] };
     case 'belt': return { pulleys: [[0, 0, 15], [100, 0, 15]], width: 40, thickness: 2 };
     case 'pipe': return { path: [[0, 0, 0], [50, 0, 0], [80, 30, 20], [80, 70, 20]], diameter: 10, wall: 1.5, ends: 'open', corners: 'smooth', bend_radius: 15 };
     case 'loft': return {
@@ -107,6 +109,7 @@ export const SHAPE_KEYS: Record<ShapeType, (keyof ShapeParams)[]> = {
   thread: ['diameter', 'pitch', 'length'],
   spring: ['outer_diameter', 'wire_diameter', 'length', 'turns'],
   sheet: ['thickness', 'width', 'bend_radius', 'bend_radii', 'side', 'line'],
+  electronics: [],
 };
 
 function pos(name: string, v: unknown): number {
@@ -439,6 +442,8 @@ export function normalizeParams(shape: ShapeType, input: ShapeParams): ShapePara
       if (out.detail > 0 && out.detail < 0.05) throw new Error('detail must be at least 0.05 mm (or 0 to choose it by the size)');
       break;
     }
+    case 'electronics':
+      return cleanElec(p);
     case 'thread': {
       out.diameter = pos('diameter', p.diameter);
       out.pitch = pos('pitch', p.pitch);
@@ -584,7 +589,7 @@ export function createDoc(name = 'Untitled design'): Doc {
 const ID_PREFIX: Record<string, string> = {
   box: 'box', cylinder: 'cyl', tube: 'tube', cone: 'cone', sphere: 'sph', torus: 'tor', slot: 'slot', hole: 'hole',
   gear: 'gear', extrude: 'ext', revolve: 'rev', combine: 'comb', pattern: 'pat', belt: 'belt',
-  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu', thread: 'thr', spring: 'spr', sheet: 'sheet',
+  pipe: 'pipe', loft: 'loft', profile_sweep: 'swp', sculpt: 'scu', thread: 'thr', spring: 'spr', sheet: 'sheet', electronics: 'elec',
 };
 
 export function newId(doc: Doc, kind: string): string {
@@ -743,6 +748,7 @@ function defaultName(shape: ShapeType, p: ShapeParams): string {
     return `${p.size} ${fit} hole${head}`;
   }
   if (shape === 'gear') return `Spur gear m${p.module} z${p.teeth}`;
+  if (shape === 'electronics') return elecName(p);
   return SHAPE_LABEL[shape];
 }
 

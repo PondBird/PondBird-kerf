@@ -343,6 +343,8 @@ async function start() {
     if (!p.playing) return 'Paused. Press Space or Play to carry on.';
     if (p.world?.lacks.length) return p.world.lacks[0].text;
     if (p.world?.flight.crafts.some((c) => c.state !== 'too heavy')) return 'W climbs and S comes down, A and D turn it, and the arrow keys fly it along. Let go and it holds still in the air.';
+    if (p.rig?.stick) return 'The arrow keys move the joystick. Drag a part to pull it; drag empty space to turn the view.';
+    if (p.model?.motors.some((m) => m.wired) && !app.worksMachine('up')) return 'Its circuit is running its own code. Drag a part to pull it; drag empty space to turn the view.';
     if (p.model?.driven !== null && p.model?.driven !== undefined) return app.pedals().up ? `Hold the Up arrow, or the throttle pedal itself, to go${app.pedals().down ? '; the Down arrow or the brake pedal to stop' : ''}. Left and Right steer.` : 'Drive with the arrow keys. Drag a part to pull it; drag empty space to turn the view.';
     if (p.model?.joints.some((j) => j.drive?.keys)) return 'Hold the keys shown to move its parts. Drag a part to pull it; drag empty space to turn the view.';
     return 'Drag a part to pull it; drag empty space to turn the view. Restart puts everything back.';

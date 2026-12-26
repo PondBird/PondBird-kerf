@@ -43,7 +43,7 @@ export function createDrivePad(app: App) {
     const p = app.physics;
     const joints = app.mode === 'physics' ? p.model?.joints ?? [] : [];
     const flies = app.mode === 'physics' && !!p.world?.flight.crafts.length, blows = app.mode === 'physics' && !!p.world?.flight.thrusters.length;
-    const rolls = app.mode === 'physics' && app.worksMachine('up') && (joints.length > 0 || flies || blows), steers = app.mode === 'physics' && app.worksMachine('left');
+    const rolls = app.mode === 'physics' && app.worksMachine('up') && (joints.length > 0 || flies || blows || !!p.rig?.stick), steers = app.mode === 'physics' && app.worksMachine('left');
     // joints on the same two keys (a pair of doors) share their buttons
     const moved = new Map<string, { keys: [string, string]; name: string }>();
     for (const j of joints) if (j.drive?.keys) { const k = j.drive.keys.join(''); if (!moved.has(k)) moved.set(k, { keys: j.drive.keys, name: j.name ?? '' }); }
