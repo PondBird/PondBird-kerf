@@ -39,6 +39,24 @@ export interface SliceInput {
   echo: Record<number, { trig: number; mm: number | null }>;
   /** Text typed into the serial monitor. */
   serial?: string;
+  /** Pins joined outside the board, by a wire or a pressed key, so one can be read through another within the slice. */
+  joined?: number[][];
+  /** What the devices of the sketch's libraries have to say, by the id each was given (see DeviceUse). */
+  data?: Record<number, unknown>;
+}
+
+/** A library's device the firmware is using: a display it drew on, a sensor it reads, a radio it sent with. */
+export interface DeviceUse {
+  id: number;
+  /** lcd, oled, pixels, dht, imu, tof, radio, uart, espnow, bt, ir, i2c. */
+  lib: string;
+  /** The board's pins it was told it is on. */
+  pins: Record<string, number>;
+  addr?: number;
+  /** What a display shows, or how a radio is set. */
+  show?: unknown;
+  /** What was sent since the last slice. */
+  sent?: unknown[];
 }
 
 export type PinMode = 'input' | 'output' | 'pullup';
@@ -70,9 +88,17 @@ export interface SliceOutput {
   warnings: string[];
   /** The firmware has stopped: an error, or setup() returned with no loop(). */
   stopped?: boolean;
+  /** Every change of a pin the firmware switched itself: when (ms), which, and to what. */
+  edges?: [number, number, 0 | 1][];
+  devices?: DeviceUse[];
 }
 
-export type Firmware = { kind: 'sketch'; code: string } | { kind: 'hex'; hex: string };
+export type Firmware =
+  /** `board` is a profile's id (see profiles); an Uno when left out. */
+  | { kind: 'sketch'; code: string; board?: string }
+  | { kind: 'hex'; hex: string }
+  | { kind: 'python'; code: string; board: string }
+  | { kind: 'verilog'; code: string; board: string };
 
 export interface LoadResult {
   ok: boolean;

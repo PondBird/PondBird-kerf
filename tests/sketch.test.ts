@@ -184,12 +184,12 @@ void loop() {}`, 20);
   });
 
   it('rejects what it cannot run, with line numbers', () => {
-    const t = translateSketch(`#include <Wire.h>
-struct P { int x; };
+    const t = translateSketch(`#include <Ethernet.h>
+class P { int x; };
 void setup() {}
 void loop() {}`);
     expect(t.errors.map((e) => e.line)).toEqual([1, 2]);
-    expect(t.errors[0].message).toMatch(/Wire\.h/);
+    expect(t.errors[0].message).toMatch(/Ethernet\.h/);
     const r = new SketchRuntime('void setup() {}').load();
     expect(r.ok).toBe(false);
     expect(r.errors[0].message).toMatch(/loop\(\)/);

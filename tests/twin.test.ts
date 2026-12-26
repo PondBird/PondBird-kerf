@@ -157,7 +157,7 @@ void loop() {
 
   it('says why firmware did not load', async () => {
     const { doc, board, setting } = withBoard(() => ({}));
-    setting.firmware = { kind: 'sketch', code: '#include <Wire.h>\nvoid setup() {}\nvoid loop() {}' };
+    setting.firmware = { kind: 'sketch', code: '#include <Ethernet.h>\nvoid setup() {}\nvoid loop() {}' };
     const r = await simulateBoard(doc, new GeometryEngine(), { board, seconds: 1 });
     expect(r.ok).toBe(false);
     expect(r.errors[0]).toMatchObject({ line: 1 });

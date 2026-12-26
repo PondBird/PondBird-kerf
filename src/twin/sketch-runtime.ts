@@ -1,6 +1,6 @@
 /**
  * Runs a translated Arduino sketch in simulated time, with the Arduino API on
- * the pins of an Uno. Time only moves when the sketch waits (delay), does I/O
+ * the pins of its board. Time only moves when the sketch waits (delay), does I/O
  * (each call costs about what it does on the board) or goes round a loop.
  *
  * The scheduler works a slice at a time: it resumes the sketch, and the sketch
@@ -8,13 +8,13 @@
  * for the slice, so a slice of a few milliseconds is the twin's reaction time.
  */
 import { translateSketch, type Translation } from './translate';
-import {
-  INTERRUPT_PINS, LED_BUILTIN, PWM_PINS, UNO_PINS, pinName,
-  type BoardRuntime, type LoadResult, type PinMode, type PinReport, type SliceInput, type SliceOutput,
-} from './protocol';
+import type { BoardRuntime, DeviceUse, LoadResult, PinMode, PinReport, SliceInput, SliceOutput } from './protocol';
+import { profileOf, type BoardProfile } from './profiles';
+import { Ref, format, fromBytes, sizeOfValue, textOf, toBytes, typed, type Field, type Struct } from './bytes';
+import { SerialPort, sketchLibs, type LibHost } from './sketch-libs';
 
 /** Time each call takes on a 16 MHz Uno, ms. */
-const COST = { digitalWrite: 0.004, digitalRead: 0.004, analogRead: 0.112, analogWrite: 0.008, loop: 0.004, tick: 0.001, call: 0.002 };
+const COST_16MHZ = { digitalWrite: 0.004, digitalRead: 0.004, analogRead: 0.112, analogWrite: 0.008, loop: 0.004, tick: 0.001, call: 0.002 };
 /** Servo pulse limits of the Arduino Servo library, µs. */
 const SERVO_MIN = 544, SERVO_MAX = 2400;
 
@@ -44,19 +44,6 @@ interface Pin {
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (...a: unknown[]) => Promise<unknown>;
 
-/** The ARDUINO API names given to every sketch. */
-const API = [
-  'HIGH', 'LOW', 'INPUT', 'OUTPUT', 'INPUT_PULLUP', 'LED_BUILTIN', 'A0', 'A1', 'A2', 'A3', 'A4', 'A5',
-  'CHANGE', 'RISING', 'FALLING', 'DEC', 'HEX', 'OCT', 'BIN', 'PI', 'HALF_PI', 'TWO_PI', 'DEG_TO_RAD', 'RAD_TO_DEG', 'EULER',
-  'pinMode', 'digitalWrite', 'digitalRead', 'analogRead', 'analogWrite', 'analogReference', 'DEFAULT', 'EXTERNAL', 'INTERNAL',
-  'millis', 'micros', 'delay', 'delayMicroseconds', 'pulseIn', 'pulseInLong', 'tone', 'noTone',
-  'attachInterrupt', 'detachInterrupt', 'digitalPinToInterrupt', 'interrupts', 'noInterrupts',
-  'map', 'constrain', 'min', 'max', 'abs', 'sq', 'sqrt', 'pow', 'sin', 'cos', 'tan', 'atan', 'atan2', 'exp', 'log', 'floor', 'ceil', 'round', 'fabs', 'fmod',
-  'random', 'randomSeed', 'bit', 'bitRead', 'highByte', 'lowByte', 'isDigit', 'isAlpha', 'isAlphaNumeric', 'isSpace', 'isUpperCase', 'isLowerCase',
-  'Serial', 'Servo', 'String', 'F', 'yield',
-  '__w8', '__wu8', '__w16', '__wu16', '__w32', '__wu32', '__arr', '__sizeof', '__t', '__y', '__fl', '__ch',
-];
-
 /** Where line 1 of the sketch is in the generated function's stack traces. */
 let lineOffset: number | null = null;
 
@@ -76,16 +63,16 @@ function stackLine(e: unknown): number | undefined {
 const HEAD = 'return async function __sketch() {\n';
 type Routine = () => Promise<void>;
 type Sketch = () => Promise<[Routine | null, Routine | null]>;
-function compile(js: string): (...api: unknown[]) => Sketch {
+function compile(js: string, names: string[]): (...api: unknown[]) => Sketch {
   const body = `${HEAD}${js}\n;return [typeof setup === 'function' ? setup : null, typeof loop === 'function' ? loop : null];\n}`;
-  return new Function(...API, body) as never;
+  return new Function(...names, body) as never;
 }
 
 /** Finds the line offset with a function laid out the same way that makes an error on its line 1. */
 function findLineOffset() {
   if (lineOffset !== null) return;
   try {
-    const make = new Function(...API, `${HEAD.replace('async ', '')}return new Error('probe');\n}`) as (...a: unknown[]) => () => Error;
+    const make = new Function(`${HEAD.replace('async ', '')}return new Error('probe');\n}`) as (...a: unknown[]) => () => Error;
     const at = generatedLine(make()().stack ?? '');
     lineOffset = at === null ? 0 : at - 1;
   } catch {
@@ -101,6 +88,7 @@ function arduinoString(v: unknown = '', fmt?: number): string {
   }
   if (v instanceof FloatBox) return v.v.toFixed(2);
   if (v instanceof CharBox) return String.fromCharCode(v.v);
+  if (Array.isArray(v) || v instanceof Ref) return textOf(v);
   return String(v);
 }
 
@@ -124,11 +112,38 @@ function printable(v: unknown, fmt?: number): string {
 }
 
 /** int a[3][2] = {} → nested arrays filled with a value, or with a new object each (Servo s[2]). */
-function makeArray(dims: number[], fill: unknown): unknown[] {
+function makeArray(dims: number[], fill: unknown, store?: string): unknown[] {
   const [n, ...rest] = dims;
-  return Array.from({ length: Math.max(0, Math.trunc(Number(n)) || 0) }, () =>
-    rest.length ? makeArray(rest, fill) : typeof fill === 'function' ? (fill as () => unknown)() : fill);
+  const a = Array.from({ length: Math.max(0, Math.trunc(Number(n)) || 0) }, () =>
+    rest.length ? makeArray(rest, fill, store) : typeof fill === 'function' ? (fill as () => unknown)() : fill);
+  return store ? typed(a, store) : a;
 }
+
+/** A struct: a class whose fields start at zero, or at the values given in order. */
+function makeStruct(fields: Field[], classes: Record<string, new () => unknown>, starts: Record<string, () => unknown>) {
+  return class {
+    [k: string]: unknown;
+    constructor(values?: unknown[]) {
+      Object.defineProperty(this, '__fields', { value: fields, enumerable: false });
+      fields.forEach(([name, store, dims, cls], i) => {
+        const zero = () => (cls ? new classes[cls]() : store === 'string' ? '' : store === 'bool' ? false : 0);
+        let v = starts[name] ? starts[name]() : dims?.length ? makeArray(dims, zero, store) : zero();
+        const given = values?.[i];
+        if (given !== undefined) {
+          if (cls && Array.isArray(given) && !dims?.length) v = new (classes[cls] as new (x: unknown[]) => unknown)(given);
+          else if (Array.isArray(v) && (typeof given === 'string' || Array.isArray(given))) { const g = typeof given === 'string' ? toBytes(given) : given; for (let k = 0; k < (v as unknown[]).length && k < g.length; k++) (v as unknown[])[k] = g[k]; }
+          else v = given;
+        }
+        this[name] = v;
+      });
+    }
+  };
+}
+const copyOf = (v: unknown): unknown => {
+  if (Array.isArray(v)) { const s = (v as { __s?: string }).__s, a = v.map(copyOf); return s ? typed(a, s) : a; }
+  if (v && typeof v === 'object' && !(v instanceof Ref) && !(v instanceof FloatBox) && !(v instanceof CharBox)) { const o = Object.create(Object.getPrototypeOf(v)); if ('__fields' in v) Object.defineProperty(o, '__fields', { value: (v as Struct).__fields, enumerable: false }); for (const [k, x] of Object.entries(v)) o[k] = copyOf(x); return o; }
+  return v;
+};
 
 /**
  * Arduino String methods that JavaScript strings lack. Patched onto
@@ -145,6 +160,7 @@ export function installStringMethods(proto: Record<string, unknown> = String.pro
     compareTo(o: string) { return this < String(o) ? -1 : this > String(o) ? 1 : 0; },
     // the translator renames charAt and concat, which mean something else on a JavaScript string
     __charAt(i: number) { return this.charCodeAt(i) || 0; },
+    // `if (s[0] == 'x')` compares codes, so a letter of a string is asked for by its code
     __concat(o: unknown) { return String(this) + printable(o); },
     setCharAt(i: number, c: number | string) {
       const ch = typeof c === 'number' ? String.fromCharCode(c) : String(c)[0] ?? '';
@@ -172,13 +188,18 @@ export class SketchRuntime implements BoardRuntime {
   private now = 0;
   private sliceStart = 0;
   private sliceEnd = 0;
-  private pins: Pin[] = Array.from({ length: UNO_PINS }, () => ({ mode: 'input' as PinMode, out: 0, since: 0, acc: 0, rises: 0 }));
+  private readonly profile: BoardProfile;
+  private pins: Pin[];
+  private readonly cost: typeof COST_16MHZ;
+  private edges: [number, number, 0 | 1][] = [];
+  private devices: DeviceUse[] = [];
+  private boxes = new Map<number, Record<string, unknown>>();
+  private ports: SerialPort[] = [];
+  private groups = new Map<number, number[]>();
+  private calls: (() => unknown)[] = [];
   private input: SliceInput = { until: 0, drive: {}, volts: {}, echo: {} };
   private serialOut = '';
-  private serialIn = '';
-  private baud = 0;
-  private txFree = 0;
-  private serialTimeout = 1000;
+  private readonly usb = new SerialPort('Serial', (t) => { this.serialOut += t; });
   private warnings = new Set<string>();
   private newWarnings: string[] = [];
   private error: SliceOutput['error'];
@@ -195,18 +216,29 @@ export class SketchRuntime implements BoardRuntime {
   private lastLevels: Array<0 | 1> = [];
   private servos = new Set<number>();
   private inIsr = false;
+  private adcBits = 10;
+  private pwmBits = 8;
   /** Pins the sketch has called pinMode on. */
   private configured = new Set<number>();
 
-  constructor(private readonly code: string) {}
+  constructor(private readonly code: string, board = 'uno') {
+    const p = profileOf(board);
+    this.profile = { ...p };
+    this.pins = Array.from({ length: Math.max(...Object.keys(p.pins).map(Number)) + 1 }, () => ({ mode: 'input' as PinMode, out: 0, since: 0, acc: 0, rises: 0 }));
+    this.cost = Object.fromEntries(Object.entries(COST_16MHZ).map(([k, v]) => [k, v / p.speed])) as typeof COST_16MHZ;
+    this.adcBits = Math.round(Math.log2(p.adcMax + 1)) || 10;
+    this.api = this.makeApi();
+    this.names = Object.keys(this.api).filter((n) => n !== '__deliver');
+  }
+  private readonly names: string[];
 
   load(): LoadResult {
     findLineOffset();
-    const t = translateSketch(this.code);
+    const t = translateSketch(this.code, { int32: this.profile.int32, board: this.profile.id });
     this.translation = t;
     if (t.errors.length) return { ok: false, errors: t.errors, warnings: t.warnings };
     try {
-      compile(t.js);
+      compile(t.js, this.names);
     } catch (e) {
       return { ok: false, errors: [this.syntaxError(t, e)], warnings: t.warnings };
     }
@@ -231,7 +263,15 @@ export class SketchRuntime implements BoardRuntime {
 
   async slice(input: SliceInput): Promise<SliceOutput> {
     this.input = input;
-    if (input.serial) this.serialIn += input.serial;
+    if (input.serial) this.usb.inp += input.serial;
+    for (const [id, d] of Object.entries(input.data ?? {})) {
+      const box = this.inbox(Number(id));
+      for (const [k, v] of Object.entries(d as Record<string, unknown>)) box[k] = k === 'text' ? String(box.text ?? '') + String(v) : k === 'packets' ? [...((box.packets as unknown[]) ?? []), ...(v as unknown[])].slice(-32) : v;
+    }
+    for (const p of this.ports) p.pull();
+    this.groups = new Map((input.joined ?? []).flatMap((g) => g.map((n) => [n, g] as const)));
+    this.edges = [];
+    for (const d of this.devices) d.sent = undefined;
     this.sliceStart = this.now;
     this.sliceEnd = Math.max(input.until, this.now);
     for (const p of this.pins) {
@@ -248,6 +288,7 @@ export class SketchRuntime implements BoardRuntime {
         await parked;
       } else {
         await this.runInterrupts();
+        await this.runCallbacks();
         const w = this.wake;
         this.wake = null;
         if (w && !this.stopped) {
@@ -262,6 +303,7 @@ export class SketchRuntime implements BoardRuntime {
     const span = Math.max(1e-9, this.now - this.sliceStart);
     const pins: Record<number, PinReport> = {};
     this.pins.forEach((p, i) => {
+      if (!(i in this.profile.pins)) return;
       const acc = p.acc + p.out * (this.now - Math.max(p.since, this.sliceStart));
       pins[i] = {
         mode: p.mode, level: this.level(i), avg: Math.min(1, Math.max(0, acc / span)), rises: p.rises,
@@ -270,7 +312,7 @@ export class SketchRuntime implements BoardRuntime {
         ...(p.tone !== undefined ? { tone: p.tone } : {}),
       };
     });
-    const out: SliceOutput = { now: this.now, pins, serial: this.serialOut, warnings: this.newWarnings, ...(this.error ? { error: this.error } : {}), ...(this.stopped ? { stopped: true } : {}) };
+    const out: SliceOutput = { now: this.now, pins, serial: this.serialOut, warnings: this.newWarnings, ...(this.error ? { error: this.error } : {}), ...(this.stopped ? { stopped: true } : {}), ...(this.edges.length ? { edges: this.edges } : {}), ...(this.devices.length ? { devices: this.devices.map((d) => ({ ...d })) } : {}) };
     this.serialOut = '';
     return out;
   }
@@ -301,14 +343,14 @@ export class SketchRuntime implements BoardRuntime {
   private async main() {
     const t = this.translation!;
     try {
-      const make = compile(t.js);
-      const sketch = make(...API.map((name) => this.api[name]));
+      const make = compile(t.js, this.names);
+      const sketch = make(...this.names.map((name) => this.api[name]));
       const [setup, loop] = await sketch();
       await setup?.();
       if (!loop) { this.stopped = true; return; }
       for (;;) {
         await loop();
-        this.now += COST.loop;
+        this.now += this.cost.loop;
         if (this.now >= this.sliceEnd) await this.park();
       }
     } catch (e) {
@@ -320,9 +362,7 @@ export class SketchRuntime implements BoardRuntime {
   /** Runs the handlers of interrupts whose pin changed between slices (or, for LOW, is low). */
   private async runInterrupts() {
     if (!this.interrupts.size || !this.interruptsOn) return;
-    for (const pin of INTERRUPT_PINS) {
-      const isr = this.interrupts.get(pin);
-      if (!isr) continue;
+    for (const [pin, isr] of this.interrupts) {
       const was = this.lastLevels[pin] ?? this.level(pin);
       const now = this.level(pin);
       const fire = isr.mode === 0 ? now === 0
@@ -340,7 +380,18 @@ export class SketchRuntime implements BoardRuntime {
     }
   }
 
+  /** Runs what a library's news calls: messages that came by ESP-NOW, and whether one was heard. */
+  private async runCallbacks() {
+    (this.api.__deliver as () => void)();
+    while (this.calls.length && !this.stopped) {
+      this.inIsr = true;
+      try { await this.calls.shift()!(); } catch (e) { this.error = { message: e instanceof Error ? e.message : String(e), line: stackLine(e) }; this.stopped = true; } finally { this.inIsr = false; }
+    }
+  }
+  private inbox(id: number) { let b = this.boxes.get(id); if (!b) this.boxes.set(id, (b = {})); return b; }
+
   // ---------------------------------------------------------------- pins
+  private name(i: number) { return this.profile.pins[i] ?? String(i); }
 
   private warn(text: string) {
     if (this.warnings.has(text)) return;
@@ -350,7 +401,7 @@ export class SketchRuntime implements BoardRuntime {
 
   private checkPin(p: unknown, what: string): number {
     const n = Number(p);
-    if (!Number.isInteger(n) || n < 0 || n >= UNO_PINS) throw new Error(`${what}(${String(p)}): an Uno has pins 0 to 13 and A0 to A5.`);
+    if (!Number.isInteger(n) || !(n in this.profile.pins)) throw new Error(`${what}(${String(p)}): ${this.profile.id === 'uno' ? 'an Uno has pins 0 to 13 and A0 to A5' : `${this.profile.name} has no such pin. It has ${Object.values(this.profile.pins).join(', ')}`}.`);
     return n;
   }
 
@@ -359,38 +410,42 @@ export class SketchRuntime implements BoardRuntime {
     p.acc += p.out * (this.now - Math.max(p.since, this.sliceStart));
     p.since = this.now;
     if (v >= 0.5 && p.out < 0.5) p.rises++;
+    if (p.pwm === undefined && p.tone === undefined && p.servo === undefined && p.mode === 'output' && (v >= 0.5) !== (p.out >= 0.5) && this.edges.length < 6000) this.edges.push([this.now, i, v >= 0.5 ? 1 : 0]);
     p.out = v;
   }
 
   private level(i: number): 0 | 1 {
     const p = this.pins[i];
     if (p.mode === 'output') return p.out >= 0.5 ? 1 : 0;
+    // joined to a pin this board is driving itself, through a wire or a key
+    for (const j of this.groups.get(i) ?? []) if (j !== i && this.pins[j]?.mode === 'output' && this.pins[j].pwm === undefined) return this.pins[j].out >= 0.5 ? 1 : 0;
     const echo = this.input.echo[i];
     if (echo) return 0;
     const driven = this.input.drive[i];
     if (driven !== undefined) return driven;
-    if (i >= 14 && this.input.volts[i] !== undefined) return this.input.volts[i] > 2.5 ? 1 : 0;
+    if (this.input.volts[i] !== undefined) return this.input.volts[i] > this.profile.logic / 2 ? 1 : 0;
     if (p.mode === 'pullup') return 1;
     return 0;
   }
 
-  private serialWrite(text: string) {
-    if (!this.baud) {
-      this.warn('Serial.print was called before Serial.begin(), so nothing was sent.');
+  private serialWrite(port: SerialPort, text: string) {
+    if (!port.baud) {
+      this.warn(`${port.name}.print was called before ${port.name}.begin(), so nothing was sent.`);
       return;
     }
     // the transmit buffer holds 64 characters; past that, print waits for the line
-    const charMs = 10000 / this.baud;
-    this.txFree = Math.max(this.txFree, this.now) + text.length * charMs;
-    const wait = this.txFree - this.now - 64 * charMs;
+    const charMs = 10000 / port.baud;
+    port.free = Math.max(port.free, this.now) + text.length * charMs;
+    const wait = port.free - this.now - 64 * charMs;
     if (wait > 0) this.now += wait;
-    this.serialOut += text;
+    port.send(text);
   }
 
   // ---------------------------------------------------------------- the Arduino API
 
-  private readonly api: Record<string, unknown> = (() => {
-    const rt = this;
+  private readonly api: Record<string, unknown>;
+  private makeApi(): Record<string, unknown> {
+    const rt = this, COST = this.cost, INTERRUPT_PINS = this.profile.interrupts === 'all' ? null : this.profile.interrupts;
     const pinModeOf = (m: unknown): PinMode => (m === 2 ? 'pullup' : m === 1 ? 'output' : 'input');
     const rand = () => {
       // xorshift, so runs repeat exactly
@@ -399,10 +454,10 @@ export class SketchRuntime implements BoardRuntime {
       rt.seed = x >>> 0;
       return rt.seed / 4294967296;
     };
-    const readSerialUntil = async (stop: (s: string) => boolean): Promise<string> => {
-      const end = rt.now + rt.serialTimeout;
+    const readSerialUntil = async (port: SerialPort, stop: (s: string) => boolean): Promise<string> => {
+      const end = rt.now + port.timeout;
       for (;;) {
-        if (stop(rt.serialIn)) break;
+        if (stop(port.inp)) break;
         if (rt.now >= end) break;
         await rt.sleepUntil(Math.min(end, rt.sliceEnd + 1e-6));
       }
@@ -450,92 +505,104 @@ export class SketchRuntime implements BoardRuntime {
         rt.setOut(this.pin, this.readMicroseconds() / 20000);
       }
     }
-    const serial = {
-      begin(baud: number) { rt.baud = Number(baud) || 9600; },
-      end() { rt.baud = 0; },
-      print(v: unknown, fmt?: number) { const s = printable(v, fmt); rt.serialWrite(s); return s.length; },
-      println(v: unknown = '', fmt?: number) { const s = `${printable(v, fmt)}\r\n`; rt.serialWrite(s); return s.length; },
+    const serialCalls = (port: SerialPort) => ({
+      begin(baud: number) { port.baud = Number(baud) || 9600; },
+      end() { port.baud = 0; },
+      print(v: unknown, fmt?: number) { const s = printable(v, fmt); rt.serialWrite(port, s); return s.length; },
+      println(v: unknown = '', fmt?: number) { const s = `${printable(v, fmt)}\r\n`; rt.serialWrite(port, s); return s.length; },
       write(v: unknown) {
         const s = typeof v === 'number' ? String.fromCharCode(v & 0xff) : printable(v);
-        rt.serialWrite(s);
+        rt.serialWrite(port, s);
         return s.length;
       },
-      available() { return rt.serialIn.length; },
+      available() { return port.inp.length; },
       availableForWrite() { return 64; },
       read() {
-        if (!rt.serialIn.length) return -1;
-        const c = rt.serialIn.charCodeAt(0);
-        rt.serialIn = rt.serialIn.slice(1);
+        if (!port.inp.length) return -1;
+        const c = port.inp.charCodeAt(0);
+        port.inp = port.inp.slice(1);
         return c;
       },
-      peek() { return rt.serialIn.length ? rt.serialIn.charCodeAt(0) : -1; },
-      setTimeout(ms: number) { rt.serialTimeout = Number(ms); },
+      peek() { return port.inp.length ? port.inp.charCodeAt(0) : -1; },
+      setTimeout(ms: number) { port.timeout = Number(ms); },
       async flush() {
-        if (rt.txFree > rt.now) await rt.sleepUntil(rt.txFree);
+        if (port.free > rt.now) await rt.sleepUntil(port.free);
       },
       async readString() {
-        await readSerialUntil(() => false);
-        const s = rt.serialIn;
-        rt.serialIn = '';
+        await readSerialUntil(port, () => false);
+        const s = port.inp;
+        port.inp = '';
         return s;
       },
       async readStringUntil(stop: number | string) {
         const ch = typeof stop === 'number' ? String.fromCharCode(stop) : String(stop);
-        await readSerialUntil((s) => s.includes(ch));
-        const at = rt.serialIn.indexOf(ch);
-        const s = at >= 0 ? rt.serialIn.slice(0, at) : rt.serialIn;
-        rt.serialIn = at >= 0 ? rt.serialIn.slice(at + 1) : '';
+        await readSerialUntil(port, (s) => s.includes(ch));
+        const at = port.inp.indexOf(ch);
+        const s = at >= 0 ? port.inp.slice(0, at) : port.inp;
+        port.inp = at >= 0 ? port.inp.slice(at + 1) : '';
         return s;
       },
       async parseInt() {
-        await readSerialUntil((s) => /-?\d+\D/.test(s));
-        const m = /^\D*?(-?\d+)/.exec(rt.serialIn);
-        if (!m) { rt.serialIn = rt.serialIn.replace(/^\D+/, ''); return 0; }
-        rt.serialIn = rt.serialIn.slice(m.index + m[0].length);
+        await readSerialUntil(port, (s) => /-?\d+\D/.test(s));
+        const m = /^\D*?(-?\d+)/.exec(port.inp);
+        if (!m) { port.inp = port.inp.replace(/^\D+/, ''); return 0; }
+        port.inp = port.inp.slice(m.index + m[0].length);
         return Number(m[1]);
       },
       async readBytes(buf: unknown[], n: number) {
-        await readSerialUntil((s) => s.length >= n);
-        const s = rt.serialIn.slice(0, n);
-        rt.serialIn = rt.serialIn.slice(s.length);
+        await readSerialUntil(port, (s) => s.length >= n);
+        const s = port.inp.slice(0, n);
+        port.inp = port.inp.slice(s.length);
         for (let j = 0; j < s.length && j < buf.length; j++) buf[j] = s.charCodeAt(j);
         return s.length;
       },
       async readBytesUntil(stop: number | string, buf: unknown[], n: number) {
         const ch = typeof stop === 'number' ? String.fromCharCode(stop) : String(stop);
-        await readSerialUntil((s) => s.includes(ch) || s.length >= n);
-        const at = rt.serialIn.indexOf(ch);
-        const s = rt.serialIn.slice(0, at >= 0 ? Math.min(at, n) : n);
-        rt.serialIn = rt.serialIn.slice(s.length + (at === s.length ? 1 : 0));
+        await readSerialUntil(port, (s) => s.includes(ch) || s.length >= n);
+        const at = port.inp.indexOf(ch);
+        const s = port.inp.slice(0, at >= 0 ? Math.min(at, n) : n);
+        port.inp = port.inp.slice(s.length + (at === s.length ? 1 : 0));
         for (let j = 0; j < s.length && j < buf.length; j++) buf[j] = s.charCodeAt(j);
         return s.length;
       },
       async find(target: string) {
         const t = String(target);
-        await readSerialUntil((s) => s.includes(t));
-        const at = rt.serialIn.indexOf(t);
-        rt.serialIn = at >= 0 ? rt.serialIn.slice(at + t.length) : '';
+        await readSerialUntil(port, (s) => s.includes(t));
+        const at = port.inp.indexOf(t);
+        port.inp = at >= 0 ? port.inp.slice(at + t.length) : '';
         return at >= 0;
       },
       async findUntil(target: string, term: string) {
         const t = String(target), e = String(term);
-        await readSerialUntil((s) => s.includes(t) || s.includes(e));
-        const at = rt.serialIn.indexOf(t), end = rt.serialIn.indexOf(e);
+        await readSerialUntil(port, (s) => s.includes(t) || s.includes(e));
+        const at = port.inp.indexOf(t), end = port.inp.indexOf(e);
         const found = at >= 0 && (end < 0 || at < end);
-        rt.serialIn = found ? rt.serialIn.slice(at + t.length) : end >= 0 ? rt.serialIn.slice(end + e.length) : '';
+        port.inp = found ? port.inp.slice(at + t.length) : end >= 0 ? port.inp.slice(end + e.length) : '';
         return found;
       },
       async parseFloat() {
-        await readSerialUntil((s) => /-?\d+(\.\d+)?[^\d.]/.test(s));
-        const m = /^[^\d-]*?(-?\d+(?:\.\d+)?)/.exec(rt.serialIn);
+        await readSerialUntil(port, (s) => /-?\d+(\.\d+)?[^\d.]/.test(s));
+        const m = /^[^\d-]*?(-?\d+(?:\.\d+)?)/.exec(port.inp);
         if (!m) return 0;
-        rt.serialIn = rt.serialIn.slice(m.index + m[0].length);
+        port.inp = port.inp.slice(m.index + m[0].length);
         return Number(m[1]);
       },
+          printf(f: string, ...a: unknown[]) { const s = format(textOf(f), a); rt.serialWrite(port, s); return s.length; },
+      setDebugOutput() {}, setRxBufferSize() {},
+    });
+    const serial = serialCalls(this.usb);
+    const host: LibHost = {
+      profile: rt.profile, now: () => rt.now, wait: (t) => rt.sleepUntil(t), turn: () => rt.sleepUntil(rt.sliceEnd + 1e-6), pin: (p, what) => rt.checkPin(p, what), warn: (t) => rt.warn(t),
+      use(lib, pins, addr) { const u: DeviceUse = { id: rt.devices.length + 1, lib, pins, ...(addr !== undefined ? { addr } : {}) }; rt.devices.push(u); return u; },
+      inbox: (id) => rt.inbox(id), show: (v, f) => printable(v, f),
+      set(i, l) { rt.pins[i].mode = 'output'; rt.pins[i].pwm = undefined; rt.now += COST.digitalWrite; rt.setOut(i, l); }, read: (i) => rt.level(i), mode(i, m) { rt.configured.add(i); rt.pins[i].mode = m; },
+      ping(trig, echo) { const e = rt.input.echo[echo]; return e && e.trig === trig ? e.mm : null; },
+      serial(port) { rt.ports.push(port); return serialCalls(port); }, callback(fn, ...a) { rt.calls.push(() => fn(...a)); },
     };
     const api: Record<string, unknown> = {
-      HIGH: 1, LOW: 0, INPUT: 0, OUTPUT: 1, INPUT_PULLUP: 2, LED_BUILTIN,
-      A0: 14, A1: 15, A2: 16, A3: 17, A4: 18, A5: 19,
+      HIGH: 1, LOW: 0, INPUT: 0, OUTPUT: 1, INPUT_PULLUP: 2, INPUT_PULLDOWN: 0, LED_BUILTIN: rt.profile.led, MSBFIRST: 1, LSBFIRST: 0,
+      ...Object.fromEntries(rt.profile.a.map((n, i) => [`A${i}`, n])), ...(rt.profile.id === 'esp32' ? { T0: 4 } : { SDA: rt.profile.i2c[0], SCL: rt.profile.i2c[1] }),
+      ...(rt.profile.int32 ? {} : { D0: 0, D1: 1 }),
       CHANGE: 1, FALLING: 2, RISING: 3, DEC: 10, HEX: 16, OCT: 8, BIN: 2,
       PI: Math.PI, HALF_PI: Math.PI / 2, TWO_PI: Math.PI * 2, DEG_TO_RAD: Math.PI / 180, RAD_TO_DEG: 180 / Math.PI, EULER: Math.E,
       DEFAULT: 1, EXTERNAL: 0, INTERNAL: 3,
@@ -543,6 +610,7 @@ export class SketchRuntime implements BoardRuntime {
         const i = rt.checkPin(pin, 'pinMode');
         rt.configured.add(i);
         rt.pins[i].mode = pinModeOf(mode);
+        if (rt.pins[i].mode === 'output' && rt.profile.inputOnly?.includes(i)) { rt.warn(`${rt.name(i)} can only be an input on ${rt.profile.name}.`); rt.pins[i].mode = 'input'; }
         if (rt.pins[i].mode !== 'output') rt.setOut(i, 0);
         rt.now += COST.call;
       },
@@ -555,7 +623,7 @@ export class SketchRuntime implements BoardRuntime {
           // on an input, digitalWrite turns the pull-up on or off
           p.mode = on ? 'pullup' : 'input';
           if (on && !rt.configured.has(i)) {
-            rt.warn(`digitalWrite(${pinName(i)}, HIGH) before pinMode(${i}, OUTPUT) only turns the pin's pull-up on, so an LED on it glows dimly and a motor driver may not switch.`);
+            rt.warn(`digitalWrite(${rt.name(i)}, HIGH) before pinMode(${i}, OUTPUT) only turns the pin's pull-up on, so an LED on it glows dimly and a motor driver may not switch.`);
           }
           return;
         }
@@ -570,40 +638,39 @@ export class SketchRuntime implements BoardRuntime {
         rt.now += COST.digitalRead;
         const p = rt.pins[i];
         if (p.mode === 'input' && rt.input.drive[i] === undefined && rt.input.volts[i] === undefined && !rt.input.echo[i]) {
-          rt.warn(`${pinName(i)} is an input with no pull-up and nothing driving it, so it reads at random on a real board. For a switch to ground, use pinMode(${i}, INPUT_PULLUP).`);
+          rt.warn(`${rt.name(i)} is an input with no pull-up and nothing driving it, so it reads at random on a real board. For a switch to ground, use pinMode(${i}, INPUT_PULLUP).`);
         }
         return rt.level(i);
       },
       analogRead(pin: number) {
-        let ch = Number(pin);
-        if (ch >= 14) ch -= 14;
-        if (!Number.isInteger(ch) || ch < 0 || ch > 5) throw new Error(`analogRead(${String(pin)}): an Uno has analog inputs A0 to A5.`);
+        const pr = rt.profile, n = Number(pin), ch = !pr.int32 && n < 14 ? n + 14 : n, top = 2 ** rt.adcBits - 1;
+        if (!pr.analog.includes(ch)) throw new Error(`analogRead(${String(pin)}): ${pr.id === 'uno' ? 'an Uno has analog inputs A0 to A5' : `${pr.name} can only measure on ${pr.analog.map((x) => pr.pins[x]).join(', ')}`}.`);
         rt.now += COST.analogRead;
-        const v = rt.input.volts[14 + ch];
+        const v = rt.input.volts[ch];
         if (v === undefined) {
-          rt.warn(`A${ch} has nothing connected, so analogRead gives noise.`);
-          return Math.round(300 + rand() * 400);
+          rt.warn(`${rt.name(ch)} has nothing connected, so analogRead gives noise.`);
+          return Math.round((300 + rand() * 400) * (top / 1023));
         }
-        return Math.max(0, Math.min(1023, Math.round((v / 5) * 1023)));
+        return Math.max(0, Math.min(top, Math.round((v / pr.vref) * top)));
       },
       analogWrite(pin: number, value: number) {
         const i = rt.checkPin(pin, 'analogWrite');
-        const v = Math.max(0, Math.min(255, Math.trunc(Number(value))));
+        const v = Math.max(0, Math.min(2 ** rt.pwmBits - 1, Math.trunc(Number(value))));
         const p = rt.pins[i];
         p.mode = 'output';
         p.tone = undefined;
         rt.now += COST.analogWrite;
-        const timer1 = (i === 9 || i === 10) && rt.servos.size > 0;
-        if (!PWM_PINS.includes(i) || timer1) {
+        const pwm = rt.profile.pwm, timer1 = pwm !== 'all' && (i === 9 || i === 10) && rt.servos.size > 0;
+        if ((pwm !== 'all' && !pwm.includes(i)) || timer1) {
           rt.warn(timer1
-            ? `analogWrite(${pinName(i)}): the Servo library uses Timer1 on an Uno, so pins 9 and 10 lose PWM and are only on or off.`
-            : `analogWrite(${pinName(i)}): an Uno only has PWM on pins 3, 5, 6, 9, 10 and 11, so this pin is just on (128 and up) or off.`);
+            ? `analogWrite(${rt.name(i)}): the Servo library uses Timer1 on an Uno, so pins 9 and 10 lose PWM and are only on or off.`
+            : `analogWrite(${rt.name(i)}): an Uno only has PWM on pins 3, 5, 6, 9, 10 and 11, so this pin is just on (128 and up) or off.`);
           p.pwm = undefined;
           rt.setOut(i, v >= 128 ? 1 : 0);
           return;
         }
         p.pwm = v;
-        rt.setOut(i, v / 255);
+        rt.setOut(i, v / (2 ** rt.pwmBits - 1));
       },
       analogReference() { /* the default 5 V reference is assumed */ },
       millis: () => Math.floor(rt.now) >>> 0,
@@ -656,12 +723,13 @@ export class SketchRuntime implements BoardRuntime {
         rt.setOut(i, 0);
       },
       attachInterrupt(n: number, fn: () => unknown, mode: number) {
-        const pin = INTERRUPT_PINS[Number(n)];
-        if (pin === undefined) throw new Error(`attachInterrupt(${String(n)}): an Uno has interrupts 0 (pin 2) and 1 (pin 3). Use digitalPinToInterrupt(pin).`);
+        const pin = INTERRUPT_PINS ? INTERRUPT_PINS[Number(n)] : Number(n) in rt.profile.pins ? Number(n) : undefined;
+        if (pin === undefined) throw new Error(`attachInterrupt(${String(n)}): ${INTERRUPT_PINS ? 'an Uno has interrupts 0 (pin 2) and 1 (pin 3)' : `${rt.profile.name} has no such pin`}. Use digitalPinToInterrupt(pin).`);
         rt.interrupts.set(pin, { fn, mode: Number(mode) });
       },
-      detachInterrupt(n: number) { rt.interrupts.delete(INTERRUPT_PINS[Number(n)]); },
-      digitalPinToInterrupt: (p: number) => INTERRUPT_PINS.indexOf(Number(p)),
+      detachInterrupt(n: number) { rt.interrupts.delete(INTERRUPT_PINS ? INTERRUPT_PINS[Number(n)] : Number(n)); },
+      digitalPinToInterrupt: (p: number) => (INTERRUPT_PINS ? INTERRUPT_PINS.indexOf(Number(p)) : Number(p)),
+      portENTER_CRITICAL() {}, portEXIT_CRITICAL() {}, IRAM_ATTR: 0,
       interrupts() { rt.interruptsOn = true; },
       noInterrupts() { rt.interruptsOn = false; },
       map(x: number, a: number, b: number, c: number, d: number) {
@@ -678,6 +746,23 @@ export class SketchRuntime implements BoardRuntime {
       },
       randomSeed(s: number) { rt.seed = (Number(s) >>> 0) || 1; },
       bit: (b: number) => 1 << b,
+      asin: Math.asin, acos: Math.acos, log10: Math.log10, isnan: (v: unknown) => Number.isNaN(Number(v)), isinf: (v: unknown) => Math.abs(Number(v)) === Infinity, NAN: NaN, INFINITY: Infinity,
+      radians: (d: number) => (d * Math.PI) / 180, degrees: (r: number) => (r * 180) / Math.PI, lround: Math.round, trunc: Math.trunc,
+      analogReadResolution(b: number) { rt.adcBits = Number(b); }, analogWriteResolution(b: number) { rt.pwmBits = Number(b); }, analogWriteFreq() {}, analogWriteFrequency() {}, analogSetAttenuation() {}, analogSetPinAttenuation() {}, ADC_11db: 3,
+      // the ESP32's own PWM calls: channels in the older core, pins in the newer
+      ledcSetup(ch: number, f: number, bits: number) { rt.ledc.set(-1 - Number(ch), Number(bits)); return Number(f); },
+      ledcAttachPin(pin: number, ch: number) { rt.ledcPins.set(Number(ch), rt.checkPin(pin, 'ledcAttachPin')); },
+      ledcAttach(pin: number, _f: number, bits: number) { rt.ledc.set(rt.checkPin(pin, 'ledcAttach'), Number(bits)); return true; }, ledcDetach() {},
+      ledcWrite(at: number, duty: number) { const pin = rt.ledcPins.get(Number(at)) ?? Number(at), bits = rt.ledc.get(rt.ledcPins.has(Number(at)) ? -1 - Number(at) : Number(at)) ?? 8, i = rt.checkPin(pin, 'ledcWrite'), p = rt.pins[i]; p.mode = 'output'; p.tone = undefined; p.pwm = Number(duty); rt.setOut(i, Math.max(0, Math.min(1, Number(duty) / (2 ** bits - 1)))); rt.now += COST.analogWrite; },
+      shiftOut(data: number, clock: number, order: number, value: number) { for (let k = 0; k < 8; k++) { (api.digitalWrite as (p: number, v: number) => void)(data, (Number(value) >> (Number(order) ? 7 - k : k)) & 1); (api.digitalWrite as (p: number, v: number) => void)(clock, 1); (api.digitalWrite as (p: number, v: number) => void)(clock, 0); } },
+      memcpy(a: unknown, b: unknown, n?: number) { fromBytes(a, toBytes(b).slice(0, n)); return a; }, memset(a: unknown, v: number, n: number) { fromBytes(a, Array(Number(n)).fill(Number(v))); return a; },
+      strlen: (v: unknown) => textOf(v).length, strcmp: (a: unknown, b: unknown) => (textOf(a) < textOf(b) ? -1 : textOf(a) > textOf(b) ? 1 : 0), strncmp: (a: unknown, b: unknown, n: number) => (textOf(a).slice(0, n) === textOf(b).slice(0, n) ? 0 : 1),
+      strcpy(a: unknown, b: unknown) { fromBytes(a, [...toBytes(textOf(b))]); return a; }, strncpy(a: unknown, b: unknown, n: number) { fromBytes(a, toBytes(textOf(b)).slice(0, n)); return a; }, strcat(a: unknown, b: unknown) { fromBytes(a, toBytes(textOf(a) + textOf(b))); return a; }, strstr: (a: unknown, b: unknown) => (textOf(a).includes(textOf(b)) ? textOf(a).slice(textOf(a).indexOf(textOf(b))) : null), strtok: () => null,
+      atoi: (v: unknown) => parseInt(textOf(v), 10) || 0, atol: (v: unknown) => parseInt(textOf(v), 10) || 0, atof: (v: unknown) => parseFloat(textOf(v)) || 0,
+      sprintf(a: unknown, f: unknown, ...r: unknown[]) { const t = format(textOf(f), r); fromBytes(a, toBytes(t)); return t.length; }, snprintf(a: unknown, n: number, f: unknown, ...r: unknown[]) { const t = format(textOf(f), r).slice(0, Math.max(0, Number(n) - 1)); fromBytes(a, toBytes(t)); return t.length; },
+      dtostrf(v: number, w: number, p: number, a: unknown) { fromBytes(a, toBytes(Number(v).toFixed(p).padStart(w))); return a; }, itoa(v: number, a: unknown, b = 10) { fromBytes(a, toBytes(Math.trunc(Number(v)).toString(b))); return a; },
+      bitSet: (v: number, b: number) => v | (1 << b), bitClear: (v: number, b: number) => v & ~(1 << b), bitWrite: (v: number, b: number, x: number) => (x ? v | (1 << b) : v & ~(1 << b)), word: (a: number, b?: number) => (b === undefined ? a : (a << 8) | b),
+      ...sketchLibs(host),
       bitRead: (v: number, b: number) => (v >> b) & 1,
       highByte: (v: number) => (v >> 8) & 0xff,
       lowByte: (v: number) => v & 0xff,
@@ -694,8 +779,12 @@ export class SketchRuntime implements BoardRuntime {
       yield: () => undefined,
       __w8: wrapInt(8, true), __wu8: wrapInt(8, false), __w16: wrapInt(16, true), __wu16: wrapInt(16, false),
       __w32: wrapInt(32, true), __wu32: wrapInt(32, false),
-      __arr: makeArray,
-      __sizeof: (v: unknown) => (Array.isArray(v) ? v.length : typeof v === 'string' ? v.length + 1 : 1),
+      __arr: makeArray, __typed(a: unknown[], st: string, n?: number) { while (n !== undefined && a.length < n) a.push(Array.isArray(a[0]) ? (a[0] as unknown[]).map(() => 0) : st === 'string' ? '' : 0); return typed(a, st); },
+      __view(C: new () => unknown, from: unknown) { if (from instanceof C) return from; const o = new C(); fromBytes(o, toBytes(from)); return o; },
+      __chars: (text: unknown, n: number, st = 'i8') => { const b = toBytes(textOf(text)); return typed(Array.from({ length: Number(n) }, (_, i) => b[i] ?? 0), st); },
+      __struct: makeStruct, __copy: copyOf, __ref: (get: () => unknown, set: (v: unknown) => void, st: string) => new Ref(get, set, st),
+      __new: (C: new (v?: unknown) => unknown, list: unknown[]) => list.map((v) => new C(v)),
+      __sizeof: sizeOfValue,
       __t() {
         rt.now += COST.tick;
         return rt.now >= rt.sliceEnd || (++rt.ticks & 4095) === 0;
@@ -707,5 +796,7 @@ export class SketchRuntime implements BoardRuntime {
       __ch: (v: unknown) => (Array.isArray(v) || typeof v === 'string' ? v : new CharBox(Number(v))),
     };
     return api;
-  })();
+  }
+  private readonly ledc = new Map<number, number>();
+  private readonly ledcPins = new Map<number, number>();
 }
