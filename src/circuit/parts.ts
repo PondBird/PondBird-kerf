@@ -39,11 +39,14 @@ export const valueOf = (part: Pick<CircuitPart, 'type' | 'opts'>): string => par
 
 /** A pin by its id or any other name it goes by, whatever the case. */
 export function findPin(part: Pick<CircuitPart, 'type' | 'opts'>, name: string): PinDef | null {
-  const pins = pinsOf(part), n = name.trim().toUpperCase();
+  const pins = pinsOf(part), runs = partDef(part.type).runs;
+  let n = name.trim().toUpperCase().replace(/^(GPIO|GP|IO|D|P)_(\d+)$/, '$1$2');
+  // on a Raspberry Pi a bare number could mean the header's pin or the GPIO, so it has to be said
+  if (runs && runs !== 'pi' && /^\d+$/.test(n) && !pins.some((p) => [p.id, ...(p.also ?? [])].includes(n))) n = `GPIO${n}`;
   const hit = (test: (p: PinDef) => boolean) => pins.find(test) ?? null;
   return hit((p) => p.id.toUpperCase() === n) ?? hit((p) => (p.also ?? []).some((a) => a.toUpperCase() === n)) ??
     hit((p) => /^\d+$/.test(n) && p.id.toUpperCase() === `D${n}`) ?? hit((p) => /^(GPIO|GP|IO|D|P)\d+$/.test(n) && [p.id, ...(p.also ?? [])].some((a) => new RegExp(`^(GPIO|GP|IO|D|P)${n.replace(/\D/g, '')}$`, 'i').test(a))) ??
-    hit((p) => /^(GROUND|G|-|0V)$/.test(n) && p.type === 'ground') ?? (/^\d+$/.test(n) && !partDef(part.type).runs ? pins[Number(n) - 1] ?? null : null);
+    hit((p) => /^(GROUND|G|-|0V)$/.test(n) && p.type === 'ground') ?? (/^\d+$/.test(n) && !runs ? pins[Number(n) - 1] ?? null : null);
 }
 
 /** Pins joined inside the part: GND with GND.2, the two sides of a button. */

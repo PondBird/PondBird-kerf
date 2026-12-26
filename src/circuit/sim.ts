@@ -287,6 +287,7 @@ class BoardSim {
     this.status.state = out.stopped ? 'stopped' : 'running';
     if (out.error) this.status.error = out.error;
     for (const w of out.warnings) this.unit.sim.warn(this.unit, this.part.ref, `${this.part.ref}: ${w}`);
+    const drawn = new Set((out.edges ?? []).map((e) => e[1]));
     for (const [num, d] of this.drives) {
       const r: PinReport | undefined = out.pins[num];
       d.events = [];
@@ -294,7 +295,7 @@ class BoardSim {
       d.mode = r.mode === 'output' ? 'out' : r.mode === 'pullup' ? 'up' : r.pull === 'down' ? 'down' : 'z';
       d.servo = r.servo; d.tone = r.tone;
       d.level = r.level;
-      d.duty = r.pwm !== undefined ? r.avg : r.servo !== undefined ? 0 : r.tone !== undefined ? 0.5 : undefined;
+      d.duty = r.pwm !== undefined ? r.avg : drawn.has(num) ? undefined : r.servo !== undefined ? 0 : r.tone !== undefined ? 0.5 : undefined;
     }
     for (const [t, num, l] of out.edges ?? []) this.drives.get(num)?.events.push([Math.max(0, (t - from) / 1000), l]);
     const led = out.pins[p.led];
