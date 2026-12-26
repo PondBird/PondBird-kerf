@@ -62,6 +62,13 @@ describe('circuit tools of the assistant', () => {
     expect((await call('run_circuit', { controls: [{ at: 0, part: 'R1', value: 1 }] })).said).toContain('nothing to press');
   });
 
+  it('keeps a part whose setting makes no sense, and says what it can be', async () => {
+    const { call, store } = bench();
+    const made = await call('build_circuit', { name: 'Pack', parts: [{ ref: 'BT1', type: 'battery', set: { pack: '7.4 V' } }, { ref: 'D1', type: 'led', set: { color: 'ultraviolet' } }], wires: ['BT1.- D1.K'] });
+    expect(store.doc.circuits![0].parts.map((p) => p.ref)).toEqual(expect.arrayContaining(['BT1', 'D1'])); expect(store.doc.circuits![0].wires).toHaveLength(1);
+    expect(made.said.not_done.join('\n')).toMatch(/BT1 is in the circuit.*no setting "pack"[^\n]*2 × 18650/); expect(made.said.not_done.join('\n')).toMatch(/D1 is in the circuit.*Red/);
+  });
+
   it('changes a circuit, makes its board, and keeps the board in step', async () => {
     const { call, store } = bench();
     await call('build_circuit', LAMP);

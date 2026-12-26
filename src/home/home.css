@@ -85,6 +85,7 @@ main > section { scroll-margin-top: 16px; }
 .feature { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(32px, 5vw, 72px); align-items: center; padding: clamp(48px, 7vw, 96px) 0; }
 .feature + .feature { border-top: 1px solid var(--line); }
 .feature.flip .copy { order: 2; }
+@media (min-width: 901px) { .feature.flip.picture { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); } }
 .feature .copy p { margin-top: 16px; color: var(--ink-2); max-width: 54ch; }
 .feature .chat { justify-self: center; width: min(100%, 420px); }
 .ticks, .dashes { list-style: none; padding: 0; margin: 22px 0 0; display: flex; flex-direction: column; gap: 10px; }

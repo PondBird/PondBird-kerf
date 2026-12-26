@@ -134,11 +134,17 @@ export function createView3D(session: CircuitSession, say: (text: string) => voi
   const ray = new Raycaster(), from = (e: PointerEvent | MouseEvent) => { const r = canvas.getBoundingClientRect(); ray.setFromCamera(new Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const onPlane = (z: number): Vec2 | null => { const v = ray.ray.intersectPlane(new Plane(new Vector3(0, 0, 1), -z), new Vector3()); return v ? [v.x, v.y] : null; };
   function pinNear(x: number, y: number, within: number): Spot | null {
-    const w = canvas.clientWidth, hh = canvas.clientHeight, v = new Vector3(); let best: Spot | null = null, bd = within;
+    const w = canvas.clientWidth, hh = canvas.clientHeight, v = new Vector3(), close: { s: Spot; d: number }[] = [];
     // pins are only for the taking once they can be told apart
     const mm = (2 * camera.position.distanceTo(controls.target) * Math.tan(rad(camera.fov / 2))) / hh; if (2.54 / mm < 5.5 && !session.wiring) return null;
-    for (const s of spots) { v.copy(s.at).project(camera); if (v.z > 1) continue; const d = Math.hypot(((v.x + 1) / 2) * w - x, ((1 - v.y) / 2) * hh - y) - (partDef(shown!.parts.find((p) => p.ref === s.pin.part)!.type).id === 'breadboard' ? 0 : 1); if (d < bd) { bd = d; best = s; } }
-    return best;
+    for (const s of spots) { v.copy(s.at).project(camera); if (v.z > 1) continue; const d = Math.hypot(((v.x + 1) / 2) * w - x, ((1 - v.y) / 2) * hh - y) - (partDef(shown!.parts.find((p) => p.ref === s.pin.part)!.type).id === 'breadboard' ? 0 : 1); if (d < within) close.push({ s, d }); }
+    return close.sort((a, b) => a.d - b.d).find(({ s }) => !covered(s))?.s ?? null;
+  }
+  /** A breadboard hole with a part over it: there is no getting a wire in, and the pointer means the part. */
+  function covered(s: Spot): boolean {
+    if (shown!.parts.find((p) => p.ref === s.pin.part)?.type !== 'breadboard') return false;
+    const eye = camera.position, way = s.at.clone().sub(eye), far = way.length(), look = new Raycaster(eye, way.normalize(), 0, far - 0.5);
+    return look.intersectObjects(things.children.filter((o) => o.userData.ref !== s.pin.part), true).length > 0;
   }
   const refOf = (o: { parent: unknown; userData: Record<string, unknown> } | null): string | null => { for (let q = o; q; q = q.parent as typeof o) if (q.userData.ref) return q.userData.ref as string; return null; };
   function under(): { ref?: string; wire?: string; live?: string; z: number } | null {

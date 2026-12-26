@@ -34,7 +34,7 @@ export function cleanOptions(type: string, opts: Record<string, unknown>): Recor
   const d = partDef(type), out: Record<string, string> = {};
   for (const [k, raw] of Object.entries(opts)) {
     const o = d.options?.find((q) => q.key === k || q.label.toLowerCase() === k.toLowerCase());
-    if (!o) throw new Error(`${d.name} has no setting "${k}".${d.options?.length ? ` It has: ${d.options.map((q) => q.key).join(', ')}.` : ''}`);
+    if (!o) throw new Error(`${d.name} has no setting "${k}".${d.options?.length ? ` It has: ${d.options.map((q) => `${q.key}${q.values && q.values.length < 14 ? ` (${q.values.join(', ')})` : ''}`).join('; ')}.` : ''}`);
     const v = String(raw).trim();
     if (o.free && isValue(v)) { out[o.key] = v.replace(/\s+/g, '').replace(/(ohms?|Ω|F|H|V|A)$/i, ''); continue; }
     if (!o.values) { out[o.key] = v.slice(0, 60); continue; }

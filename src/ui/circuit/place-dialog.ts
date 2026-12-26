@@ -34,7 +34,7 @@ export function placeDialog(app: App) {
   const pick = (v: PlaceAs, title: string, text: string) => h('label', { class: 'place-as' }, h('input', { type: 'radio', name: 'place-as', value: v, checked: as === v, onchange: () => { as = v; draw(); } }), h('span', {}, h('strong', {}, title), h('small', {}, text)));
   const dlg = h('dialog', { class: 'dialog place-circuit', 'aria-labelledby': 'place-title', onclose: () => dlg.remove() },
     h('form', { method: 'dialog', onsubmit: (e: SubmitEvent) => { if ((e.submitter as HTMLButtonElement | null)?.value === 'yes') setTimeout(() => put(app, c.id, as, use), 20); } },
-      h('h2', { id: 'place-title' }, `Add ${c.name} to the design`),
+      h('h2', { id: 'place-title' }, there ? `${c.name} in the design` : `Add ${c.name} to the design`),
       h('div', { class: 'place-ways', role: 'radiogroup', 'aria-label': 'How it goes in' },
         pick('board', 'As a circuit board', 'Every part soldered on one board, as you would order it'),
         pick('circuit', 'As built here', 'On its breadboards, with the wires you drew')),

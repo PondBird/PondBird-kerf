@@ -202,6 +202,8 @@ async function buildCircuit(ctx: ToolContext, input: BuildInput, signal?: AbortS
   const { store } = ctx, old = input.circuit ? find(store.doc, input.circuit) : null, failed: string[] = [];
   if (!old && !input.parts?.length) throw new Error('Give the parts of the new circuit, or name the circuit to change.');
   const attempt = (what: string, f: () => void) => { try { f(); } catch (e) { failed.push(`${what}: ${e instanceof Error ? e.message : String(e)}`); } };
+  /** The settings that make sense; for the rest the part keeps its usual ones, and the choices are told. */
+  const settingsOf = (ref: string, type: string, set: Record<string, unknown> = {}) => { let good: Record<string, string> = {}; for (const [k, v] of Object.entries(set)) attempt(`${ref} is in the circuit, but its setting was not made`, () => { good = { ...good, ...cleanOptions(type, { [k]: v }) }; }); return good; };
   let added = 0;
   const id = store.apply(old ? `Change ${old.name}` : 'New circuit', (d) => {
     const c = old ? d.circuits!.find((q) => q.id === old.id)! : newCircuit(input.name?.trim() || 'Circuit 1');
@@ -216,12 +218,12 @@ async function buildCircuit(ctx: ToolContext, input: BuildInput, signal?: AbortS
       const here = c.parts.find((q) => q.ref.toLowerCase() === p.ref.trim().toLowerCase());
       if (here) {
         if (p.type && findPartDef(p.type)?.id !== here.type) throw new Error(`it is ${partDef(here.type).name} already. Remove it first, or use another ref.`);
-        if (p.set) here.opts = { ...here.opts, ...cleanOptions(here.type, p.set) };
+        if (p.set) here.opts = { ...here.opts, ...settingsOf(here.ref, here.type, p.set) };
         if (p.name) here.name = p.name;
         return;
       }
       if (!p.type) throw new Error('give its type');
-      addPart(c, { type: p.type, ref: p.ref, ...(p.set ? { opts: p.set } : {}), ...(p.name ? { name: p.name } : {}) }); added++;
+      const made = addPart(c, { type: p.type, ref: p.ref, ...(p.name ? { name: p.name } : {}) }); made.opts = settingsOf(made.ref, made.type, p.set); added++;
     });
     for (const w of input.wires ?? []) attempt(w, () => { const [a, b] = ends(w); connect(c, a, b); });
     for (const q of input.code ?? []) attempt(`code of ${q.part}`, () => program(c, q.part, q.code, q.language));
@@ -338,7 +340,7 @@ async function pcbOf(ctx: ToolContext, input: PcbInput): Promise<ToolOutcome> {
 }
 
 async function addToDesign(ctx: ToolContext, input: { circuit?: string; as: 'board' | 'circuit'; use?: Record<string, string>; place?: Record<string, { position: Vec3; rotation?: Vec3 }> }): Promise<ToolOutcome> {
-  const { store, engine } = ctx, at = find(store.doc, input.circuit), had = new Set(bodiesOf(store.doc, at));
+  const { store, engine } = ctx, at = find(store.doc, input.circuit), had = new Set([...bodiesOf(store.doc, at), ...Object.values(input.use ?? {})]);
   for (const [ref, id] of Object.entries(input.use ?? {})) {
     const p = getPart(at, ref), can = couldBe(store.doc, at, p);
     if (!store.doc.nodes[id]) throw new Error(`There is no body ${id}.`);

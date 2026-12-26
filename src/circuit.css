@@ -158,7 +158,7 @@
 .ckt-keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
 .ckt-lcd { margin: 0; padding: 7px 9px; border-radius: 4px; background: #a9c437; color: #1c2a06; font: 500 14px/1.35 ui-monospace, 'SF Mono', Consolas, monospace; letter-spacing: 0.06em; }
 .ckt-lcd.blue { background: #2346c9; color: #e8f0ff; }
-.ckt-oled { width: 100%; image-rendering: pixelated; border-radius: 4px; background: #05080c; }
+.ckt-oled { box-sizing: border-box; width: 100%; padding: 7px; image-rendering: pixelated; border-radius: 4px; background: #05080c; }
 .ckt-send { display: grid; gap: 6px; }
 .ckt-send-row { display: flex; gap: 6px; }
 .ckt-phone { margin: 0; max-height: 90px; min-height: 26px; overflow: auto; padding: 5px 8px; border-radius: 5px; background: var(--bg); font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
