@@ -5,7 +5,7 @@ import { addPart, deleteNodes, getNode, worldMatrix } from '../core/doc';
 import type { GeometryEngine } from '../core/kernel';
 import type { Doc, PartNode, Vec3 } from '../core/types';
 import { elecKg } from './electronics';
-import { bodyPlans, leadsOf, type BodyPlan, type Lead, type LeadEnd, type PlaceAs } from './placing';
+import { bodyPlans, leadsOf, libraryPart, type BodyPlan, type Lead, type LeadEnd, type PlaceAs } from './placing';
 import { optsOf, partDef, pinsOf } from './parts';
 import type { Circuit, CircuitPart } from './types';
 
@@ -59,15 +59,18 @@ function boxOf(doc: Doc, engine: GeometryEngine, ids: string[]): { min: Vec3; ma
 
 /**
  * Puts a circuit in the design beside what is there. `use`: parts that are bodies the design has already,
- * by designator. Bodies of it that are there stay; only what is missing is added. Returns the new bodies.
+ * by designator. `skip`: parts with a body of their own to leave out. Bodies of it that are there stay; only
+ * what is missing is added. Returns the new bodies.
  */
-export function placeCircuit(doc: Doc, engine: GeometryEngine, circuitId: string, as: PlaceAs, use: Record<string, string> = {}): string[] {
+export function placeCircuit(doc: Doc, engine: GeometryEngine, circuitId: string, as: PlaceAs, use: Record<string, string> = {}, skip: readonly string[] = []): string[] {
   const c = doc.circuits?.find((q) => q.id === circuitId);
   if (!c) throw new Error('That circuit is not in this design.');
   if (!c.parts.length) throw new Error('This circuit has no parts yet.');
-  if (c.placed && c.placed.as !== as) takeOut(doc, c);
+  // made the other way, its motors stay where they were put, on whatever they turn
+  const motors = c.placed && c.placed.as !== as ? c.parts.flatMap((p) => (p.body && doc.nodes[p.body] && !elecNode(doc, p.body) ? [{ p, body: p.body, own: c.placed!.bodies.includes(p.body) }] : [])) : [];
+  if (c.placed && c.placed.as !== as) { takeOut(doc, c, motors.map((m) => m.body)); for (const m of motors) m.p.body = m.body; }
   for (const [ref, id] of Object.entries(use)) { const p = c.parts.find((q) => q.ref === ref); if (p && doc.nodes[id]) p.body = id; }
-  const plans = bodyPlans(c, as), have = new Map<string, string>(), others = doc.order.filter((id) => doc.nodes[id].visible);
+  const all = bodyPlans(c, as), plans = all.filter((plan) => findBody(doc, c, plan) || !skip.includes(plan.key)), have = new Map<string, string>(), others = doc.order.filter((id) => doc.nodes[id].visible);
   for (const plan of plans) { const id = findBody(doc, c, plan); if (id) have.set(plan.key, id); }
   const was = boxOf(doc, engine, others), base = was ? Math.min(0, was.min[2]) : 0, added: string[] = [];
   for (const plan of plans) if (!have.has(plan.key)) { const id = addPlan(doc, plan); have.set(plan.key, id); added.push(id); }
@@ -81,7 +84,7 @@ export function placeCircuit(doc: Doc, engine: GeometryEngine, circuitId: string
     for (const id of added) { const n = getNode(doc, id); n.position = [Math.round((n.position[0] + dx) * 100) / 100, Math.round((n.position[1] + dy) * 100) / 100, Math.round(n.position[2] * 1000) / 1000]; }
   }
   for (const plan of plans) for (const ref of plan.refs) c.parts.find((p) => p.ref === ref)!.body = have.get(plan.key);
-  c.placed = { as, body: have.get(plans[0].key)!, bodies: [...new Set([...(c.placed?.bodies ?? []).filter((id) => doc.nodes[id]), ...added])] };
+  c.placed = { as, body: have.get(plans[0].key)!, bodies: [...new Set([...(c.placed?.bodies ?? motors.filter((m) => m.own).map((m) => m.body)).filter((id) => doc.nodes[id]), ...added])] };
   return added;
 }
 function findBody(doc: Doc, c: Circuit, plan: BodyPlan): string | undefined {
@@ -92,9 +95,9 @@ function findBody(doc: Doc, c: Circuit, plan: BodyPlan): string | undefined {
   return p?.body && doc.nodes[p.body] && elecNode(doc, p.body)?.params.circuit !== c.id ? p.body : undefined;
 }
 
-/** Takes a circuit's own bodies out of the design, except what has been joined into something. */
-export function takeOut(doc: Doc, c: Circuit) {
-  const ids = [...new Set([...(c.placed?.bodies ?? []), ...bodiesOf(doc, c).filter((id) => elecNode(doc, id))])].filter((id) => doc.nodes[id] && !doc.nodes[id].parent);
+/** Takes a circuit's own bodies out of the design, except what has been joined into something and those to `keep`. */
+export function takeOut(doc: Doc, c: Circuit, keep: readonly string[] = []) {
+  const ids = [...new Set([...(c.placed?.bodies ?? []), ...bodiesOf(doc, c).filter((id) => elecNode(doc, id))])].filter((id) => doc.nodes[id] && !doc.nodes[id].parent && !keep.includes(id));
   if (ids.length) deleteNodes(doc, ids);
   delete c.placed;
   for (const p of c.parts) delete p.body;
@@ -106,10 +109,13 @@ export function missing(doc: Doc, c: Circuit): string[] {
   try { return bodyPlans(c, c.placed.as).filter((p) => !findBody(doc, c, p)).flatMap((p) => p.refs); } catch { return []; }
 }
 
+const otherMotor = (doc: Doc, p: CircuitPart) => { const is = doc.nodes[p.body!].component?.id, want = libraryPart(p)?.id; return !!is && !!want && is !== want; };
+
 /** After an edit to a circuit that is in the design: its bodies become what the circuit is now. */
 export function refreshPlaced(doc: Doc, c: Circuit) {
   if (!c.placed) return;
-  for (const p of c.parts) if (p.body && !doc.nodes[p.body]) delete p.body;
+  // gone from the design, or another motor in the circuit now than the one there, which is then the design's own
+  for (const p of c.parts) if (p.body && (!doc.nodes[p.body] || otherMotor(doc, p))) delete p.body;
   let plans: BodyPlan[];
   try { plans = bodyPlans(c, c.placed.as); } catch { return; }
   const gone: string[] = [];

@@ -10,7 +10,7 @@ import { PART_CATEGORIES, type Circuit, type CircuitPart, type PartCategory, typ
 import type { Vec2 } from '../../core/types';
 import { safeName } from '../../core/export';
 import { confirmDialog } from '../confirm';
-import { h, svgIcon } from '../dom';
+import { h, svgIcon, toast } from '../dom';
 import { ICONS } from '../icons';
 import { createControls } from './controls';
 import { placeOnPcb } from './pcb-view';
@@ -107,7 +107,7 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
 
   // ------------------------------------------------------------ what is selected
   function option(p: CircuitPart, key: string): HTMLElement {
-    const o = partDef(p.type).options!.find((q) => q.key === key)!, v = optsOf(p)[key], set = (to: string) => { const r = session.edit(`${p.ref} ${o.label.toLowerCase()}`, (c) => { const q = getPart(c, p.ref); Object.assign(q.opts, cleanOptions(q.type, { [key]: to })); const pins = new Set(pinsOf(q).map((n) => n.id)); c.wires = c.wires.filter((w) => [w.a, w.b].every((e) => e.part !== q.ref || pins.has(e.pin))); return true; }); if (!r) { stampProps = ''; render(); } };
+    const o = partDef(p.type).options!.find((q) => q.key === key)!, v = optsOf(p)[key], set = (to: string) => { const r = session.edit(`${p.ref} ${o.label.toLowerCase()}`, (c) => { const q = getPart(c, p.ref); Object.assign(q.opts, cleanOptions(q.type, { [key]: to })); const pins = new Set(pinsOf(q).map((n) => n.id)); c.wires = c.wires.filter((w) => [w.a, w.b].every((e) => e.part !== q.ref || pins.has(e.pin))); return true; }); if (!r) { stampProps = ''; render(); } else if (p.body && !session.current?.parts.find((q) => q.ref === p.ref)?.body) toast(`${p.ref} is a different motor now. Use Update in design to add it to the 3D design.`); };
     if (o.values && !o.free) return field(o.label, h('select', { onchange: (e: Event) => set((e.target as HTMLSelectElement).value) }, o.values.map((q) => h('option', { value: q, selected: q === v }, q))));
     const id = `ckt-dl-${p.ref}-${key}`, input = h('input', { type: 'text', value: v, spellcheck: false, ...(o.values ? { list: id } : {}), onchange: () => set(input.value) });
     return field(o.label, h('span', { class: 'ckt-num' }, input, o.unit ? h('span', { class: 'tool-unit' }, o.unit) : null, o.values ? h('datalist', { id }, o.values.map((q) => h('option', { value: q }))) : null));

@@ -57,6 +57,36 @@ describe('circuits in a design', () => {
   });
 });
 
+describe('motors of a circuit in a design', () => {
+  const two = () => { const doc = createDoc(), c = starter('avoider')[0]; doc.circuits = [c]; makePcb(c); return { doc, c, motors: c.parts.filter((p) => p.type === 'dc-motor').map((p) => p.ref) }; };
+
+  it('can be left out, the rest going in, and be added later', async () => {
+    const { doc, c, motors } = two(); expect(motors).toHaveLength(2);
+    const ids = placeCircuit(doc, engine, c.id, 'board', {}, motors);
+    expect(ids.length).toBeGreaterThan(0); expect(Object.values(doc.nodes).some((n) => n.component)).toBe(false);
+    expect(missing(doc, c).sort()).toEqual([...motors].sort()); for (const m of motors) expect(c.parts.find((p) => p.ref === m)).not.toHaveProperty('body');
+    expect(docFrom(docText(doc))!.circuits![0].placed!.bodies).toEqual(c.placed!.bodies);
+    // its code runs all the same, with those motors only in the circuit
+    const ran = await motion(structuredClone(doc), { seconds: 1 }); expect(JSON.stringify(ran.problems)).not.toMatch(/error|undefined/i); expect(Object.values(ran.circuits[0].boards)).toEqual([expect.objectContaining({ state: 'running' })]);
+    const more = placeCircuit(doc, engine, c.id, 'board'); expect(more.map((id) => doc.nodes[id].component?.id)).toEqual(['tt-gear-motor', 'tt-gear-motor']); expect(missing(doc, c)).toEqual([]);
+  });
+
+  it('stay where they are when the circuit goes from a board to its breadboards', () => {
+    const { doc, c, motors } = two(); placeCircuit(doc, engine, c.id, 'board'); const bodies = motors.map((m) => c.parts.find((p) => p.ref === m)!.body!); getNode(doc, bodies[0]).position = [300, 40, 50];
+    const boards = () => Object.values(doc.nodes).filter((n) => n.kind === 'part' && n.params.board).length; expect(boards()).toBe(1); const added = placeCircuit(doc, engine, c.id, 'circuit');
+    expect(boards()).toBe(0); expect(motors.map((m) => c.parts.find((p) => p.ref === m)!.body)).toEqual(bodies); expect(getNode(doc, bodies[0]).position).toEqual([300, 40, 50]); expect(added.some((id) => doc.nodes[id].component)).toBe(false);
+    expect(missing(doc, c)).toEqual([]); takeOut(doc, c); expect(doc.order).toEqual([]);
+  });
+
+  it('are no longer the circuit\'s once it has another kind of motor', () => {
+    const { doc, c, motors } = two(); placeCircuit(doc, engine, c.id, 'board'); const { store, session } = sessionOf(doc), now = () => store.doc.circuits![0].parts.find((p) => p.ref === motors[0])!, was = now().body!;
+    session.edit('Rename', (k) => { k.parts.find((p) => p.ref === motors[0])!.name = 'Left'; }); expect(now().body).toBe(was);
+    session.edit('Type', (k) => { k.parts.find((p) => p.ref === motors[0])!.opts.type = '775 motor (12 V)'; });
+    expect(now().body).toBeUndefined(); expect(store.doc.nodes[was]).toBeTruthy(); expect(missing(store.doc, store.doc.circuits![0])).toEqual([motors[0]]);
+    store.undo(); expect(now().body).toBe(was);
+  });
+});
+
 describe('the robot car', () => {
   it('drives by its own code, stops for a wall and turns away', async () => {
     const doc = robotCarDoc();
