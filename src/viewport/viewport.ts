@@ -22,6 +22,7 @@ import type { SimSetup } from '../core/types';
 import { faceAt, matchFace, planarFaces, type PlanarFace } from '../sim/faces';
 import { colormap, sampleField, type SimResult } from '../sim/run';
 import { Scenery } from './scenery';
+import { glide, reducedMotion, turnAbout } from './camera';
 import { GroundGrid } from './groundgrid';
 import { subdivide } from './subdivide';
 import { RunView } from './runview';
@@ -95,7 +96,6 @@ type PushPullTarget = { id: string; point: Vector3 } & (
   | { face: null; round: (PushPull & { kind: 'resize' }) | null }
 );
 
-const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
 /** A body under the pointer, for a building tool. */
 export interface ToolHit {
@@ -2210,14 +2210,7 @@ export class Viewport {
   orbitBy(azimuth: number, elevation: number) {
     this.tween = null;
     const t = this.controls.target;
-    const off = this.camera.position.clone().sub(t);
-    off.applyAxisAngle(new Vector3(0, 0, 1), azimuth);
-    const len = off.length();
-    const el = Math.asin(Math.max(-1, Math.min(1, off.z / len)));
-    const next = Math.max(-Math.PI / 2 + 0.02, Math.min(Math.PI / 2 - 0.02, el + elevation));
-    const right = new Vector3().crossVectors(off, new Vector3(0, 0, 1));
-    if (right.lengthSq() < 1e-9) right.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
-    off.applyAxisAngle(right.normalize(), next - el);
+    const off = turnAbout(this.camera.position.clone().sub(t), azimuth, elevation, this.camera.quaternion);
     this.camera.position.copy(t).add(off);
     this.camera.up.set(0, 0, 1);
     this.camera.lookAt(t);
@@ -2413,7 +2406,7 @@ export class Viewport {
     if (this.explodeView?.tick()) this.needsRender = true;
     if (this.tween) {
       const k = Math.min(1, (performance.now() - this.tween.t0) / this.tween.ms);
-      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      const e = glide(k);
       const [p0, t0, u0] = this.tween.from;
       const [p1, t1, u1] = this.tween.to;
       this.camera.position.lerpVectors(p0, p1, e);

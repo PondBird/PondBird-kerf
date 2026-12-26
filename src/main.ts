@@ -19,7 +19,7 @@ import { createAssistant } from './ui/assistant';
 import { createCommands, type Commands } from './ui/commands';
 import { openToolbox } from './ui/toolbox';
 import { openMarkingMenu } from './ui/marking-menu';
-import { createViewCube } from './ui/viewcube';
+import { createViewCube, designCube } from './ui/viewcube';
 import { createNavBar } from './ui/navbar';
 import { createCircuitWorkspace } from './ui/circuit/workspace';
 import { openSettings } from './ui/settings-dialog';
@@ -157,7 +157,7 @@ async function start() {
   // Fusion-style navigation: the ViewCube, the navigation bar, every command by key,
   // the toolbox (S) and the marking menu (right-click)
   const commands: Commands = createCommands(app, { openToolbox: () => openToolbox(commands) });
-  const viewcube = createViewCube(app);
+  const viewcube = createViewCube(designCube(app));
   const navbar = createNavBar(app);
   const emptyCard = h('div', { class: 'stage-empty', hidden: true },
     h('h2', {}, 'Your design is empty'),

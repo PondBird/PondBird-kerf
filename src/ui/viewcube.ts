@@ -5,7 +5,7 @@
  * between them in 3D; or drag the cube to turn the view. The house goes to the Home view; right-click sets Home to the view
  * you have now.
  */
-import { Matrix4, Vector3 } from 'three';
+import { Matrix4, Vector3, type Camera } from 'three';
 import type { App } from '../app';
 import type { GridView } from '../core/workplane';
 import { storage } from '../storage';
@@ -55,7 +55,25 @@ export function goHome(app: App) {
   app.viewport.lookFrom(homeDirection(), true, app.viewport.sceneBounds());
 }
 
-export function createViewCube(app: App) {
+/** The view a cube turns and follows. */
+export interface CubeView {
+  readonly camera: Camera; readonly isOrtho: boolean; readonly view2d: GridView | null;
+  /** What a click on a face gives, after the face's name. */
+  readonly flat: string;
+  showGrid(face: GridView): void; hideGrid(): void; lookFrom(dir: Vector3): void; orbitBy(azimuth: number, elevation: number): void;
+  viewDirection(): Vector3; setProjection(ortho: boolean): void; fitAll(): void; goHome(): void;
+  /** The view the house goes to; null for the usual one. */
+  setHome(dir: Vector3 | null): void;
+}
+
+export const designCube = (app: App): CubeView => ({
+  get camera() { return app.viewport.camera; }, get isOrtho() { return app.viewport.isOrtho; }, get view2d() { return app.view2d; }, flat: 'flat, with a grid',
+  showGrid: (face) => app.showGrid(face), hideGrid: () => app.hideGrid(), lookFrom: (dir) => app.viewport.lookFrom(dir), orbitBy: (a, e) => app.viewport.orbitBy(a, e),
+  viewDirection: () => app.viewport.viewDirection(), setProjection(ortho) { app.viewport.setProjection(ortho); app.emit(); }, fitAll: () => app.viewport.fitAll(), goHome: () => goHome(app),
+  setHome(dir) { storage.set(HOME_KEY, JSON.stringify(dir ? dir.toArray() : ISO)); },
+});
+
+export function createViewCube(app: CubeView) {
   const faces: { el: HTMLElement; f: Face }[] = [];
   const cube = h('div', { class: 'vc-cube' });
   for (const f of FACES) {
@@ -65,7 +83,7 @@ export function createViewCube(app: App) {
       const kind = i === 1 && j === 1 ? 'face' : i === 1 || j === 1 ? 'edge' : 'corner';
       zones.push(h('div', {
         class: `vc-zone ${kind}`,
-        title: kind === 'face' ? `${f.label[0]}${f.label.slice(1).toLowerCase()} view: flat, with a grid` : `Look from the ${describe(dir)}`,
+        title: kind === 'face' ? `${f.label[0]}${f.label.slice(1).toLowerCase()} view: ${app.flat}` : `Look from the ${describe(dir)}`,
         dataset: { dir: dir.toArray().map((x) => x.toFixed(4)).join(',') },
       }, kind === 'face' ? h('span', { class: 'vc-label' }, f.label) : null));
     }
@@ -73,10 +91,10 @@ export function createViewCube(app: App) {
     faces.push({ el, f });
     cube.append(el);
   }
-  const homeBtn = h('button', { class: 'vc-home', type: 'button', title: 'Home view (right-click the cube to change it)', 'aria-label': 'Home view', onclick: () => goHome(app) }, svgIcon(ICONS.home, 15));
+  const homeBtn = h('button', { class: 'vc-home', type: 'button', title: 'Home view (right-click the cube to change it)', 'aria-label': 'Home view', onclick: () => app.goHome() }, svgIcon(ICONS.home, 15));
   // in a flat 2D view only one face shows: arrows step to the faces around it
   const stepTo = (dx: number, dy: number): Face => {
-    const q = app.viewport.camera.quaternion;
+    const q = app.camera.quaternion;
     const want = new Vector3(1, 0, 0).applyQuaternion(q).multiplyScalar(dx).addScaledVector(new Vector3(0, 1, 0).applyQuaternion(q), dy);
     return FACES.reduce((a, b) => (b.n.dot(want) > a.n.dot(want) ? b : a));
   };
@@ -97,7 +115,7 @@ export function createViewCube(app: App) {
       return;
     }
     app.hideGrid();
-    app.viewport.lookFrom(dir);
+    app.lookFrom(dir);
   };
 
   // a click looks from that face, edge or corner; a drag turns the view
@@ -121,7 +139,7 @@ export function createViewCube(app: App) {
     drag.moved = true;
     drag.x = e.clientX;
     drag.y = e.clientY;
-    app.viewport.orbitBy(-dx * 0.012, dy * 0.012);
+    app.orbitBy(-dx * 0.012, dy * 0.012);
   });
   cube.addEventListener('pointerleave', () => { for (const x of cube.querySelectorAll('.vc-zone.hot')) x.classList.remove('hot'); });
   cube.addEventListener('pointerup', (e) => {
@@ -135,16 +153,16 @@ export function createViewCube(app: App) {
   });
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    const vp = app.viewport;
+    e.stopPropagation();
     openMenuAt(e.clientX, e.clientY, [
-      { label: 'Go Home', hint: 'Home', action: () => goHome(app) },
-      { label: 'Set current view as Home', action: () => { storage.set(HOME_KEY, JSON.stringify(vp.viewDirection().toArray())); } },
-      { label: 'Reset Home', action: () => { storage.set(HOME_KEY, JSON.stringify(ISO)); goHome(app); } },
+      { label: 'Go Home', hint: 'Home', action: () => app.goHome() },
+      { label: 'Set current view as Home', action: () => app.setHome(app.viewDirection()) },
+      { label: 'Reset Home', action: () => { app.setHome(null); app.goHome(); } },
       'sep',
-      { label: 'Perspective', checked: !vp.isOrtho, action: () => { vp.setProjection(false); app.emit(); } },
-      { label: 'Orthographic', checked: vp.isOrtho, action: () => { vp.setProjection(true); app.emit(); } },
+      { label: 'Perspective', checked: !app.isOrtho, action: () => app.setProjection(false) },
+      { label: 'Orthographic', checked: app.isOrtho, action: () => app.setProjection(true) },
       'sep',
-      { label: 'Fit all', hint: 'Shift+F', action: () => vp.fitAll() },
+      { label: 'Fit all', hint: 'Shift+F', action: () => app.fitAll() },
     ]);
   });
 
@@ -153,7 +171,7 @@ export function createViewCube(app: App) {
   const half = SIZE / 2;
   let last = '';
   const update = () => {
-    const cam = app.viewport.camera;
+    const cam = app.camera;
     R.extractRotation(cam.matrixWorldInverse);
     const key = `${R.elements.map((x) => x.toFixed(4)).join(',')}${app.view2d ?? ''}`;
     if (key === last) return;

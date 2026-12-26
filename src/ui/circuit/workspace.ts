@@ -16,10 +16,13 @@ import { createView3D, type View3D } from './view3d';
 
 export interface CircuitWorkspace { el: HTMLElement; render(): void; hide(): void; key(e: KeyboardEvent): boolean; hint(): string; picture(): string | null }
 
+/** How the 3D view is moved about, with a mouse or with fingers. */
+const about = () => (window.matchMedia('(pointer: coarse)').matches ? 'One finger turns the view, two slide and zoom it.' : 'Drag to turn the view, right-drag to slide it, scroll to zoom.');
+
 export function createCircuitWorkspace(app: App): CircuitWorkspace {
   const s = app.circuits, say = (text: string) => toast(text);
   const flat = createSchematicView(s, say), layout = createPcbView(s, say); let solid: View3D | null = null;
-  const threeD = () => (solid ??= createView3D(s, say));
+  const threeD = () => (solid ??= createView3D(s, () => app.emit()));
   const where = () => (s.view === 'circuit' ? (s.look === 'flat' ? { flat: flat.middle() } : { bench: threeD().middle() }) : {});
   const panel = createCircuitPanel(s, where, (name, blob) => app.saveFile(name, blob)), dock = createDock(s, (refs) => s.select({ kind: 'parts', refs }));
 
@@ -83,10 +86,15 @@ export function createCircuitWorkspace(app: App): CircuitWorkspace {
   const view = () => (!s.current ? null : s.look === '3d' ? threeD() : s.view === 'pcb' ? layout : flat);
   stage.addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('text/kerf-circuit-part')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   stage.addEventListener('drop', (e) => { const type = e.dataTransfer?.getData('text/kerf-circuit-part'); if (!type) return; e.preventDefault(); browsing = false; if (!s.current) { s.ensure(); render(); } const at = view()?.at(e) ?? undefined; addToCircuit(s, type, s.view === 'circuit' && at ? (s.look === 'flat' ? { flat: at } : { bench: at }) : {}); });
-  slot.addEventListener('contextmenu', (e) => {
-    e.preventDefault(); const refs = s.parts, w = s.wire; if (!refs.length && !w) return;
+  // a right-drag slides the view, so the menu waits for the button to come up without one; a long press or the menu key opens it at once
+  let right: { x: number; y: number } | null = null;
+  slot.addEventListener('pointerdown', (e) => { right = e.button === 2 ? { x: e.clientX, y: e.clientY } : null; }, true);
+  slot.addEventListener('contextmenu', (e) => { e.preventDefault(); if (!right) menu(e); });
+  slot.addEventListener('pointerup', (e) => { const r = right; if (e.button !== 2 || !r) return; if (Math.hypot(e.clientX - r.x, e.clientY - r.y) <= 4) menu(e); setTimeout(() => { if (right === r) right = null; }, 50); });
+  const menu = (e: MouseEvent) => {
+    const refs = s.parts, w = s.wire; if (!refs.length && !w) return;
     openMenuAt(e.clientX, e.clientY, [...(refs.length ? [{ label: 'Turn', hint: 'R', action: () => turn() }, ...(s.view === 'circuit' ? [{ label: 'Duplicate', hint: 'Ctrl+D', action: () => s.copyParts(refs) }] : [])] : []), { label: 'Delete', hint: 'Del', action: () => deleteSelected(s) }]);
-  });
+  };
   const turn = () => turnSelected(s, s.view === 'pcb', s.look === 'flat');
   s.onTick = () => { if (el.hidden) return; view()?.tick(); panel.tick(); dock.tick(); tickBar(); };
   function tickBar() { const slow = s.run === 'on' && s.rate < 0.93; rate.textContent = s.run === 'starting' ? 'Starting…' : s.run === 'paused' ? 'Paused' : slow ? `${Math.max(1, Math.round(s.rate * 100))}% of real speed` : ''; }
@@ -115,9 +123,10 @@ export function createCircuitWorkspace(app: App): CircuitWorkspace {
     picture: () => (s.current ? threeD().picture() : null),
     hint() {
       const c = s.current; if (!c) return 'Choose a ready-made circuit or an empty one.';
+      const flatView = s.look === '3d' ? solid?.hint() : ''; if (flatView) return flatView;
       if (s.running) return s.stale ? 'The code changed. Restart to run the new code.' : 'Running. Press its buttons and move the sliders on the left. Hover over a wire for its voltage.';
-      if (s.view === 'pcb') { const n = issuesOf(c).filter((i) => i.serious).length; return n ? `${n} ${n === 1 ? 'thing' : 'things'} to fix before this board is made. See Problems below.` : 'Drag a part to move it: its tracks are laid again. R turns it.'; }
-      return s.look === 'flat' ? 'Drag from pin to pin to wire. R turns a part, Delete removes it. Shift-drag selects several.' : 'Drag parts onto the breadboard. Zoom in to drag wires from pin to pin. Drag empty space to turn the view.';
+      if (s.view === 'pcb') { const n = issuesOf(c).filter((i) => i.serious).length; return n ? `${n} ${n === 1 ? 'thing' : 'things'} to fix before this board is made. See Problems below.` : s.look === '3d' ? `${about()} Parts are moved in Layout.` : 'Drag a part to move it: its tracks are laid again. R turns it.'; }
+      return s.look === 'flat' ? 'Drag from pin to pin to wire. R turns a part, Delete removes it. Shift-drag selects several.' : `${about()} Click a part for the arrows that move it. Click two pins or holes to wire them.`;
     },
     key(e) {
       if (view()?.key(e)) return true; const k = e.key.toLowerCase();
