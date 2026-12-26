@@ -8,7 +8,7 @@ import type { CircuitSession } from '../../circuit/session';
 import { flips } from '../../circuit/symbols';
 import { PART_CATEGORIES, type Circuit, type CircuitPart, type PartCategory, type PartDef, type Turn } from '../../circuit/types';
 import type { Vec2 } from '../../core/types';
-import { download, safeName } from '../../core/export';
+import { safeName } from '../../core/export';
 import { confirmDialog } from '../confirm';
 import { h, svgIcon } from '../dom';
 import { ICONS } from '../icons';
@@ -17,11 +17,14 @@ import { placeOnPcb } from './pcb-view';
 import { topView } from './top-view';
 import { amps } from './view3d';
 
+/** Gives the person a file: the website and Claude each have their own way. */
+type SaveFile = (name: string, blob: Blob) => Promise<boolean>;
+
 /** The files a board maker takes. A board with faults can still be had, once the person knows. */
-async function saveGerber(c: Circuit) {
+async function saveGerber(c: Circuit, save: SaveFile) {
   const bad = checkPcb(c).filter((i) => i.serious);
   if (bad.length && !(await confirmDialog({ title: 'This board is not ready to make', message: `${bad.slice(0, 3).map((i) => i.text).join(' ')}${bad.length > 3 ? ` And ${bad.length - 3} more, listed under Problems.` : ''} A board made from these files would not work.`, confirm: 'Download anyway', cancel: 'Go back' }))) return;
-  download(new Blob([gerberZip(c) as BlobPart], { type: 'application/zip' }), `${safeName(c.name)}-gerber.zip`);
+  void save(`${safeName(c.name)}-gerber.zip`, new Blob([gerberZip(c) as BlobPart], { type: 'application/zip' }));
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -49,7 +52,7 @@ export function turnSelected(session: CircuitSession, pcb: boolean, flat: boolea
 }
 
 export interface CircuitPanel { el: HTMLElement; render(): void; tick(): void; focusSearch(): void }
-export function createCircuitPanel(session: CircuitSession, where: () => { flat?: Vec2; bench?: Vec2 }): CircuitPanel {
+export function createCircuitPanel(session: CircuitSession, where: () => { flat?: Vec2; bench?: Vec2 }, save: SaveFile): CircuitPanel {
   const top = h('section', { class: 'ckt-top' }), props = h('section', { class: 'ckt-props' }), el = h('div', { class: 'ckt-panel' }, top, props);
   let category: PartCategory | 'Common' = 'Common', query = '', stampTop = '', stampProps = '', readouts: (() => void)[] = [];
 
@@ -99,7 +102,7 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
       h('p', { class: 'hint' }, `${plural(bom.reduce((s, b) => s + b.count, 0), 'part')}, ${plural(joined, 'track')} (${(length / 1000).toFixed(2)} m) and ${plural(pcb.vias.length, 'via')} on 2 layers.`),
       h('h3', { class: 'ckt-sub' }, 'Have it made'),
       h('p', { class: 'hint' }, `Any board maker takes these files. The parts come to about $${partsCost(c).toFixed(2)}.`),
-      h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => void saveGerber(c) }, svgIcon(ICONS.download, 14), 'Gerber files'), h('button', { class: 'btn small', type: 'button', onclick: () => download(new Blob([bomCsv(c)], { type: 'text/csv' }), `${safeName(c.name)}-parts.csv`) }, svgIcon(ICONS.download, 14), 'Parts list'))));
+      h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => void saveGerber(c, save) }, svgIcon(ICONS.download, 14), 'Gerber files'), h('button', { class: 'btn small', type: 'button', onclick: () => void save(`${safeName(c.name)}-parts.csv`, new Blob([bomCsv(c)], { type: 'text/csv' })) }, svgIcon(ICONS.download, 14), 'Parts list'))));
   }
 
   // ------------------------------------------------------------ what is selected

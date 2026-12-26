@@ -21,7 +21,7 @@ export function createCircuitWorkspace(app: App): CircuitWorkspace {
   const flat = createSchematicView(s, say), layout = createPcbView(s, say); let solid: View3D | null = null;
   const threeD = () => (solid ??= createView3D(s, say));
   const where = () => (s.view === 'circuit' ? (s.look === 'flat' ? { flat: flat.middle() } : { bench: threeD().middle() }) : {});
-  const panel = createCircuitPanel(s, where), dock = createDock(s, (refs) => s.select({ kind: 'parts', refs }));
+  const panel = createCircuitPanel(s, where, (name, blob) => app.saveFile(name, blob)), dock = createDock(s, (refs) => s.select({ kind: 'parts', refs }));
 
   // ------------------------------------------------------------ the bar along the top
   const seg = <T extends string>(label: string, items: [T, string, string][], get: () => T, set: (v: T) => void) => {

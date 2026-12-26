@@ -1504,7 +1504,7 @@ export class App {
   /** The bill of materials with the estimate, as a CSV file. */
   exportCostCsv() {
     const r = this.costReport();
-    download(new Blob([costCsv(r)], { type: 'text/csv' }), `${fileBase(this.store.doc)}-bom-${r.quantity}.csv`);
+    void this.saveFile(`${fileBase(this.store.doc)}-bom-${r.quantity}.csv`, new Blob([costCsv(r)], { type: 'text/csv' }));
   }
 
   // ------------------------------------------------------------------ route
@@ -1839,9 +1839,10 @@ export class App {
     toast(`Exported ${bodies.length} bod${bodies.length === 1 ? 'y' : 'ies'} as ${format.toUpperCase()}.`);
   }
 
-  /** Saves a file the user made: a download on the website; inside Claude, a zip they confirm. */
+  /** Saves a file the user made: a download on the website; inside Claude, one they confirm, in a zip unless Claude takes its type. */
   async saveFile(name: string, blob: Blob): Promise<boolean> {
     if (__ARTIFACT__) {
+      if (/\.(csv|zip)$/.test(name)) return saveToViewer(name, blob);
       const zip = zipStore([{ name, data: new Uint8Array(await blob.arrayBuffer()) }]);
       return saveToViewer(`${name.replace(/\.[^.]+$/, '')}.zip`, zip);
     }
