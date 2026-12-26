@@ -16,6 +16,7 @@ import { MODEL_DESCRIPTION, buildModel, describeModels, modelSchemas, saidCheck,
 import { checkBuild, isMachine } from '../core/clashes';
 import { sayLink } from '../core/links';
 import { MOTION_DESCRIPTIONS, MOTION_TOOLS, motionSchemas } from './motion-tools';
+import { CIRCUIT_DESCRIPTIONS, CIRCUIT_TOOLS, circuitSchemas, describeCircuits } from './circuit-tools';
 import { SIDES_DESCRIPTION, drawSides, heldBack, sidesSchemas } from './sides-tool';
 import { PICTURE_TOOLS, compareThrough, pictureSchemas, regionOf } from './picture-tools';
 import { checkBuilds, colorOf } from '../core/program';
@@ -468,6 +469,7 @@ export const schemas = {
   }),
   ...modelSchemas,
   ...motionSchemas,
+  ...circuitSchemas,
   ...pictureSchemas,
   ...sidesSchemas,
 };
@@ -478,6 +480,7 @@ export type ToolName = keyof typeof schemas;
 const DESCRIPTIONS: Record<ToolName, string> = {
   build_model: MODEL_DESCRIPTION,
   ...MOTION_DESCRIPTIONS,
+  ...CIRCUIT_DESCRIPTIONS,
   draw_sides: SIDES_DESCRIPTION,
   look_at_picture: 'Shows an attached picture close up with rulers in its pixels, sharper than the copy in the conversation. Use it to see details ("details": true shows every place of details_missing at once) and to read exact pixel places for the other picture commands. With design it also shows the design there: its lines over the picture and a render from the same camera. With face it straightens a flat face of the object, square on and to a known scale, as a new numbered picture to look at, trace or outline.',
   match_camera: 'Finds the camera a picture was taken with, so the picture can be measured and the design compared with it exactly, perspective included. Do this first for every picture. Square-on picture or drawing: view and the subject\'s height_mm or width_mm. Picture taken at an angle, of an object with corners: points, each a pixel and where it is on the object, with sizes you do not know listed in solve (6 or more points, at least one real size; read the pixels with look_at_picture). Kerf moves each marked point to the exact corner beside it. Without points, turn is your estimate, with height_mm: Kerf then measures the angle itself from the long straight lines of the picture and uses that instead of your estimate; where the picture has too few of them it says so, and an object with corners needs points. Only something round or organic keeps an estimate; build its main shapes and call it again with only the image to line the camera up with them. A measured angle is never turned to suit a drawing or a build. Shows the world axes on the picture: check they lie along the object.',
@@ -629,7 +632,7 @@ export function describeDesign(doc: Doc, engine: GeometryEngine, opts: { boxes: 
 /** Compact snapshot attached to each user message. */
 export function modelState(doc: Doc, engine: GeometryEngine, selection: string[]): string {
   const count = Object.keys(doc.nodes).length;
-  if (count === 0) return '<model_state>The design is empty.</model_state>';
+  if (count === 0) return doc.circuits?.length ? `<model_state>\nThe design has no parts yet.${describeCircuits(doc)}\n</model_state>` : '<model_state>The design is empty.</model_state>';
   const design = count > 120
     ? { name: doc.name, note: `${count} parts; showing top-level bodies only. Call get_design for the rest.`, parts: doc.order.map((id) => describeNode(doc, engine, id, true, true)) }
     : describeDesign(doc, engine, { boxes: 'top', compact: true });
@@ -637,7 +640,7 @@ export function modelState(doc: Doc, engine: GeometryEngine, selection: string[]
   const sim = doc.sim?.body && doc.nodes[doc.sim.body]
     ? `\nStress test setup: body ${doc.sim.body}, ${doc.sim.fixed.length} fixed face(s), loads ${JSON.stringify(doc.sim.loads.map((l) => l.force))} N, ${doc.sim.resolution} resolution`
     : '';
-  return `<model_state>\n${JSON.stringify(design)}${describeModels(doc)}${sel}${sim}\n</model_state>`;
+  return `<model_state>\n${JSON.stringify(design)}${describeModels(doc)}${describeCircuits(doc)}${sel}${sim}\n</model_state>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,6 +1468,7 @@ export async function executeTool(ctx: ToolContext, name: string, rawInput: unkn
   try {
     if (name === 'draw_sides') return await drawSides(ctx, input, signal);
     if (name === 'build_model') return await buildModel(ctx, input);
+    if (name in CIRCUIT_TOOLS) return await CIRCUIT_TOOLS[name](ctx, input, signal);
     if (name in MOTION_TOOLS) return await MOTION_TOOLS[name](ctx, input, signal);
     if (name in PICTURE_TOOLS) return await PICTURE_TOOLS[name](ctx, input, signal);
     switch (name as ToolName) {

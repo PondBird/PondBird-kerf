@@ -25,14 +25,15 @@ const DIRECT_OPS = new Set([
   'trace_image', 'compare_with_image', 'carve_with_image', 'fit_to_image', 'inspect_part', 'draw_sides',
   'build_model', 'look_at_picture', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'paint_from_image', 'refine_to_image', 'capture_view',
   'add_joints', 'test_motion',
+  'circuit_parts', 'build_circuit', 'read_circuit', 'write_code', 'run_circuit', 'make_pcb', 'add_circuit_to_design',
 ]);
 const ALL_OPS = [...DIRECT_OPS, 'stress_test'];
 /** Ops whose result is a new part, so later steps can refer to it as "$N". */
-const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image', 'build_model']);
+const MAKES_PART = new Set(['create_part', 'add_component', 'combine', 'create_pattern', 'duplicate_part', 'mount_component', 'route_cable', 'drill_hole', 'add_meshing_gear', 'add_belt', 'revolve', 'loft', 'sweep', 'pipe', 'trace_image', 'build_model', 'add_circuit_to_design', 'build_circuit']);
 /** Steps run only to see something: the reply goes on when they have been seen. */
 const LOOKS = new Set(['draw_sides', 'look_at_picture', 'capture_view', 'match_camera', 'outline_in_picture', 'inspect_part']);
 /** Steps whose numbers are given again with the next call, which does not see earlier results. */
-const KEEPS = new Set(['draw_sides', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'trace_image', 'compare_with_image', 'refine_to_image', 'inspect_part', 'build_model', 'look_at_picture', 'test_motion']);
+const KEEPS = new Set(['draw_sides', 'match_camera', 'measure_in_picture', 'outline_in_picture', 'trace_image', 'compare_with_image', 'refine_to_image', 'inspect_part', 'build_model', 'look_at_picture', 'test_motion', 'run_circuit', 'make_pcb', 'add_circuit_to_design', 'circuit_parts']);
 
 /** A tool result goes back to Claude as JSON of at most 32 KB. */
 const RESULT_LIMIT = 30_000;

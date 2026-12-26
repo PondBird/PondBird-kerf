@@ -156,6 +156,8 @@ export class App {
   /** The cable type Route uses next. */
   cable = storage.get('kerf.cable') ?? DEFAULT_CABLE;
   status = '';
+  /** The open circuit in 3D as a picture; the workspace sets it. */
+  circuitPicture: (() => string | null) | null = null;
   /** The Circuit workspace: which circuit is open, and running it. */
   readonly circuits: CircuitSession;
   /**
@@ -245,6 +247,12 @@ export class App {
           this.setMode('physics');
           if (!this.physics.playing) this.setPhysicsPlaying(true);
         },
+        showCircuit: (id, view, board) => {
+          this.circuits.show(id, view, board);
+          this.setMode('circuit');
+        },
+        circuitPicture: () => this.circuitPicture?.() ?? null,
+        showDesign: () => this.setMode('design'),
         showCost: (q) => {
           if (this.mode === 'simulate') this.setMode('design');
           this.setQuantity(q);

@@ -34,6 +34,12 @@ export interface ToolContext {
   showRun?(): void;
   /** Switches the user's view to the Simulate tab (real-world physics) and plays it. */
   showPhysics?(): void;
+  /** Opens a circuit in Circuit Build: its schematic, or its printed board; and the code of one of its boards. */
+  showCircuit?(id: string, view: 'circuit' | 'pcb', board?: string): void;
+  /** The open circuit or board in 3D as a picture, a data URL. */
+  circuitPicture?(): string | null;
+  /** Switches the user's view to the 3D design. */
+  showDesign?(): void;
   /** Opens the Cost and carbon panel at a batch size. */
   showCost?(quantity: number): void;
   /** Opens the 3D print window with these settings and parts. */

@@ -13,11 +13,11 @@ export function partDef(type: string): PartDef {
   if (!d) throw new Error(`There is no circuit part "${type}".`);
   return d;
 }
-/** Finds a part by its id, name or a word it is known by; null when none is close. */
-export function findPartDef(name: string): PartDef | null {
+/** Finds a part by its id, name or a word it is known by; null when it is none of them. `near`: also one that is only like it. */
+export function findPartDef(name: string, near = false): PartDef | null {
   const n = plain(name);
   if (!n) return null;
-  return BY_ID.get(name.toLowerCase()) ?? CIRCUIT_PARTS.find((p) => plain(p.id) === n || plain(p.name) === n) ?? CIRCUIT_PARTS.find((p) => (p.words ?? '').split(' ').some((w) => plain(w) === n)) ?? CIRCUIT_PARTS.find((p) => plain(p.name).includes(n) || (n.length > 3 && n.includes(plain(p.id)))) ?? null;
+  return BY_ID.get(name.toLowerCase()) ?? CIRCUIT_PARTS.find((p) => plain(p.id) === n || plain(p.name) === n) ?? CIRCUIT_PARTS.find((p) => (p.words ?? '').split(' ').some((w) => plain(w) === n)) ?? (near ? CIRCUIT_PARTS.find((p) => plain(p.name).includes(n) || (n.length > 3 && n.includes(plain(p.id)))) : null) ?? null;
 }
 
 export function optsOf(part: Pick<CircuitPart, 'type' | 'opts'>): Record<string, string> {

@@ -9,6 +9,9 @@ import { addJointsTo, removeJoints } from '../core/jointing';
 import { ENVIRONMENTS, environmentInfo } from '../physics/environments';
 import { buildPhysicsModel, physicsSettings } from '../physics/model';
 import type { TrialStep } from '../physics/trial';
+import { CircuitRig, RIG_SLICE, hasCircuits } from '../circuit/rig';
+import { makeBoard } from '../twin/board';
+import { actSchema, machineCircuits, type Act } from './circuit-tools';
 import { buildModel, lacking, saidJoints } from './model-tool';
 import { isLink, linkWords, sayLink } from '../core/links';
 import { num, ok, type ToolContext, type ToolOutcome } from './toolkit';
@@ -28,6 +31,7 @@ export const motionSchemas = {
       keys: z.array(z.string()).describe('Letter keys held down from then on (a drone: w up, s down and land, a and d turn; "drive" and "steer" fly it along)').optional(),
     })).describe('Works the controls, e.g. [{"at": 0, "drive": 1}, {"at": 3, "steer": 1}]. Leave out to run it as the design sets it').optional(),
     environment: z.enum(ENVIRONMENTS.map((e) => e.id) as [EnvironmentId]).describe('Where to try it, if not where set_physics put it: a boat on water, a buggy in hills').optional(),
+    circuit_controls: actSchema.optional(),
     wind_m_s: num('Wind to try it in, blowing to +x').optional(),
     show: z.boolean().describe('Default true: also switches the user\'s view to Simulate so they see it run').optional(),
   }),
@@ -70,7 +74,7 @@ async function addJoints(ctx: ToolContext, input: { joints?: JointSpec[]; fix_re
   });
 }
 
-async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?: { at: number; drive?: number; steer?: number; keys?: string[] }[]; environment?: EnvironmentId; wind_m_s?: number; show?: boolean }, signal?: AbortSignal): Promise<ToolOutcome> {
+async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?: { at: number; drive?: number; steer?: number; keys?: string[] }[]; environment?: EnvironmentId; circuit_controls?: Act[]; wind_m_s?: number; show?: boolean }, signal?: AbortSignal): Promise<ToolOutcome> {
   const { store, engine } = ctx;
   if (!store.doc.order.length) throw new Error('The design is empty.');
   const seconds = Math.max(0.5, Math.min(20, input.seconds ?? 4));
@@ -82,8 +86,19 @@ async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?
   const doc: Doc = place || input.wind_m_s !== undefined ? { ...store.doc, physics: { ...set, ...(place ? { environment: place, floor: true, gravity: environmentInfo(place).gravity } : {}), ...(input.wind_m_s !== undefined ? { wind: { speed: Math.max(0, Math.min(40, input.wind_m_s)), to: '+x' } } : {}) } } : store.doc;
   const model = buildPhysicsModel(doc, engine);
   const world = new PhysicsWorld(R, model);
+  // the circuits in the design run their code, and drive its motors
+  const rig = hasCircuits(doc) ? new CircuitRig(doc, model, world, { makeBoard }) : null;
   try {
-    const report = await tryOut(model, world, seconds, steps, signal);
+    const run = rig ? machineCircuits(doc, rig.sim, input.circuit_controls) : null;
+    if (rig && run) { rig.after = () => run.step(RIG_SLICE); await rig.load(); }
+    const report = await tryOut(model, world, seconds, steps, signal, rig);
+    if (run) {
+      report.circuits = run.report();
+      for (const c of report.circuits as { circuit: string; problems: string[]; boards?: Record<string, { state: string; errors?: string[]; stopped_at?: string }> }[]) {
+        for (const [ref, b] of Object.entries(c.boards ?? {})) if (b.state !== 'running') report.problems.push(`${ref} in ${c.circuit} is not running: ${b.errors?.[0] ?? b.stopped_at ?? b.state}.`);
+        report.problems.push(...c.problems); c.problems = [];
+      }
+    }
     if (input.show !== false) ctx.showPhysics?.();
     if (!report.joints.length && !model.motors.length && !world.lacks.length && !report.floating) report.problems.unshift('Nothing in this design is made to move: it has no joints and no motors. Give build_model "joints", or use add_joints.');
     const notes = model.notes;
@@ -93,6 +108,7 @@ async function testMotion(ctx: ToolContext, input: { seconds?: number; controls?
       ...report, joints: report.joints.length > 40 ? [...report.joints.slice(0, 40), { more: report.joints.length - 40 }] : report.joints, ...(notes.length ? { notes } : {}),
     });
   } finally {
+    rig?.dispose();
     world.dispose();
   }
 }

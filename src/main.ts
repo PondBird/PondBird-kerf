@@ -202,6 +202,7 @@ async function start() {
   const explodeSlot = h('div', { class: 'explode-slot' });
   const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, drivePad.el, explodeSlot, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
   const circuit = createCircuitWorkspace(app);
+  app.circuitPicture = () => circuit.picture();
   const circuitStatus = h('div', { class: 'status-text', role: 'status' });
   circuit.el.append(h('footer', { class: 'statusbar ckt-status' }, circuitStatus));
   const work = h('div', { class: 'work' }, left, stage, circuit.el, assistant.el);

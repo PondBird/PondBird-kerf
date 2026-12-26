@@ -340,13 +340,38 @@ export function checkPcb(c: Circuit): PcbIssue[] {
   return out;
 }
 
+/** The copper fill goes to the net most grounds are on, by the name it has now. */
+function fill(c: Circuit, nets = netsOf(c)) {
+  const pcb = c.pcb!, g = nets.list.filter((n) => n.kind === 'ground').sort((a, b) => b.pins.length - a.pins.length)[0];
+  if (pcb.pour) { if (g) pcb.pour = { ...pcb.pour, net: g.name }; else delete pcb.pour; }
+}
+/** Makes the board at least this large, its screw holes staying in the corners. Lay the tracks after it. */
+export function growPcb(c: Circuit, width: number, height: number) {
+  const pcb = c.pcb!, w = Math.max(pcb.width, width), h = Math.max(pcb.height, height), dx = (w - pcb.width) / 2, dy = (h - pcb.height) / 2;
+  pcb.width = w; pcb.height = h; pcb.holes = pcb.holes.map((q) => ({ ...q, at: [r2(q.at[0] + Math.sign(q.at[0]) * dx), r2(q.at[1] + Math.sign(q.at[1]) * dy)] as Vec2 }));
+}
+/** After a change to the circuit: new parts find a place beside those that are there, which stay, and the tracks are laid again. */
+export function updatePcb(c: Circuit): { state: RouteState; issues: PcbIssue[] } {
+  const pcb = c.pcb!, parts = onPcb(c), { width, height } = pcb;
+  if (!parts.length) return makePcb(c);
+  for (const r of Object.keys(pcb.places)) if (!parts.some((p) => p.ref === r)) delete pcb.places[r];
+  if (parts.some((p) => !pcb.places[p.ref])) {
+    const free = Object.entries(pcb.places).filter(([, p]) => !p.locked).map(([r]) => r);
+    for (const r of free) pcb.places[r].locked = true;
+    arrange(c); growPcb(c, width, height);
+    for (const r of free) delete pcb.places[r].locked;
+  }
+  fill(c);
+  return { state: route(c), issues: checkPcb(c) };
+}
+
 /** The whole job: a board from a circuit, parts arranged and tracks laid. */
 export function makePcb(c: Circuit, o: { keep?: boolean } = {}): { state: RouteState; issues: PcbIssue[] } {
   if (!o.keep || !c.pcb) { const old = c.pcb; c.pcb = { ...newPcb(), ...(old ? { color: old.color, rules: old.rules, off: old.off, ...(old.pour ? { pour: old.pour } : {}) } : {}) }; }
   let best: { pcb: Pcb; state: RouteState; issues: PcbIssue[] } | null = null;
   // another arrangement when the first cannot be joined up
   for (const seed of [7, 21, 88]) {
-    arrange(c, seed); const nets = netsOf(c), g = nets.list.find((n) => n.kind === 'ground'); if (c.pcb!.pour) { if (g) c.pcb!.pour = { ...c.pcb!.pour, net: nets.list.filter((n) => n.kind === 'ground').sort((a, b) => b.pins.length - a.pins.length)[0].name }; else delete c.pcb!.pour; }
+    arrange(c, seed); fill(c);
     const state = route(c), issues = checkPcb(c), bad = issues.filter((i) => i.serious).length;
     if (!best || bad < best.issues.filter((i) => i.serious).length) best = { pcb: structuredClone(c.pcb!), state, issues };
     if (!bad) break;

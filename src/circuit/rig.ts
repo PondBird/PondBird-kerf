@@ -31,6 +31,8 @@ export class CircuitRig {
   readonly stick: string | null = null;
   disposed = false;
   loaded = false;
+  /** Called after each slice, to see what the circuits did in it. */
+  after: (() => void) | null = null;
 
   constructor(readonly doc: Doc, private model: PhysicsModel, private world: PhysicsWorld, o: { makeBoard: () => Board; controls?: Record<string, Record<string, number>>; onSerial?: (key: string, text: string) => void }) {
     this.controls = o.controls ?? {};
@@ -107,6 +109,7 @@ export class CircuitRig {
     for (const m of this.motors) { const x = sim.world.get(m.key); if (x) x.speed = world.motorSpeed(m.index); }
     await sim.step(ms);
     if (this.disposed) return;
+    this.after?.();
     for (const m of this.motors) {
       const live = sim.live.get(m.key), x = sim.world.get(m.key);
       if (!live) continue;

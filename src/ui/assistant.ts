@@ -45,6 +45,13 @@ const TOOL_LABEL: Record<string, string> = {
   paint_from_image: 'Colouring from the picture',
   add_joints: 'Joining the moving parts',
   test_motion: 'Testing how it moves',
+  circuit_parts: 'Finding circuit parts',
+  build_circuit: 'Building the circuit',
+  read_circuit: 'Reading the circuit',
+  write_code: 'Writing code',
+  run_circuit: 'Running the circuit',
+  make_pcb: 'Making the circuit board',
+  add_circuit_to_design: 'Adding the circuit to the design',
 };
 
 const EXAMPLES = [

@@ -49,7 +49,7 @@ export function cleanOptions(type: string, opts: Record<string, unknown>): Recor
 export interface AddSpec { type: string; ref?: string; name?: string; opts?: Record<string, unknown>; at?: Vec2; turn?: Turn; bench?: CircuitPart['bench']; plug?: Plug }
 export function addPart(c: Circuit, spec: AddSpec): CircuitPart {
   const def = findPartDef(spec.type);
-  if (!def) throw new Error(`There is no circuit part "${spec.type}".`);
+  if (!def) { const like = findPartDef(spec.type, true); throw new Error(`There is no circuit part "${spec.type}".${like ? ` The nearest is ${like.id} (${like.name}).` : ''}`); }
   const ref = spec.ref?.trim().replace(/[^\w]+/g, '_') || nextRef(c, def.letter);
   if (c.parts.some((p) => p.ref.toLowerCase() === ref.toLowerCase())) throw new Error(`There is already a part called ${ref}.`);
   const part: CircuitPart = { ref, type: def.id, opts: cleanOptions(def.id, spec.opts ?? {}), at: spec.at ?? freeSpot(c, def.id), turn: spec.turn ?? 0, ...(spec.name ? { name: spec.name } : {}), ...(spec.bench ? { bench: spec.bench } : {}), ...(spec.plug ? { plug: spec.plug } : {}) };

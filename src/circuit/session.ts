@@ -62,6 +62,14 @@ export class CircuitSession {
 
   open(id: string) { this.id = id; this.selected = null; this.wiring = null; this.board = null; if (!this.current?.pcb) this.view = 'circuit'; this.host.emit(); }
 
+  /** Opens a circuit at its schematic or its board, for the assistant to show what it did. */
+  show(id: string, view: 'circuit' | 'pcb', board?: string) {
+    if (this.current?.id !== id) { this.id = id; this.selected = null; this.wiring = null; this.board = null; }
+    this.view = view === 'pcb' && this.current?.pcb ? 'pcb' : 'circuit';
+    if (view === 'pcb') this.look = '3d';
+    if (board) { this.board = board; this.dock = 'code'; }
+    this.host.emit();
+  }
   /** The open circuit, made first when the design has none. */
   ensure(name?: string): Circuit {
     if (this.current && !name) return this.current;
