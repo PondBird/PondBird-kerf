@@ -57,8 +57,10 @@ export function footprint(c: Circuit, part: CircuitPart, nets: Nets = netsOf(c))
     return { kind: 'shield', pads, boxes: [...rows.values()].map((r) => boxOf(r, 1.4)), outline: legs };
   }
   const [w, d] = sizeOf(part), body: Box = [-w / 2, -d / 2, w / 2, d / 2], all = join(body, legs);
-  return { kind: 'legs', pads, boxes: [all], outline: join(body, boxOf(pads.map((p) => p.at), 0.9)), ...(part.type === 'screw-terminal' || part.type === 'pin-header' ? { faces: [0, -1] as Vec2 } : {}) };
+  return { kind: 'legs', pads, boxes: [all], outline: join(body, boxOf(pads.map((p) => p.at), 0.9)), ...(FRONT[part.type] || def.runs ? { faces: FRONT[part.type] ?? [-1, 0] } : {}) };
 }
+/** The side of a part that should look out over the edge of the board; for boards that run code it is the USB socket. */
+const FRONT: Record<string, Vec2> = { 'screw-terminal': [0, -1], 'pin-header': [0, -1], ultrasonic: [0, -1], 'ir-obstacle': [0, 1], 'line-sensor': [0, 1], soil: [0, 1] };
 const turnBox = (b: Box, t: Turn): Box => { const p = turned([b[0], b[1]], t), q = turned([b[2], b[3]], t); return [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[0], q[0]), Math.max(p[1], q[1])]; };
 const moveBox = (b: Box, at: Vec2): Box => [b[0] + at[0], b[1] + at[1], b[2] + at[0], b[3] + at[1]];
 export const placedBox = (b: Box, p: PcbPlace): Box => moveBox(turnBox(b, p.turn), p.at);

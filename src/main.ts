@@ -2,6 +2,7 @@ import '@fontsource/ibm-plex-sans/400.css';
 import '@fontsource/ibm-plex-sans/500.css';
 import '@fontsource/ibm-plex-sans/600.css';
 import './styles.css';
+import './circuit.css';
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import { initKernel } from './core/kernel';
 import { App } from './app';
@@ -20,6 +21,7 @@ import { openToolbox } from './ui/toolbox';
 import { openMarkingMenu } from './ui/marking-menu';
 import { createViewCube } from './ui/viewcube';
 import { createNavBar } from './ui/navbar';
+import { createCircuitWorkspace } from './ui/circuit/workspace';
 import { openSettings } from './ui/settings-dialog';
 import { openStart } from './ui/start';
 import { mountGuide } from './ui/guide';
@@ -89,11 +91,12 @@ async function start() {
   const redoBtn = h('button', { class: 'top-icon', type: 'button', onclick: () => app.store.redo() }, svgIcon(ICONS.redo, 18));
   const MODE_TAB = {
     design: ['box', 'Design', 'Model the parts'],
+    circuit: ['circuit', 'Circuit', 'Build circuits, write their code, run them and turn them into circuit boards'],
     run: ['motor', 'Run', 'Motors, gears and linkages at their steady speeds'],
     physics: ['physics', 'Simulate', 'Run your design with real-world physics: gravity, materials, collisions, spinning and sliding'],
     simulate: ['stress', 'Stress test', 'Stress in a part under a load'],
   } as const;
-  const modeTabs = (['design', 'run', 'physics', 'simulate'] as const).map((m) => h('button', {
+  const modeTabs = (['design', 'circuit', 'run', 'physics', 'simulate'] as const).map((m) => h('button', {
     class: 'mode-tab', type: 'button', role: 'tab', dataset: { mode: m }, title: MODE_TAB[m][2],
     onclick: () => app.setMode(m),
   }, svgIcon(ICONS[MODE_TAB[m][0]], 16), MODE_TAB[m][1]));
@@ -198,7 +201,10 @@ async function start() {
   let shownTool: unknown = null;
   const explodeSlot = h('div', { class: 'explode-slot' });
   const stage = h('main', { class: 'stage' }, viewportEl, emptyCard, viewcube.el, navbar.el, routeBar, toolBar, gridBar, attachBar, drivePad.el, explodeSlot, legend.el, costPanel.el, h('footer', { class: 'statusbar' }, status, dfmBtn, costBtn, selInfo));
-  const work = h('div', { class: 'work' }, left, stage, assistant.el);
+  const circuit = createCircuitWorkspace(app);
+  const circuitStatus = h('div', { class: 'status-text', role: 'status' });
+  circuit.el.append(h('footer', { class: 'statusbar ckt-status' }, circuitStatus));
+  const work = h('div', { class: 'work' }, left, stage, circuit.el, assistant.el);
   root.replaceChildren(topbar, toolbar.el, work);
 
   app.mount(viewportEl);
@@ -249,6 +255,11 @@ async function start() {
     simPanel.el.hidden = !isSim;
     runPanel.el.hidden = !isRun;
     physicsPanel.el.hidden = !isPhys;
+    const isCircuit = app.mode === 'circuit';
+    toolbar.el.hidden = left.hidden = stage.hidden = isCircuit;
+    work.classList.toggle('in-circuit', isCircuit);
+    if (isCircuit) { circuit.render(); renderCircuitHint(); return; }
+    circuit.hide();
     toolbar.update();
     if (isSim) simPanel.render();
     else if (isRun) runPanel.render();
@@ -299,6 +310,7 @@ async function start() {
     costPanel.render();
     selInfo.textContent = sel.length === 1 ? doc.nodes[sel[0]]?.name ?? '' : sel.length > 1 ? `${sel.length} selected` : `${doc.order.length} bod${doc.order.length === 1 ? 'y' : 'ies'}`;
   }
+  function renderCircuitHint() { circuitStatus.textContent = app.status || circuit.hint(); }
   function renderSave() {
     const { state, where, message } = app.saveInfo;
     const place = where === 'claude' ? 'your Claude account' : where === 'account' ? 'your Kerf account' : 'this browser';
@@ -361,6 +373,7 @@ async function start() {
     if (isTyping(e) || document.querySelector('dialog[open]')) return;
     if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.store.redo(); else app.store.undo(); return; }
     if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); app.store.redo(); return; }
+    if (app.mode === 'circuit') { if (circuit.key(e)) e.preventDefault(); return; }
     if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); app.duplicateSelected(); return; }
     if (mod || e.altKey) return;
     // a machine in Simulate is worked with the arrow keys and the letters its joints are given

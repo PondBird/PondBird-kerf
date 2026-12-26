@@ -7,6 +7,7 @@ import { allHoles, columns, holeAt, holesOf, nearestHole, stripOf } from './brea
 import { P, r2 } from './part-kit';
 import { findPartDef, findPin, insideOf, optsOf, partDef, pinsOf, sizeOf, turned } from './parts';
 import type { Circuit, CircuitPart, CircuitWire, PinRef, Plug, Program, Turn } from './types';
+import { symbolGeo } from './symbols';
 import { isValue } from './values';
 
 const uid = (p: string) => `${p}${Math.random().toString(36).slice(2, 9)}`;
@@ -102,12 +103,12 @@ export function pinRef(c: Circuit, v: string | PinRef): PinRef {
 }
 
 const same = (a: PinRef, b: PinRef) => a.part === b.part && a.pin === b.pin;
-export function connect(c: Circuit, from: string | PinRef, to: string | PinRef, color?: string, via?: Vec2[]): CircuitWire {
+export function connect(c: Circuit, from: string | PinRef, to: string | PinRef, color?: string): CircuitWire {
   const a = pinRef(c, from), b = pinRef(c, to);
   if (same(a, b)) throw new Error('A wire needs two different ends.');
   const had = c.wires.find((w) => (same(w.a, a) && same(w.b, b)) || (same(w.a, b) && same(w.b, a)));
   if (had) return had;
-  const w: CircuitWire = { id: uid('w'), a, b, color: color ?? wireColor(c, a, b), ...(via?.length ? { via } : {}) };
+  const w: CircuitWire = { id: uid('w'), a, b, color: color ?? wireColor(c, a, b) };
   c.wires.push(w);
   return w;
 }
@@ -211,15 +212,7 @@ export const netOf = (n: Nets, e: PinRef): Net | undefined => n.of.get(`${e.part
 // ---------------------------------------------------------------- places
 
 /** Size of a part on the schematic, in grid squares: [half width, half height]. */
-export function symbolBox(type: string, opts: Record<string, string> = {}): Vec2 {
-  const d = partDef(type);
-  if (d.id === 'breadboard') return [0, 0];
-  if (d.symbol) return d.symbol === 'ground' || d.symbol === 'label' ? [1, 1] : d.symbol === 'npn' || d.symbol === 'pnp' || d.symbol === 'nmos' || d.symbol === 'pmos' ? [2, 2] : [2, 1.5];
-  const pins = pinsOf({ type, opts }), n = (s: string) => pins.filter((p) => p.side === s).length;
-  const long = (s: string[]) => Math.max(0, ...pins.filter((p) => s.includes(p.side ?? 'l')).map((p) => p.id.length));
-  const h = Math.max(n('l'), n('r'), 2), w = Math.max(n('t'), n('b')) * 2;
-  return [Math.max(3, Math.ceil(Math.max(w + 2, long(['l']) * 0.62 + long(['r']) * 0.62 + 3) / 2)), Math.ceil((h + 1 + (n('t') ? 1 : 0) + (n('b') ? 1 : 0)) / 2)];
-}
+export const symbolBox = (type: string, opts: Record<string, string> = {}): Vec2 => symbolGeo({ type, opts }).box;
 export const overlapsOn = (c: Circuit, at: Vec2, box: Vec2, skip?: string, gap = 2) => c.parts.some((p) => {
   if (p.ref === skip || p.type === 'breadboard') return false;
   const b = symbolBox(p.type, p.opts), b2: Vec2 = p.turn % 180 ? [b[1], b[0]] : b;
@@ -344,7 +337,7 @@ export function layOutBench(c: Circuit, again = false) {
     const cat = partDef(p.type).category, near: Vec2 = cat === 'Boards' ? [middle[0] - 100, middle[1]] : cat === 'Power' ? [middle[0] - 90, middle[1] - 80] : cat === 'Motors' ? [middle[0] + 80, middle[1] + 70] : cat === 'Drivers and relays' ? [middle[0] + 10, middle[1] + 75] : [middle[0] + 90, middle[1] - 40];
     p.bench = { at: benchSpot(c, p, near), turn: 0 };
   }
-  railPower(c);
+  if (waiting.length > 3) railPower(c);
 }
 
 /** Supplies shared by three or more pins of plugged-in parts go through the breadboard's rails, as you would wire them. */
@@ -419,7 +412,7 @@ export function cleanCircuit(raw: unknown): Circuit | null {
       c.parts.push({ ref: p.ref, type: def.id, opts, at: pt(p.at) ? [p.at[0], p.at[1]] : [0, 0], turn: turn(p.turn), ...(p.name ? { name: String(p.name).slice(0, 80) } : {}), ...(p.bench && pt(p.bench.at) ? { bench: { at: [p.bench.at[0], p.bench.at[1]] as Vec2, turn: turn(p.bench.turn) } } : {}), ...(p.plug && typeof p.plug.board === 'string' ? { plug: { board: p.plug.board, hole: String(p.plug.hole), turn: turn(p.plug.turn) } } : {}), ...(typeof p.body === 'string' ? { body: p.body } : {}) });
     } catch { /* a part this version does not know */ }
   }
-  for (const w of v.wires) try { const a = pinRef(c, w.a), b = pinRef(c, w.b); c.wires.push({ id: typeof w.id === 'string' ? w.id : uid('w'), a, b, ...(typeof w.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(w.color) ? { color: w.color } : {}), ...(Array.isArray(w.via) && w.via.every(pt) ? { via: w.via } : {}) }); } catch { /* its part has gone */ }
+  for (const w of v.wires) try { const a = pinRef(c, w.a), b = pinRef(c, w.b); c.wires.push({ id: typeof w.id === 'string' ? w.id : uid('w'), a, b, ...(typeof w.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(w.color) ? { color: w.color } : {}) }); } catch { /* its part has gone */ }
   for (const [ref, p] of Object.entries(v.code ?? {})) if (c.parts.some((q) => q.ref === ref) && p && typeof p.code === 'string') c.code[ref] = { language: p.language, code: p.code.slice(0, 400_000), ...(p.file ? { file: String(p.file) } : {}) };
   if (v.pcb && num(v.pcb.width) && num(v.pcb.height) && Array.isArray(v.pcb.tracks)) c.pcb = v.pcb;
   if (v.placed && typeof v.placed.body === 'string') c.placed = v.placed;

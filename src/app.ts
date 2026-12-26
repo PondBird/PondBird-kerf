@@ -6,6 +6,7 @@ import {
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
+import { CircuitSession } from './circuit/session';
 import { addJointsTo, removeJoints } from './core/jointing';
 import { isLink } from './core/links';
 import { checkBuild, isMachine } from './core/clashes';
@@ -58,7 +59,7 @@ const TOOLS: Record<ToolKind, (app: App) => BuildTool> = {
 /** Keys a drone is flown with: the arrows go along, W and S up and down, A and D turn it. */
 const FLY_KEYS = new Set(['up', 'down', 'left', 'right', 'w', 's', 'a', 'd']);
 
-export type Mode = 'design' | 'run' | 'simulate' | 'physics';
+export type Mode = 'design' | 'circuit' | 'run' | 'simulate' | 'physics';
 
 interface RunView {
   mech: Mechanism | null;
@@ -148,6 +149,8 @@ export class App {
   /** The cable type Route uses next. */
   cable = storage.get('kerf.cable') ?? DEFAULT_CABLE;
   status = '';
+  /** The Circuit workspace: which circuit is open, and running it. */
+  readonly circuits: CircuitSession;
   /**
    * A connection Kerf offers after a part is moved or added close to where it could
    * go: the Attach button over the view. Nothing connects until it is clicked.
@@ -201,6 +204,7 @@ export class App {
     this.designId = doc ? last! : newDesignId();
     this.listed = !!doc;
     this.store = new Store(doc ?? createDoc());
+    this.circuits = new CircuitSession(this);
     this.savedDoc = this.store.doc;
     this.saveInfo = {
       state: __ARTIFACT__ ? 'connecting' : this.local.works ? 'saved' : 'off',
@@ -261,6 +265,7 @@ export class App {
       return true;
     };
     this.store.subscribe((e) => {
+      if (e.doc) this.circuits.changed();
       if (e.doc && !this.facePick && !this.viewport.measuring && !this.viewport.pushPull) this.status = '';
       // an offer is for the design as it was: any change takes it away
       if (e.doc) this.attachOffer = null;
@@ -311,7 +316,7 @@ export class App {
 
   /** Changed since the last save, and worth keeping: a blank design is not added to the list. */
   private get unsaved(): boolean {
-    return this.store.doc !== this.savedDoc && (this.listed || this.store.doc.order.length > 0);
+    return this.store.doc !== this.savedDoc && (this.listed || this.hasWork);
   }
 
   private scheduleSave() {
@@ -530,6 +535,9 @@ export class App {
 
   // ------------------------------------------------------------------ modes
 
+  /** Puts the open circuit, or its board, in the 3D design. */
+  placeCircuit() { toast('Not built yet'); }
+
   setMode(mode: Mode) {
     if (this.mode === mode) return;
     this.attachOffer = null;
@@ -537,6 +545,7 @@ export class App {
     this.stopTool();
     this.hideGrid();
     if (mode === 'simulate') this.cancelRoute();
+    if (this.mode === 'circuit') this.circuits.stop();
     this.mode = mode;
     this.setFacePick(null);
     if (mode === 'simulate') {
@@ -1845,6 +1854,7 @@ export class App {
 
   /** Shows a document in place of the current one. Use newDesign or openDesign, which also keep the list of designs. */
   private loadDoc(doc: Doc) {
+    this.circuits.reset();
     this.resetResults();
     this.store.load(doc);
     this.assistant.reset();
@@ -1853,7 +1863,7 @@ export class App {
 
   /** True when there is something on screen. */
   get hasWork(): boolean {
-    return Object.keys(this.store.doc.nodes).length > 0;
+    return Object.keys(this.store.doc.nodes).length > 0 || !!this.store.doc.circuits?.length;
   }
 
   rename(name: string) {

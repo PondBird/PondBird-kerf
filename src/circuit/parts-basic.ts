@@ -85,7 +85,7 @@ export const BASIC_PARTS: PartDef[] = [
   {
     id: 'capacitor', name: 'Ceramic capacitor', category: 'Basic', letter: 'C', summary: 'Holds a little charge: smooths supplies and filters signals.', words: 'decoupling bypass',
     options: [amount('value', 'Capacitance', '100n', 'F', C_VALUES)], pins: two(5.08), size: [6, 3, 7], symbol: 'capacitor', sim: 'capacitor', plugs: true, pcb: 'pads', price: 0.05, value: (o) => si(parseValue(o.value), 'F'),
-    solids: () => [...legs(two(5.08), 3), cyl(0, 1.3, 5, 5.2, 2.6, '#d88b2f', { ax: 'y' })],
+    solids: () => [...legs(two(5.08), 3), cyl(0, -1.3, 5, 5.2, 2.6, '#d88b2f', { ax: 'y' })],
   },
   {
     id: 'electrolytic', name: 'Electrolytic capacitor', category: 'Basic', letter: 'C', summary: 'Holds more charge, and must be the right way round: the stripe marks the - leg.', words: 'polarised smoothing',
@@ -123,7 +123,7 @@ export const BASIC_PARTS: PartDef[] = [
   },
   {
     id: 'fuse', name: 'Resettable fuse', category: 'Basic', letter: 'F', summary: 'Cuts off when too much current flows.', options: [amount('value', 'Trips at', '500m', 'A', ['100m', '500m', '1', '2', '5'])], pins: two(5.08), size: [7.5, 3, 9], symbol: 'fuse', sim: 'fuse', plugs: true, pcb: 'pads', price: 0.3, value: (o) => si(parseValue(o.value), 'A'),
-    solids: () => [...legs(two(5.08), 3), cyl(0, 1.4, 5.8, 7.2, 2.8, '#e0a51f', { ax: 'y' })],
+    solids: () => [...legs(two(5.08), 3), cyl(0, -1.4, 5.8, 7.2, 2.8, '#e0a51f', { ax: 'y' })],
   },
   // ------------------------------------------------------------ names of nets
   { id: 'gnd', name: 'Ground', category: 'Basic', letter: 'GND', summary: 'Everything joined to a ground symbol is joined together.', words: 'earth 0v', pins: [{ id: 'GND', at: [0, 0], side: 't', type: 'ground' }], size: [0, 0, 0], solids: () => [], symbol: 'ground', sim: 'label', pcb: 'none' },
@@ -141,7 +141,7 @@ export const BASIC_PARTS: PartDef[] = [
   {
     id: 'bench-supply', name: 'Bench supply', category: 'Power', letter: 'PS', summary: 'Any voltage, with a current limit: for trying a circuit out.', words: 'adjustable power source', options: [amount('volts', 'Voltage', '5', 'V', ['3.3', '5', '6', '9', '12', '24']), amount('amps', 'Current limit', '3', 'A', ['0.5', '1', '3', '10'])],
     pins: [{ id: '+', at: [-12, -34], side: 't', type: 'power' }, { id: '-', at: [12, -34], side: 'b', type: 'ground', also: ['GND'] }], size: [70, 60, 45], symbol: 'battery', sim: 'supply', pcb: 'header', price: 60, value: (o) => `${o.volts} V`,
-    solids: (o) => [box(0, 0, 0, 70, 60, 45, '#d5d9dd'), box(0, -30, 4, 66, 1, 38, '#39424d'), box(-8, -30.6, 24, 42, 0.6, 14, '#101418'), words(-8, -31, 31, 38, 11, `${Number(parseValue(o.volts)).toFixed(1)} V`, '#5cff8a', { ax: 'y', live: 'screen' }), cyl(24, -30, 31, 9, 6, BLACK, { ax: 'y' }), cyl(-12, -29, 13, 8, 6, RED, { ax: 'y' }), cyl(12, -29, 13, 8, 6, BLACK, { ax: 'y' })],
+    solids: (o) => [box(0, 0, 0, 70, 60, 45, '#d5d9dd'), box(0, -30, 4, 66, 1, 38, '#39424d'), box(-8, -30.6, 24, 42, 0.6, 14, '#101418'), words(-8, -31, 31, 38, 11, `${Number(parseValue(o.volts)).toFixed(1)} V`, '#5cff8a', { ax: 'y', live: 'screen' }), cyl(24, -36.5, 31, 9, 6, BLACK, { ax: 'y' }), cyl(-12, -36.5, 13, 8, 6, RED, { ax: 'y' }), cyl(12, -36.5, 13, 8, 6, BLACK, { ax: 'y' })],
   },
   {
     id: 'usb-supply', name: '5 V USB supply', category: 'Power', letter: 'PS', summary: 'A phone charger or power bank: 5 V at up to 2 A.', words: 'power bank charger', pins: [{ id: '+', at: [16, 2.54], side: 't', type: 'power', also: ['5V'] }, { id: '-', at: [16, -2.54], side: 'b', type: 'ground', also: ['GND'] }], size: [32, 22, 10], symbol: 'battery', sim: 'usb', pcb: 'header', price: 8, value: () => '5 V',

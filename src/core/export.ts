@@ -12,7 +12,7 @@ export interface ExportBody {
   solid: Manifold;
 }
 
-function safeName(s: string) {
+export function safeName(s: string) {
   return s.replace(/[^\w\- .()]+/g, '_');
 }
 

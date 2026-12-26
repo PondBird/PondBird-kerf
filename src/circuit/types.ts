@@ -40,8 +40,6 @@ export interface CircuitWire {
   a: PinRef;
   b: PinRef;
   color?: string;
-  /** Corners of its line on the schematic, where it was drawn by hand. */
-  via?: Vec2[];
 }
 
 export type Language = 'arduino' | 'python' | 'verilog' | 'hex';
@@ -111,7 +109,7 @@ export interface Solid {
   /** Box: width, depth, height. Words: width, height. */
   s?: number[];
   d?: number;
-  /** Cylinder: its height, and the way it goes (up when left out). A cone's other end. */
+  /** Cylinder: its height, and the way it goes from `at`: up when left out, else along +x or +y with `at` on its axis. A cone's other end. */
   h?: number;
   ax?: 'x' | 'y';
   d2?: number;

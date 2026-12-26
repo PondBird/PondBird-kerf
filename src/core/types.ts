@@ -1,5 +1,6 @@
 // Document model. All lengths are millimetres, all angles are degrees.
 // The world is Z-up: X to the right, Y away from the viewer, Z up.
+import type { Circuit } from '../circuit/types';
 
 export type Vec3 = [number, number, number];
 export type Vec2 = [number, number];
@@ -393,6 +394,8 @@ export interface Doc {
   models?: Record<string, ModelProgram>;
   /** Outlines taken from pictures, by name, for those models: in mm, [across, up]. */
   outlines?: Record<string, SavedOutline>;
+  /** Made in Circuit: parts and wires, the code of their boards and the circuit boards made from them. */
+  circuits?: Circuit[];
 }
 
 /** What makes a joint move by itself. */

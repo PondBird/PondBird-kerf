@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { translateSketch } from '../src/twin/translate';
 import { build, sim } from './circuit-kit';
 
 const uno = (code: string, parts: Parameters<typeof build>[0], wires: string[]) => build([['arduino-uno', 'U1'], ...parts], wires, { U1: code });
@@ -175,6 +176,17 @@ void loop() {}`, [['a4988', 'U2'], ['stepper', 'M1'], ['battery', 'BT1', { type:
     expect(Math.abs(s.part('M1').shaft!) * (180 / Math.PI)).toBeCloseTo(180, -1);
     await s.step(2000);
     expect(Math.abs(s.part('M2').shaft!) * (180 / Math.PI)).toBeCloseTo(90, -1);
+  });
+  it('says where a ; is missing, as a compiler would, and leaves good code alone', () => {
+    const say = (s: string) => translateSketch(s, { int32: false }).errors.map((e) => `${e.line} ${e.message}`);
+    const end = '\nvoid loop() {}';
+    expect(say(`void setup() {\n Serial.begin(9600)\n pinMode(1, OUTPUT);\n}${end}`)).toEqual(['2 A ; is missing after this ).']);
+    expect(say(`void setup() {\n int a = 5\n int b = 6;\n}${end}`)).toEqual(['2 A ; is missing after 5.']);
+    expect(say(`void setup() {\n int a = 1;\n a++\n}${end}`)).toEqual(['3 A ; is missing after ++.']);
+    expect(say(`int x = 4\nvoid setup() {}${end}`)).toEqual(['1 A ; is missing after 4.']);
+    expect(say(`struct A { int x; }\nvoid setup() {}${end}`)).toEqual(['1 A ; is missing after }.']);
+    expect(say(`void setup() { for (int p : {1, 2}) pinMode(p, OUTPUT); }${end}`)[0]).toMatch(/cannot loop over a bare/);
+    expect(say(`int a[] = {\n 1, 2,\n 3\n};\nenum M { A,\n B\n};\nstruct P { int x;\n int y; };\nP p = {1,\n 2};\nvoid setup()\n{\n  if (a[0])\n    delay(1);\n  else\n    delay(2);\n  int b = a[0] +\n    a[1];\n  do { b++; } while (b < 3);\n  Serial.println("a"\n "b");\n  switch (b)\n  { case 1:\n b = 2;\n default:\n break; }\n  byte c = (byte)\n 3;\n}${end}`)).toEqual([]);
   });
   it('knows when a board has no power', async () => {
     const s = await sim(build([['arduino-uno', 'U1', { usb: 'Not plugged in' }]], [], { U1: 'void setup() {} void loop() {}' }));

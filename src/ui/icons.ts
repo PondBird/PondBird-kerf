@@ -112,4 +112,7 @@ export const ICONS = {
   leaf: '<path d="M5 19c0-8 5-14 15-14 0 10-6 15-14 15"/><path d="M5 19c3-4 6-6.5 10-9"/>',
   like: '<path d="M7 10v10H4.5A1.5 1.5 0 0 1 3 18.5v-7A1.5 1.5 0 0 1 4.5 10z"/><path d="M7 10l3.6-6.3a1.8 1.8 0 0 1 3.3 1.2L13.3 9h5.2a2 2 0 0 1 2 2.3l-1.2 7A2 2 0 0 1 17.3 20H7"/>',
   gallery: '<rect x="3" y="4" width="8" height="7" rx="1"/><rect x="13" y="4" width="8" height="7" rx="1"/><rect x="3" y="13" width="8" height="7" rx="1"/><rect x="13" y="13" width="8" height="7" rx="1"/>',
+  circuit: '<rect x="8" y="8" width="8" height="8" rx="1"/><path d="M8 10.5H4V5h4M16 10.5h4V5h-3M8 14H5v5h7v-3M16 14h3v5"/><circle cx="8.6" cy="5" r=".9"/><circle cx="16.4" cy="5" r=".9"/>',
+  pcb: '<rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 8h4l3 3v5M7 16h3M17 8v2"/><circle cx="7" cy="8" r="1"/><circle cx="7" cy="16" r="1"/><circle cx="14" cy="16.6" r="1"/><circle cx="17" cy="11" r="1"/><circle cx="17" cy="7.4" r=".6"/>',
+  code: '<path d="M8.5 7L3.5 12l5 5M15.5 7l5 5-5 5M13.5 5l-3 14"/>',
 };

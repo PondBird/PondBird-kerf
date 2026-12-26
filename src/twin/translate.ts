@@ -330,6 +330,35 @@ export function translateSketch(src: string, opts: { int32?: boolean; board?: st
   }
   function isType(k: number): boolean { const s = S(k); return TYPE_WORDS.has(s) || QUALIFIERS.has(s) || classes.has(s) || enums.has(s) || alias.has(s) || LIB_NUMBERS.has(s) || (s === 'struct' && classes.has(S(k + 1))); }
 
+  // a missing ; is the commonest slip of all, and JavaScript would quietly put it in
+  {
+    const NOT_VALUES = new Set(['else', 'do', 'return', 'case', 'default', 'new', 'delete', 'goto', 'public', 'private', 'protected', 'struct', 'class', 'enum', 'union', 'typedef', 'template', 'typename', 'using', 'namespace', 'operator', 'sizeof', 'if', 'for', 'while', 'switch', 'virtual', 'friend']);
+    const HEADS = new Set(['if', 'for', 'while', 'switch', 'catch', 'ISR', '__attribute__', 'decltype', 'alignas']), AFTER_ARGS = new Set(['const', 'override', 'noexcept', 'volatile', 'final']), value = (k: number) => K(k) === 'num' || K(k) === 'str' || K(k) === 'chr' || S(k) === ']' || (K(k) === 'id' && !NOT_VALUES.has(S(k)) && !isType(k));
+    const nest: string[] = [], opener: number[] = []; let last = -1;
+    const missing = (k: number) => { if (k !== last) err(sig[k], `A ; is missing after ${S(k) === ')' ? 'this )' : S(k)}.`); last = k; };
+    for (let k = 0; k < sig.length; k++) {
+      const s = S(k);
+      if (s === '(' || s === '[') { nest.push(s); opener.push(k); continue; }
+      if (s === '{') {
+        let j = k - 1; while (j > 0 && (K(j) === 'id' || S(j) === ':' || S(j) === ',') && !['enum', 'struct', 'class', 'union'].includes(S(j))) j--;
+        const head = S(j), prev = S(k - 1);
+        nest.push(['enum', 'struct', 'class', 'union'].includes(head) ? (head === 'enum' ? 'enum' : 'struct') : (prev === ':' && nest[nest.length - 1] === '(') || ['=', ',', '(', '{', '[', ']', 'return'].includes(prev) && !(prev === '{' && nest[nest.length - 1] !== 'list') || (K(k - 1) === 'id' && (isType(k - 2) || isType(k - 1))) ? 'list' : 'block'); opener.push(k); continue;
+      }
+      let from = -1, what = '';
+      if (s === ')' || s === ']' || s === '}') { what = nest[nest.length - 1] ?? ''; from = opener[opener.length - 1] ?? -1; if (s === '}' && (what === 'block' || what === 'struct') && k > 0 && (value(k - 1) || S(k - 1) === ')' || (['++', '--'].includes(S(k - 1)) && value(k - 2)) || ['break', 'continue', 'return'].includes(S(k - 1)))) missing(k - 1); nest.pop(); opener.pop(); }
+      const where = nest[nest.length - 1]; if (where && where !== 'block' && where !== 'struct') continue;
+      if (what === 'struct' && k + 1 < sig.length && !(S(k + 1) === ';' || S(k + 1) === '*' || (K(k + 1) === 'id' && [';', ',', '=', '[', '{'].includes(S(k + 2))))) { missing(k); continue; }
+      if (K(k + 1) !== 'id' && K(k + 1) !== 'num') continue;
+      const newLine = toks[sig[k + 1]].line > toks[sig[k]].line, op = (j: number) => toks[sig[j]]?.k === 'op' && ![';', '{', '}', ')', ']', ':', '*', '&', '>'].includes(S(j));
+      if (s === ')' && from >= 0) { if (K(from - 1) === 'id' && !HEADS.has(S(from - 1)) && !NOT_VALUES.has(S(from - 1)) && !AFTER_ARGS.has(S(k + 1)) && !isType(from - 1)) missing(k); }
+      else if (s === '}' && what === 'list') missing(k);
+      else if (K(k) === 'num' || s === ']' || (K(k) === 'str' && K(k + 1) === 'id' && newLine)) missing(k);
+      else if (['++', '--'].includes(s) && value(k - 1) && newLine) missing(k);
+      else if (['break', 'continue'].includes(s)) missing(k);
+      else if (newLine && value(k) && K(k) === 'id' && (op(k - 1) || S(k - 1) === 'return' || (isType(k - 1) && (isType(k + 1) || NOT_VALUES.has(S(k + 1)))))) missing(k);
+    }
+  }
+
   /** int f(int a);  rather than an object made with values:  DHT dht(4, DHT22); */
   function isPrototype(open: number): boolean { return S(open + 1) === ')' || isType(open + 1); }
 
@@ -762,7 +791,10 @@ export function translateSketch(src: string, opts: { int32?: boolean; board?: st
           const cls = store.startsWith('class:') ? store.slice(6) : null, inner = S(d - 1) === '*' || pointer;
           if (dims.length) arrays.set(name, dims.length); else arrays.delete(name);
           if (inner) pointers.add(name); else pointers.delete(name);
-          if (S(e) === ':') { set(e, ' of '); break; }
+          if (S(e) === ':') {
+            if (S(e + 1) === '{') { const c = match(e + 1); if (!int32) err(sig[e + 1], `This board cannot loop over a bare {...} list. Name it first: const int LIST[] = {...}; then for (int x : LIST).`); set(e + 1, '['); set(c, ']'); listBraces.add(e + 1); listBraces.add(c); }
+            set(e, ' of '); break;
+          }
           if (S(e) === '(' && !cls) { const c = match(e); set(e, ' = ('); wrapRange(e + 1, c, store); e = c + 1; }
           else if (S(e) === '{' && !cls && !dims.length) { const c = match(e); set(e, c === e + 1 ? ' = (0' : ' = ('); set(c, ')'); listBraces.add(e); listBraces.add(c); e = c + 1; }
           else if (S(e) === '{' && cls && !dims.length) { const c = match(e); for (let n = e; n <= c; n++) if (S(n) === '{' || S(n) === '}') { set(n, S(n) === '{' ? '[' : ']'); listBraces.add(n); } before(e, ` = new ${cls}(`); after(c, ')'); e = c + 1; }

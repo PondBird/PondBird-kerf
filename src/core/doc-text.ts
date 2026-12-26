@@ -4,6 +4,7 @@
  * repeated setting once and a number wherever it is used: gzip looks back only
  * 32 KB, too little to notice that a large shape came before.
  */
+import { cleanCircuit } from '../circuit/model';
 import type { Doc } from './types';
 
 const REF = '$shared';
@@ -50,7 +51,7 @@ export function docText(doc: Doc): string {
 export function docFrom(from: unknown): Doc | null {
   let data = from as Loose | null;
   if (typeof from === 'string') { try { data = JSON.parse(from) as Loose; } catch { return null; } }
-  if (!data || !Array.isArray(data.shared) || !data.packed) return isDoc(data) ? data : null;
+  if (!data || !Array.isArray(data.shared) || !data.packed) return isDoc(data) ? withCircuits(data) : null;
   const doc = data.packed;
   if (!isDoc(doc)) return null;
   const texts = data.shared.map((v) => JSON.stringify(v));
@@ -65,6 +66,14 @@ export function docFrom(from: unknown): Doc | null {
       params[k] = JSON.parse(texts[i]);
     }
   }
+  return withCircuits(doc);
+}
+
+/** Its circuits checked, so one from another version or an edited file cannot break the page. */
+function withCircuits(doc: Doc): Doc {
+  if (!doc.circuits) return doc;
+  const list = Array.isArray(doc.circuits) ? doc.circuits.map(cleanCircuit).filter((c) => !!c) : [];
+  if (list.length) doc.circuits = list; else delete doc.circuits;
   return doc;
 }
 

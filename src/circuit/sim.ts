@@ -357,7 +357,12 @@ export class CircuitSim {
     for (const u of this.units) for (const p of u.parts) if (p.key === key && p.live.on) this.text(u, u.node(p.part, 'TXD'), text, 9600);
     for (const b of this.boards) if (b.key === key) for (const x of b.uses.values()) if (x.lib === 'bt') this.give(b, x.id, 'text', text);
   }
-  volts(u: Unit, net: string): number | null { const n = u.nodes.get(net); return n === undefined ? null : u.mean[n]; }
+  /** A net's voltage against the circuit's ground, averaged over the last slice. */
+  volts(u: Unit, net: string): number | null {
+    const n = u.nodes.get(net); if (n === undefined) return null;
+    const zero = u.nets.list.filter((q) => q.kind === 'ground').sort((a, b) => b.pins.length - a.pins.length)[0], g = zero && u.nodes.get(zero.name);
+    return u.mean[n] - (g === undefined ? 0 : u.mean[g]);
+  }
 
   /** Runs `ms` more, in slices. */
   async step(ms = SLICE) {

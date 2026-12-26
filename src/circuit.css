@@ -1,0 +1,235 @@
+/* The Circuit workspace: the schematic is ink on paper, the board layout is copper on a dark desk. */
+.work { grid-row: 3; }
+.circuit { grid-column: 1 / span 2; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.ckt-bar { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; row-gap: 6px; }
+.ckt-bar .segmented { flex: none; }
+.ckt-bar .seg { height: 26px; font-size: 12px; }
+.ckt-bar.empty > :not(.ckt-choose):not(.ckt-gap) { opacity: 0.4; }
+.btn.ckt-choose { max-width: 220px; color: var(--text); font-size: 13px; }
+.ckt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.ckt-rename { width: 200px !important; height: 28px !important; }
+.ckt-run { display: flex; align-items: center; gap: 6px; padding: 0 10px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.ckt-rate { font-size: 12px; color: var(--text-2); }
+.ckt-rate:empty { display: none; }
+.ckt-gap { flex: 1; }
+.ckt-sides { display: flex; gap: 12px; }
+.ckt-sides .top input { accent-color: #d9463d; }
+.ckt-sides .bottom input { accent-color: #3f77e8; }
+.ckt-sides .names input { accent-color: #6d7480; }
+.statusbar.ckt-status { position: static; flex: none; }
+.circuit.busy .ckt-slot { opacity: 0.55; cursor: progress; }
+.ckt-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); }
+.ckt-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.ckt-stage { position: relative; flex: 1; min-height: 80px; }
+.ckt-slot, .ckt-view { position: absolute; inset: 0; }
+.ckt-view { overflow: hidden; touch-action: none; outline-offset: -2px; }
+.ckt-view:focus { outline: none; }
+.ckt-view:focus-visible { outline: 2px solid var(--blue-line); }
+.ckt-view svg, .ckt-view canvas { display: block; width: 100%; height: 100%; }
+.ckt-3d { background: linear-gradient(#f6f8fb, #e3e8ef); }
+.ckt-tip { position: absolute; z-index: 3; max-width: 320px; padding: 4px 8px; border-radius: 5px; background: var(--navy); color: #fff; font-size: 12px; pointer-events: none; white-space: nowrap; }
+.ckt-empty { position: absolute; inset: 0; display: grid; place-content: center; color: var(--text-2); }
+.ckt-note { position: absolute; z-index: 2; left: 50%; top: 14px; transform: translateX(-50%); padding: 7px 14px; border-radius: var(--r); background: var(--navy); color: #fff; box-shadow: var(--shadow); font-size: 12.5px; white-space: nowrap; pointer-events: none; }
+
+/* ------------------------------------------------------------ schematic */
+.ckt-schematic { background: #fff; }
+.ckt-schematic.panning svg, .ckt-layout.panning svg { cursor: grabbing !important; }
+.ckt-schematic svg { user-select: none; -webkit-user-select: none; }
+.sch .paper { fill: url(#ckt-grid); stroke: none; }
+.sch #ckt-grid circle { fill: #c9d2de; }
+.far .sch .paper { fill: none; }
+.sch text { font-family: var(--font); fill: #14213d; text-anchor: middle; font-size: 0.8px; pointer-events: none; }
+.sch text.l { text-anchor: start; }
+.sch text.r { text-anchor: end; }
+.sch .part path, .sch .part rect, .sch .part circle { fill: none; stroke: #22406f; stroke-width: 0.1; stroke-linecap: round; stroke-linejoin: round; }
+.sch .part .body { fill: #f1f6ff; }
+.sch .part .ink { fill: #22406f; }
+.sch .part .thick { stroke-width: 0.2; }
+.sch .part .lamp { stroke: none; }
+.sch .part .wave { opacity: 0; }
+.sch .part .flag { stroke-width: 0.14; }
+.sch .part .grab { stroke: none; fill: transparent; }
+.sch .part:hover .grab { fill: rgba(31, 111, 255, 0.05); }
+.sch .part.chosen .grab { fill: rgba(31, 111, 255, 0.09); stroke: var(--blue); stroke-width: 0.09; }
+.sch .part.burnt .body { fill: #ffe1dc; stroke: var(--red); }
+.sch .ref { font-weight: 600; font-size: 0.86px; }
+.sch .val { fill: #5b6b82; }
+.sch .name { fill: #5b6b82; font-size: 0.74px; }
+.sch .pin { font-size: 0.66px; fill: #3b4c68; }
+.sch .in { fill: #22406f; font-weight: 600; }
+.sch .wire { fill: none; stroke: var(--v, #17805a); stroke-width: 0.13; stroke-linecap: round; stroke-linejoin: round; }
+.sch .dot { fill: var(--v, #17805a); }
+.live .sch .wire { stroke-width: 0.17; }
+.sch .hit { fill: none !important; stroke: transparent !important; stroke-width: 0.9 !important; }
+.sch circle.hit { fill: transparent !important; stroke: none !important; }
+.sch .lines g { cursor: pointer; }
+.sch .lines g:hover .wire { stroke-width: 0.22; }
+.sch .lines g.chosen .wire { stroke: var(--blue); stroke-width: 0.26; }
+.sch .mark path { fill: none; stroke: #46566f; stroke-width: 0.11; stroke-linecap: round; }
+.sch .mark.power path { stroke: #c0392b; }
+.sch .mark.name path { stroke: #17805a; }
+.sch .mark .net { font-size: 0.66px; fill: #c0392b; font-weight: 500; }
+.sch .mark.name .net { fill: #17805a; }
+.sch .part .net { fill: #c0392b; font-weight: 600; }
+.sch .pin-end .pin-dot { fill: none; stroke: none; }
+.sch .pin-end.loose .pin-dot { fill: #fff; stroke: #9aa8bb; stroke-width: 0.07; }
+.sch .pin-end:hover .pin-dot { fill: var(--blue); stroke: var(--blue); }
+.live .sch .pin-end.loose .pin-dot { stroke: none; fill: none; }
+.sch .over .start { fill: rgba(31, 111, 255, 0.3); stroke: var(--blue); stroke-width: 0.1; }
+.sch .over .draft { stroke: var(--blue); stroke-width: 0.16; stroke-dasharray: 0.5 0.35; fill: none; }
+.sch .over { pointer-events: none; }
+.sch .over .marquee { fill: rgba(31, 111, 255, 0.08); stroke: var(--blue); stroke-width: 0.08; }
+.far .sch .pin, .far .sch .val { visibility: hidden; }
+
+/* ------------------------------------------------------------ board layout */
+.ckt-layout { background: #171a21; }
+.pcb .desk { fill: transparent; }
+.pcb .board { fill: #0d1015; stroke: #d9c46a; stroke-width: 0.15; }
+.pcb .side { opacity: 0.86; }
+.pcb .top { --copper: #d9463d; }
+.pcb .bottom { --copper: #3f77e8; }
+.pcb .pour { fill: var(--copper); opacity: 0.26; }
+.pcb .spoke { stroke: var(--copper); stroke-width: 0.5; opacity: 0.5; }
+.pcb .cut path { fill: none; stroke: #000; stroke-linecap: round; stroke-linejoin: round; }
+.pcb .cut circle { fill: #000; }
+.pcb .track { fill: none; stroke: var(--copper); stroke-linecap: round; stroke-linejoin: round; }
+.pcb .track:hover { stroke: color-mix(in srgb, var(--copper), #fff 35%); }
+.pcb .pad circle, .pcb .pad rect, .pcb .via { fill: #d9b45a; }
+.pcb .drill, .pcb .pad .drill, .pcb .screw { fill: #171a21; }
+.pcb .screw { stroke: #8a93a3; stroke-width: 0.12; }
+.pcb .silk path { fill: none; stroke: #e9edf2; stroke-linecap: round; stroke-linejoin: round; }
+.pcb .silk { opacity: 0.85; pointer-events: none; }
+.pcb .art.moving .side { opacity: 0.25; }
+.pcb .art.moving .pad, .pcb .art.moving .silk { opacity: 0.35; }
+.pcb .hits rect { fill: transparent; stroke: transparent; stroke-width: 0.12; }
+.pcb .hits g:hover rect { stroke: #8fb4ff; }
+.pcb .hits .chosen rect { fill: rgba(143, 180, 255, 0.14); stroke: #8fb4ff; stroke-width: 0.2; }
+.pcb .hits .locked rect { stroke: #d9b45a; stroke-dasharray: 0.8 0.5; }
+.pcb .over { pointer-events: none; }
+.pcb .air { stroke: #f3f6fb; stroke-width: 0.09; opacity: 0.7; }
+.pcb .bad, .pcb .warn { fill: none; stroke: #ff5a4d; stroke-width: 0.25; }
+.pcb .warn { stroke: #f2b63c; }
+
+/* ------------------------------------------------------------ the left side */
+.ckt-panel { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.ckt-top { flex: 1 1 55%; min-height: 120px; display: flex; flex-direction: column; border-bottom: 1px solid var(--line); }
+.ckt-props { flex: 0 1 auto; max-height: 52%; min-height: 96px; overflow: auto; }
+.ckt-library { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.ckt-find { display: grid; gap: 6px; padding: 0 12px 8px; }
+.ckt-find .lib-search { height: 32px; }
+.ckt-list { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 8px; }
+.ckt-list .hint { padding: 6px 8px; }
+.ckt-item { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 10px; align-items: center; width: 100%; padding: 6px 8px; border: 0; border-radius: var(--r); background: none; text-align: left; }
+.ckt-item:hover { background: var(--bg); }
+.ckt-pic { display: grid; place-items: center; width: 46px; height: 38px; }
+.ckt-pic svg { max-width: 46px; max-height: 38px; width: 100%; height: 100%; }
+.ckt-item-text { min-width: 0; display: grid; }
+.ckt-item-text strong { font-weight: 500; }
+.ckt-item-text span { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ckt-controls { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; overflow: auto; min-height: 0; }
+.ckt-props .ckt-controls { overflow: visible; }
+.ckt-props .panel-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ckt-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ckt-num { display: flex; align-items: center; gap: 6px; }
+.ckt-num input { min-width: 0; }
+.ckt-check { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text); }
+.ckt-check input { margin: 0; accent-color: var(--blue); }
+.ckt-sub { font-size: 13px; font-weight: 600; margin-top: 4px; }
+.ckt-colors { display: flex; flex-wrap: wrap; gap: 7px; }
+.ckt-swatch { width: 24px; height: 24px; padding: 0; border: 1px solid rgba(11, 29, 58, 0.25); border-radius: 50%; }
+.ckt-swatch[aria-checked='true'] { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--blue); }
+.ckt-live { margin: 0; padding: 6px 9px; border-radius: 5px; background: var(--ok-wash); color: #0d6b40; font-weight: 500; white-space: pre-wrap; }
+.ckt-live.bad { background: var(--red-wash); color: var(--red); }
+.ckt-pins table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 4px; }
+.ckt-pins th { font-weight: 500; text-align: left; padding: 2px 8px 2px 0; white-space: nowrap; width: 1%; }
+.ckt-pins td { color: var(--text-2); }
+.ckt-pins td.none { color: var(--text-3); }
+.ckt-pins td:last-child { width: 24px; }
+.ckt-pins .icon-btn { width: 20px; height: 20px; }
+.ckt-control { display: grid; gap: 7px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.ckt-control:last-child { border-bottom: 0; }
+.ckt-control-name { display: flex; gap: 7px; align-items: baseline; min-width: 0; }
+.ckt-control-name strong { font-weight: 600; }
+.ckt-control-name span { color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ckt-slide { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 12px; }
+.ckt-slide label { color: var(--text-2); }
+.ckt-slide output { grid-row: 1; grid-column: 2; font-weight: 500; }
+.ckt-slide input { grid-column: 1 / -1; width: 100%; margin: 0; accent-color: var(--blue); }
+.ckt-keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.ckt-lcd { margin: 0; padding: 7px 9px; border-radius: 4px; background: #a9c437; color: #1c2a06; font: 500 14px/1.35 ui-monospace, 'SF Mono', Consolas, monospace; letter-spacing: 0.06em; }
+.ckt-lcd.blue { background: #2346c9; color: #e8f0ff; }
+.ckt-oled { width: 100%; image-rendering: pixelated; border-radius: 4px; background: #05080c; }
+.ckt-send { display: grid; gap: 6px; }
+.ckt-send-row { display: flex; gap: 6px; }
+.ckt-phone { margin: 0; max-height: 90px; min-height: 26px; overflow: auto; padding: 5px 8px; border-radius: 5px; background: var(--bg); font: 12px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+
+/* ------------------------------------------------------------ code, messages, problems */
+.ckt-dock { position: relative; flex: none; display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--line); min-height: 0; max-height: 70%; }
+.ckt-dock.closed .ckt-dock-body, .ckt-dock.closed .ckt-grip { display: none; }
+.ckt-grip { position: absolute; left: 0; right: 0; top: -4px; height: 8px; cursor: ns-resize; z-index: 2; touch-action: none; }
+.ckt-dock-head { display: flex; align-items: center; gap: 2px; padding: 0 8px; border-bottom: 1px solid var(--line); min-height: 34px; }
+.ckt-dock.closed .ckt-dock-head { border-bottom: 0; }
+.ckt-tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border: 0; background: none; color: var(--text-2); font-weight: 500; font-size: 12.5px; }
+.ckt-tab:hover { color: var(--text); }
+.ckt-tab[aria-selected='true'] { color: var(--blue-strong); box-shadow: inset 0 -2px 0 var(--blue); }
+.ckt-count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--amber-wash); color: var(--amber); font-size: 11px; line-height: 18px; text-align: center; }
+.ckt-count.bad { background: var(--red-wash); color: var(--red); }
+.ckt-dock-tools { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.ckt-dock-tools select { width: auto; max-width: 200px; height: 26px; font-size: 12px; }
+.ckt-dock-head > .icon-btn .icon { transition: transform 0.15s; }
+.ckt-dock-head > .icon-btn.up .icon { transform: rotate(180deg); }
+.ckt-state { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.ckt-state.on::before, .ckt-state.off::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--ok); }
+.ckt-state.off::before { background: var(--red); }
+.ckt-dock-body { flex: 1; min-height: 0; }
+.ckt-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.ckt-pane .ckt-send-row { padding: 6px 10px; border-top: 1px solid var(--line); }
+.ckt-none { padding: 14px; }
+.ckt-editor { flex: 1; min-height: 0; overflow: auto; background: #fbfcfe; }
+.ckt-scroll { display: flex; min-width: 100%; width: max-content; min-height: 100%; font: 12.5px/19px ui-monospace, 'SF Mono', SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
+.ckt-nums { position: sticky; left: 0; z-index: 1; flex: none; padding: 6px 8px 6px 10px; min-width: 42px; text-align: right; color: #a3b0c2; background: #f3f6fa; border-right: 1px solid var(--line); user-select: none; -webkit-user-select: none; }
+.ckt-nums span { display: block; }
+.ckt-nums .bad { color: #fff; background: var(--red); border-radius: 3px; margin: 0 -4px; padding: 0 4px; }
+.ckt-sheet { position: relative; flex: 1; }
+.ckt-under, .ckt-code { margin: 0; padding: 6px 12px !important; font: inherit; tab-size: 2; white-space: pre; letter-spacing: 0; }
+.ckt-under { position: absolute; inset: 0; pointer-events: none; color: #14213d; }
+.ckt-under i { font-style: normal; }
+.ckt-under .key { color: #1557d6; }
+.ckt-under .str { color: #a3480b; }
+.ckt-under .num { color: #0b7a53; }
+.ckt-under .note { color: #7c8a9e; }
+.ckt-code { position: relative; display: block; min-width: 100%; min-height: 100%; border: 0 !important; border-radius: 0 !important; background: none !important; color: transparent; caret-color: var(--text); resize: none; overflow: hidden; outline: none; }
+.ckt-code::selection { background: rgba(31, 111, 255, 0.2); }
+.ckt-wrong { padding: 6px 12px; background: var(--red-wash); color: #a92525; font-size: 12.5px; }
+.ckt-serial { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 8px 12px; font: 12.5px/1.5 ui-monospace, 'SF Mono', Consolas, monospace; white-space: pre-wrap; }
+.ckt-checks { list-style: none; margin: 0; padding: 6px 8px; overflow: auto; display: grid; gap: 2px; align-content: start; }
+.ckt-checks li { display: flex; align-items: flex-start; gap: 8px; padding: 5px 6px; color: var(--amber); }
+.ckt-checks li.bad { color: var(--red); }
+.ckt-checks li.fine { color: var(--text-2); }
+.ckt-checks li > button, .ckt-checks li > span { flex: 1; min-width: 0; padding: 0; border: 0; background: none; text-align: left; color: var(--text); }
+.ckt-checks li > button:hover { color: var(--blue-strong); text-decoration: underline; }
+.ckt-checks .icon { flex: none; margin-top: 1px; }
+
+/* ------------------------------------------------------------ starting out */
+.ckt-begin { position: absolute; inset: 0; z-index: 4; overflow: auto; background: var(--bg); }
+.ckt-begin-in { max-width: 860px; margin: 0 auto; padding: 34px 24px; }
+.ckt-begin h2 { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+.ckt-begin p { max-width: 62ch; color: var(--text-2); margin: 6px 0 18px; font-size: 14px; }
+.ckt-starts { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.ckt-start { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; align-content: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); text-align: left; }
+.ckt-start:hover { border-color: var(--blue); }
+.ckt-start strong { font-size: 14px; font-weight: 600; }
+.ckt-start > span:last-child { color: var(--text-2); }
+.ckt-start-pics { display: flex; align-items: center; gap: 8px; height: 58px; margin-bottom: 4px; }
+.ckt-start-pics svg { flex: 0 1 64px; min-width: 0; height: 46px; max-width: 64px; }
+
+@media (max-width: 1180px) { .ckt-body { grid-template-columns: 250px minmax(0, 1fr); } .ckt-bar .btn.small:not(.primary):not(.ckt-choose) > span { display: none; } }
+@media (max-width: 760px) {
+  .circuit { grid-column: 1; }
+  .ckt-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .ckt-panel { grid-row: 2; border-right: 0; border-top: 1px solid var(--line); max-height: 38vh; }
+  .ckt-note { white-space: normal; width: calc(100% - 32px); text-align: center; }
+  .ckt-dock-tools select { max-width: 110px; }
+}
+@media (pointer: coarse) { .ckt-item { padding: 9px 8px; } .ckt-grip { height: 16px; top: -8px; } }
+@media (prefers-reduced-motion: reduce) { .ckt-dock-head > .icon-btn .icon { transition: none; } }
