@@ -3,6 +3,7 @@ import { Store } from './core/store';
 import { GeometryEngine, kernel, type EvalResult } from './core/kernel';
 import {
   addPart, createDoc, createPattern, deleteNodes, duplicate, getNode, setWorldTransform, topLevelOf, ungroup, updateNode, worldMatrix,
+  nothingIn,
 } from './core/doc';
 import { applyDfmFix, checkBody, type DfmReport } from './core/dfm';
 import { docFile, docFromFile } from './core/doc-text';
@@ -446,7 +447,7 @@ export class App {
   private async connectKerfAccount(store: AccountDesigns): Promise<void> {
     const before = this.store.doc;
     const list = await store.list();
-    if (this.store.doc === before && !this.listed && !before.order.length) {
+    if (this.store.doc === before && !this.listed && nothingIn(before)) {
       const want = list[0];
       const doc = want ? await store.load(want.id).catch(() => null) : null;
       if (doc && this.store.doc === before) {

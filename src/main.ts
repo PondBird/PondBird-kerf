@@ -36,6 +36,7 @@ import { createProButton, handleCheckoutReturn } from './ui/pro';
 import { openGallery, openPublish } from './ui/gallery';
 import { storage } from './storage';
 import { TEMPLATES } from './templates';
+import { nothingIn } from './core/doc';
 import { ICONS } from './ui/icons';
 import { h, isTyping, menuButton, svgIcon } from './ui/dom';
 import { CABLES, cableType } from './core/route';
@@ -454,7 +455,7 @@ async function start() {
       await app.newDesign(wanted.build());
       return;
     }
-    if (app.store.doc.order.length || storage.get('kerf.seen')) return;
+    if (!nothingIn(app.store.doc) || storage.get('kerf.seen')) return;
     // inside Claude this browser may forget; designs in the account say they have been here
     if ((__ARTIFACT__ || app.designs.where === 'account') && (await app.listDesigns().catch(() => [])).length) return;
     storage.set('kerf.seen', '1');

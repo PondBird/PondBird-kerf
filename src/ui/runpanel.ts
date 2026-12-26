@@ -238,8 +238,10 @@ export function createRunPanel(app: App) {
       return;
     }
     const turning = m.groups.filter((g) => g.bodies.length && (g.drivers.length || m.trains[g.train].drivers.length));
+    // motors wired in a circuit are switched by its code, which only Simulate runs
+    const coded = (app.store.doc.circuits ?? []).filter((c) => c.parts.some((p) => m.drivers.some((d) => d.id === p.body)));
     const parts: (HTMLElement | null)[] = [
-      lacks,
+      coded.length ? h('p', { class: 'rn-intro' }, `${coded.map((c) => c.name).join(' and ')} ${coded.length > 1 ? 'have' : 'has'} code of ${coded.length > 1 ? 'their' : 'its'} own that works these motors. Run shows the gearing at a steady speed; go to Simulate to see the code drive them.`) : lacks,
       h('p', { class: 'rn-intro' }, 'Parts touching a motor shaft turn with it, gears that mesh turn each other, and a belt turns every roller it goes round. Wheels, cranks and arms on joints move with whatever drives them. Batteries that touch form a pack, wired in series.'),
       ...m.drivers.map((d) => driverCard(m, s, d)),
     ];

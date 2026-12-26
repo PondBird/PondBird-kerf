@@ -6,6 +6,7 @@ import { MATERIALS, getMaterial } from '../core/materials';
 import { CUSTOM_HOLE, HOLE_SIZES } from '../core/holes';
 import { SECTION_KINDS } from '../core/types';
 import { SECTION_LABEL } from '../core/doc';
+import { circuitOf } from '../circuit/placed';
 import { roundFeatures } from '../core/features';
 import { evalLength, evalNumber, fmt } from '../core/expr';
 import { massProperties } from '../core/analysis';
@@ -344,10 +345,20 @@ export function createProperties(app: App) {
     return out;
   }
 
+  /** A body that is part of a circuit: which part it is, and the way back to the circuit. */
+  function circuitSection(n: DocNode): HTMLElement | null {
+    const c = circuitOf(app.store.doc, n.id), elec = n.kind === 'part' && n.shape === 'electronics';
+    if (!c) return elec ? h('p', { class: 'muted small' }, 'The circuit this came from is no longer in the design, so it does nothing in Simulate.') : null;
+    const p = c.parts.find((x) => x.body === n.id);
+    return h('div', { class: 'comp-section' }, h('h3', {}, 'Circuit'),
+      h('p', { class: 'muted small' }, p && !elec ? `${p.ref} of ${c.name}. Its circuit works it in Simulate.` : `Part of ${c.name}. Its code runs in Simulate, and changes to the circuit show up here.`),
+      h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => { app.setMode('circuit'); app.circuits.show(c.id, 'circuit'); } }, svgIcon(ICONS.circuit, 14), 'Open the circuit')));
+  }
+
   /** Rounded and bevelled edges added with the Round tool. */
   function edgesSection(n: DocNode): HTMLElement | null {
     const list = n.edges ?? [];
-    if ((n.parent && !list.length) || n.route || n.clip || n.component || n.hardware) return null;
+    if ((n.parent && !list.length) || n.route || n.clip || n.component || n.hardware || (n.kind === 'part' && n.shape === 'electronics')) return null;
     const out = h('div', { class: 'comp-section edges-section' }, h('h3', {}, 'Edges'));
     // edges rounded before the body was cut or joined stay on the part they were rounded on
     const inner = n.kind === 'combine' ? getNode(app.store.doc, n.children[0]) : null;
@@ -673,6 +684,8 @@ export function createProperties(app: App) {
 
     const comp = componentSection(n);
     if (comp) body.append(comp);
+    const wired = circuitSection(n);
+    if (wired) body.append(wired);
     const gear = gearSection(n);
     if (gear) body.append(gear);
     const edges = edgesSection(n);
@@ -684,7 +697,7 @@ export function createProperties(app: App) {
       vecFields('pos', 'Position', t.position, 'mm', (v) => edit(n.id, 'Move', { position: v })),
       vecFields('rot', 'Rotation', t.rotation, '°', (v) => edit(n.id, 'Rotate', { rotation: v })));
 
-    if (!n.parent && !n.route && !(n.kind === 'part' && n.shape === 'hole')) {
+    if (!n.parent && !n.route && !(n.kind === 'part' && (n.shape === 'hole' || n.shape === 'electronics'))) {
       const groups = [...new Set(MATERIALS.map((m) => m.group))];
       const id = `f${++fieldSeq}`;
       const sel2 = h('select', { id, dataset: { key: 'material' }, onchange: () => edit(n.id, 'Change material', { material: sel2.value }) },

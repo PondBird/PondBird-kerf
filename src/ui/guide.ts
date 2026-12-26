@@ -2,7 +2,7 @@ import type { App } from '../app';
 import type { Doc, DocNode, PartNode } from '../core/types';
 import { analyzeMechanism, type Mechanism } from '../core/mechanism';
 import { drillHole, roundEdges } from '../core/build';
-import { worldMatrix } from '../core/doc';
+import { nothingIn, worldMatrix } from '../core/doc';
 import { Vector3 } from 'three';
 import { ICONS } from './icons';
 import { h, svgIcon } from './dom';
@@ -351,7 +351,7 @@ export function mountGuide(app: App, host: HTMLElement) {
 
 /** Starts a guide on a fresh design, keeping the one on screen in My designs. */
 export async function openGuide(app: App, g: Guide) {
-  if (app.store.doc.order.length) await app.newDesign(null);
+  if (!nothingIn(app.store.doc)) await app.newDesign(null);
   app.setMode('design');
   card?.start(g);
 }

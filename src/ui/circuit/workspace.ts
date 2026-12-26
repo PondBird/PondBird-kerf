@@ -99,7 +99,7 @@ export function createCircuitWorkspace(app: App): CircuitWorkspace {
     if (s.view === 'pcb' && c && !c.pcb) s.view = 'circuit';
     chooserName.textContent = c?.name ?? 'No circuit yet'; what.render(); look.render(); (look.el.firstChild as HTMLElement).textContent = lookFlat();
     for (const q of [what.el, look.el, runBtn, tidy, fit, make, place]) q.toggleAttribute('inert', !c || begin);
-    bar.classList.toggle('empty', !c || begin);
+    bar.classList.toggle('empty', !c || begin); el.classList.toggle('choosing', begin);
     runBtn.hidden = s.running && s.run !== 'paused'; (runBtn.lastChild as HTMLElement).textContent = s.run === 'paused' ? 'Carry on' : 'Run'; pauseBtn.hidden = s.run !== 'on' && s.run !== 'starting'; stopBtn.hidden = !s.running;
     tidy.hidden = s.view === 'pcb'; sides.hidden = s.view !== 'pcb' || s.look !== 'flat'; (make.lastChild as HTMLElement).textContent = c?.pcb ? 'Make the board again' : 'Make a circuit board'; make.hidden = !!c?.pcb && s.view !== 'pcb';
     (place.lastChild as HTMLElement).textContent = c?.placed ? 'Update in design' : 'Add to design';

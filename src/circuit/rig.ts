@@ -29,6 +29,7 @@ export class CircuitRig {
   private motors: { index: number; key: string; kind: string; shaft: number }[] = [];
   /** The stick the arrow keys move: 'circuit/part'. */
   readonly stick: string | null = null;
+  private pushed: [number, number] = [0, 0];
   disposed = false;
   loaded = false;
   /** Called after each slice, to see what the circuits did in it. */
@@ -121,7 +122,14 @@ export class CircuitRig {
   }
 
   /** The arrow keys move the stick of a controller: right and left, up and down, -1 to 1. */
-  push(x: number, y: number) { if (!this.stick) return false; this.sim.setControl(this.stick, 'x', 100 * x); this.sim.setControl(this.stick, 'y', 100 * y); return true; }
+  push(x: number, y: number) {
+    if (!this.stick) return false;
+    // only a change moves it, so a stick held on screen or by the assistant stays where it was put
+    if (x !== this.pushed[0]) this.sim.setControl(this.stick, 'x', 100 * x);
+    if (y !== this.pushed[1]) this.sim.setControl(this.stick, 'y', 100 * y);
+    this.pushed = [x, y];
+    return true;
+  }
 
   get problems(): SimProblem[] { return this.sim.problems; }
   dispose() { if (this.disposed) return; this.disposed = true; this.world.feeds.clear(); this.sim.dispose(); }

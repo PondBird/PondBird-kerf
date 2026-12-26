@@ -34,8 +34,8 @@ export class CircuitSession {
   selected: Selected = null;
   /** The pin a wire is being drawn from. */
   wiring: PinRef | null = null;
-  /** The bottom panel: closed, or what it shows. */
-  dock: 'code' | 'serial' | 'checks' | null = 'code';
+  /** The bottom panel: closed, or what it shows. Closed to begin with on a phone, where it would leave no room for the circuit. */
+  dock: 'code' | 'serial' | 'checks' | null = globalThis.innerWidth < 760 ? null : 'code';
   /** The board whose code and messages are shown. */
   board: string | null = null;
   run: RunState = 'off';
@@ -67,7 +67,7 @@ export class CircuitSession {
     if (this.current?.id !== id) { this.id = id; this.selected = null; this.wiring = null; this.board = null; }
     this.view = view === 'pcb' && this.current?.pcb ? 'pcb' : 'circuit';
     if (view === 'pcb') this.look = '3d';
-    if (board) { this.board = board; this.dock = 'code'; }
+    if (board) { this.board = board; if (!(globalThis.innerWidth < 760)) this.dock = 'code'; }
     this.host.emit();
   }
   /** The open circuit, made first when the design has none. */

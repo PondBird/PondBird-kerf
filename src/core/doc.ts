@@ -969,6 +969,9 @@ function cloneSubtree(doc: Doc, id: string, parent: string | null, idMap: Map<st
   return nid;
 }
 
+/** Nothing made yet: no body and no circuit. Such a design can be replaced without asking. */
+export const nothingIn = (doc: Doc) => !doc.order.length && !doc.circuits?.length;
+
 export function duplicate(doc: Doc, id: string, offset: Vec3 = [0, 0, 0], name?: string): string {
   const src = getNode(doc, id);
   const nid = cloneSubtree(doc, id, src.parent, new Map());

@@ -3,18 +3,26 @@ import { startCode } from '../../circuit/code-starts';
 import { gerberZip, bomCsv, partsCost, partsList } from '../../circuit/gerber';
 import { addPart, benchSpot, cleanOptions, disconnect, freeSpot, getPart, onBench, placeOf, renamePart, WIRE_COLORS } from '../../circuit/model';
 import { CIRCUIT_PARTS, optsOf, partDef, pinsOf } from '../../circuit/parts';
-import { arrange, canBeOn, MASKS, route, segsOf } from '../../circuit/pcb';
+import { arrange, canBeOn, checkPcb, MASKS, route, segsOf } from '../../circuit/pcb';
 import type { CircuitSession } from '../../circuit/session';
 import { flips } from '../../circuit/symbols';
 import { PART_CATEGORIES, type Circuit, type CircuitPart, type PartCategory, type PartDef, type Turn } from '../../circuit/types';
 import type { Vec2 } from '../../core/types';
 import { download, safeName } from '../../core/export';
+import { confirmDialog } from '../confirm';
 import { h, svgIcon } from '../dom';
 import { ICONS } from '../icons';
 import { createControls } from './controls';
 import { placeOnPcb } from './pcb-view';
 import { topView } from './top-view';
 import { amps } from './view3d';
+
+/** The files a board maker takes. A board with faults can still be had, once the person knows. */
+async function saveGerber(c: Circuit) {
+  const bad = checkPcb(c).filter((i) => i.serious);
+  if (bad.length && !(await confirmDialog({ title: 'This board is not ready to make', message: `${bad.slice(0, 3).map((i) => i.text).join(' ')}${bad.length > 3 ? ` And ${bad.length - 3} more, listed under Problems.` : ''} A board made from these files would not work.`, confirm: 'Download anyway', cancel: 'Go back' }))) return;
+  download(new Blob([gerberZip(c) as BlobPart], { type: 'application/zip' }), `${safeName(c.name)}-gerber.zip`);
+}
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const POPULAR = ['arduino-nano', 'esp32', 'pi-pico', 'resistor', 'led', 'button', 'potentiometer', 'battery', 'dc-motor', 'servo', 'breadboard'];
@@ -91,7 +99,7 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
       h('p', { class: 'hint' }, `${plural(bom.reduce((s, b) => s + b.count, 0), 'part')}, ${plural(joined, 'track')} (${(length / 1000).toFixed(2)} m) and ${plural(pcb.vias.length, 'via')} on 2 layers.`),
       h('h3', { class: 'ckt-sub' }, 'Have it made'),
       h('p', { class: 'hint' }, `Any board maker takes these files. The parts come to about $${partsCost(c).toFixed(2)}.`),
-      h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => download(new Blob([gerberZip(c) as BlobPart], { type: 'application/zip' }), `${safeName(c.name)}-gerber.zip`) }, svgIcon(ICONS.download, 14), 'Gerber files'), h('button', { class: 'btn small', type: 'button', onclick: () => download(new Blob([bomCsv(c)], { type: 'text/csv' }), `${safeName(c.name)}-parts.csv`) }, svgIcon(ICONS.download, 14), 'Parts list'))));
+      h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => void saveGerber(c) }, svgIcon(ICONS.download, 14), 'Gerber files'), h('button', { class: 'btn small', type: 'button', onclick: () => download(new Blob([bomCsv(c)], { type: 'text/csv' }), `${safeName(c.name)}-parts.csv`) }, svgIcon(ICONS.download, 14), 'Parts list'))));
   }
 
   // ------------------------------------------------------------ what is selected
@@ -122,7 +130,7 @@ export function createCircuitPanel(session: CircuitSession, where: () => { flat?
     if (c && refs.length > 1) return [h('div', { class: 'panel-head' }, h('h2', {}, `${refs.length} parts selected`)), h('div', { class: 'ckt-controls' }, h('p', { class: 'hint' }, refs.join(', ')), h('div', { class: 'btn-row' }, h('button', { class: 'btn small', type: 'button', onclick: () => turnSelected(session, session.view === 'pcb', session.look === 'flat') }, svgIcon(ICONS.rotate, 14), 'Turn'), h('button', { class: 'btn small danger', type: 'button', onclick: () => deleteSelected(session) }, svgIcon(ICONS.trash, 14), 'Delete')))];
     if (c && w) { const v = h('p', { class: 'ckt-live', hidden: true }), net = session.nets.of.get(`${w.a.part}.${w.a.pin}`) ?? session.nets.of.get(`${w.b.part}.${w.b.pin}`); readouts.push(() => { const q = net ? session.volts(net.name) : null; v.hidden = q === null; v.textContent = q === null ? '' : `${q.toFixed(2)} V`; }); return [h('div', { class: 'panel-head' }, h('h2', {}, 'Wire'), h('button', { class: 'icon-btn', type: 'button', title: 'Delete (Del)', 'aria-label': 'Delete', onclick: () => deleteSelected(session) }, svgIcon(ICONS.trash, 16))), h('div', { class: 'ckt-controls' }, v, h('p', { class: 'hint' }, `From ${w.a.part} ${w.a.pin} to ${w.b.part} ${w.b.pin}.`), h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Colour'), h('div', { class: 'ckt-colors', role: 'radiogroup', 'aria-label': 'Wire colour' }, ['#d8342a', '#23262b', ...WIRE_COLORS].map((hex) => h('button', { class: 'ckt-swatch', type: 'button', role: 'radio', 'aria-checked': String(w.color === hex), 'aria-label': hex, style: `background:${hex}`, onclick: () => session.edit('Wire colour', (k) => { k.wires.find((q) => q.id === w.id)!.color = hex; }) })))))]; }
     const n = c?.parts.filter((p) => p.type !== 'breadboard').length ?? 0;
-    return [h('div', { class: 'panel-head' }, h('h2', {}, 'Nothing selected')), h('div', { class: 'ckt-controls' }, h('p', { class: 'hint' }, !n ? 'Add a part from the list above to begin.' : session.view === 'pcb' ? 'Drag a part to move it and the tracks follow. Click one to turn it or fix it in place.' : `${plural(n, 'part')} and ${plural(c!.wires.length, 'wire')}. Drag from one pin to another to join them. Click a part to change it.`))];
+    return [h('div', { class: 'panel-head ckt-none' }, h('h2', {}, 'Nothing selected')), h('div', { class: 'ckt-controls' }, h('p', { class: 'hint' }, !n ? 'Add a part from the list above to begin.' : session.view === 'pcb' ? 'Drag a part to move it and the tracks follow. Click one to turn it or fix it in place.' : `${plural(n, 'part')} and ${plural(c!.wires.length, 'wire')}. Drag from one pin to another to join them. Click a part to change it.`))];
   }
 
   function render() {
